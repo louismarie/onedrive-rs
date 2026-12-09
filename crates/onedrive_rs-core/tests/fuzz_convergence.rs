@@ -186,6 +186,243 @@ proptest! {
     }
 }
 
+fn run_multi_client_trace(ops: &[FuzzOp]) -> Result<(), TestCaseError> {
+    let mut server = MockGraphServer::new();
+    let mut clients = [MockClient::new("host-a"), MockClient::new("host-b")];
+
+    // Causal oracle: tracks QuickXorHashes of user-written content that has NEVER
+    // been explicitly overwritten or deleted by a client holding that exact version.
+    let mut live_hashes: BTreeSet<String> = BTreeSet::new();
+    let mut write_seq: u64 = 0;
+
+    for op in ops {
+        match *op {
+            FuzzOp::WriteFile {
+                client,
+                slot,
+                dir,
+                salt,
+            } => {
+                let c = &mut clients[usize::from(client % 2)];
+                let base_path = slot_path(dir, slot, false);
+                // On OneDrive case-insensitive namespaces, avoid creating two sibling
+                // case-colliding files on the same local client.
+                let path =
+                    find_local_case_folded(c, &base_path.to_lowercase()).unwrap_or(base_path);
+
+                // If this client already holds a version at `path`, user intentionally supersedes it.
+                if let Some(prev_bytes) = c.synced_files().get(&path) {
+                    let prev_hash = quickxorhash_base64(prev_bytes);
+                    live_hashes.remove(&prev_hash);
+                }
+
+                write_seq += 1;
+                let payload = format!("c{client}-seq{write_seq}-salt{salt}").into_bytes();
+                let new_hash = quickxorhash_base64(&payload);
+                c.write_file(&path, payload);
+                live_hashes.insert(new_hash);
+            }
+            FuzzOp::DeleteFile { client, slot, dir } => {
+                let c = &mut clients[usize::from(client % 2)];
+                let target_lower = slot_path(dir, slot, false).to_lowercase();
+                if let Some(existing_path) = find_local_case_folded(c, &target_lower) {
+                    if let Some(prev_bytes) = c.synced_files().get(&existing_path) {
+                        let prev_hash = quickxorhash_base64(prev_bytes);
+                        live_hashes.remove(&prev_hash);
+                    }
+                    c.delete_path(&existing_path);
+                }
+            }
+            FuzzOp::RenameOrMove {
+                client,
+                from_slot,
+                from_dir,
+                to_slot,
+                to_dir,
+            } => {
+                let c = &mut clients[usize::from(client % 2)];
+                let from_lower = slot_path(from_dir, from_slot, false).to_lowercase();
+                let to_path = slot_path(to_dir, to_slot, false);
+                let to_lower = to_path.to_lowercase();
+                if from_lower == to_lower {
+                    continue;
+                }
+                if let Some(actual_from) = find_local_case_folded(c, &from_lower) {
+                    // Avoid local case-collision on target
+                    if let Some(existing_to) = find_local_case_folded(c, &to_lower) {
+                        if let Some(prev_bytes) = c.synced_files().get(&existing_to) {
+                            live_hashes.remove(&quickxorhash_base64(prev_bytes));
+                        }
+                        c.delete_path(&existing_to);
+                    }
+                    c.rename_or_move(&actual_from, &to_path);
+                }
+            }
+            FuzzOp::CaseOnlyRename { client, slot, dir } => {
+                let c = &mut clients[usize::from(client % 2)];
+                let lower_path = slot_path(dir, slot, false);
+                let upper_path = slot_path(dir, slot, true);
+                if let Some(actual) = find_local_case_folded(c, &lower_path.to_lowercase()) {
+                    let flipped = if actual == lower_path {
+                        upper_path
+                    } else {
+                        lower_path
+                    };
+                    c.rename_or_move(&actual, &flipped);
+                }
+            }
+            FuzzOp::WriteIgnoredLock { client, slot } => {
+                let c = &mut clients[usize::from(client % 2)];
+                let lock_path = format!("~$lock-{slot}.docx");
+                c.write_file(&lock_path, b"office-temp-lock".to_vec());
+            }
+            FuzzOp::SyncClean { client, page_size } => {
+                let c = &mut clients[usize::from(client % 2)];
+                let res = c.sync_once(&mut server, usize::from(page_size), None);
+                prop_assert!(res.is_ok(), "clean sync failed: {:?}", res.err());
+            }
+            FuzzOp::SyncCrash {
+                client,
+                page_size,
+                crash_after,
+            } => {
+                let c = &mut clients[usize::from(client % 2)];
+                let res = c.sync_once(
+                    &mut server,
+                    usize::from(page_size),
+                    Some(usize::from(crash_after)),
+                );
+                prop_assert!(res.is_ok(), "crash sync failed: {:?}", res.err());
+            }
+        }
+    }
+
+    // Recovery & convergence rounds: A -> B -> A -> B
+    for _ in 0..2 {
+        for client in &mut clients {
+            let res = client.sync_once(&mut server, 2, None);
+            prop_assert!(res.is_ok(), "convergence sync failed: {:?}", res.err());
+        }
+    }
+
+    // Invariant 1: Exact convergence across both clients and server
+    let server_files = server.active_files();
+    prop_assert_eq!(clients[0].synced_files(), server_files.clone());
+    prop_assert_eq!(clients[1].synced_files(), server_files.clone());
+
+    // Invariant 2: Zero silent data loss
+    let converged_hashes: BTreeSet<String> = server_files
+        .values()
+        .map(|bytes| quickxorhash_base64(bytes))
+        .collect();
+    for required_hash in &live_hashes {
+        prop_assert!(
+            converged_hashes.contains(required_hash),
+            "SILENT DATA LOSS detected! Missing hash {required_hash}; server keys: {:?}",
+            server_files.keys().collect::<Vec<_>>()
+        );
+    }
+
+    // Invariant 3: Ignored Office lock files never leaked to server
+    for key in server_files.keys() {
+        prop_assert!(!key.starts_with("~$"), "ignored lock file leaked: {key}");
+    }
+
+    // Invariant 4: Idempotency (no-op sync after convergence)
+    for client in &mut clients {
+        let noop = client
+            .sync_once(&mut server, 2, None)
+            .expect("idempotent sync");
+        prop_assert!(
+            noop.plan.is_empty(),
+            "expected empty plan after convergence, got: {:?}",
+            noop.plan.actions
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn regression_write_crash_rename_crash_preserves_edited_data() {
+    let ops = vec![
+        FuzzOp::WriteFile {
+            client: 1,
+            slot: 4,
+            dir: 0,
+            salt: 0,
+        },
+        FuzzOp::SyncCrash {
+            client: 1,
+            page_size: 1,
+            crash_after: 1,
+        },
+        FuzzOp::WriteFile {
+            client: 1,
+            slot: 4,
+            dir: 0,
+            salt: 0,
+        },
+        FuzzOp::RenameOrMove {
+            client: 1,
+            from_slot: 4,
+            from_dir: 0,
+            to_slot: 0,
+            to_dir: 0,
+        },
+        FuzzOp::SyncCrash {
+            client: 1,
+            page_size: 1,
+            crash_after: 1,
+        },
+    ];
+    run_multi_client_trace(&ops).expect("write-crash-rename-crash must never lose data");
+}
+
+#[test]
+fn regression_remote_case_rename_with_local_edit_and_crash_preserves_edited_data() {
+    // Symmetric bug check for RenameLocal: client 0 case-renames remotely while client 1 edits
+    // locally, then client 1 crashes right after RenameLocal (before the follow-up Upload).
+    let ops = vec![
+        FuzzOp::WriteFile {
+            client: 0,
+            slot: 0,
+            dir: 0,
+            salt: 1,
+        },
+        FuzzOp::SyncClean {
+            client: 0,
+            page_size: 2,
+        },
+        FuzzOp::SyncClean {
+            client: 1,
+            page_size: 2,
+        },
+        FuzzOp::CaseOnlyRename {
+            client: 0,
+            slot: 0,
+            dir: 0,
+        },
+        FuzzOp::SyncClean {
+            client: 0,
+            page_size: 2,
+        },
+        FuzzOp::WriteFile {
+            client: 1,
+            slot: 0,
+            dir: 0,
+            salt: 2,
+        },
+        FuzzOp::SyncCrash {
+            client: 1,
+            page_size: 1,
+            crash_after: 1,
+        },
+    ];
+    run_multi_client_trace(&ops)
+        .expect("remote case-rename + local edit + crash must never lose data");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(1000))]
 
@@ -199,152 +436,6 @@ proptest! {
     fn multi_client_crash_fuzz_proves_convergence_and_zero_data_loss(
         ops in prop::collection::vec(arb_fuzz_op(), 4..18)
     ) {
-        let mut server = MockGraphServer::new();
-        let mut clients = [MockClient::new("host-a"), MockClient::new("host-b")];
-
-        // Causal oracle: tracks QuickXorHashes of user-written content that has NEVER
-        // been explicitly overwritten or deleted by a client holding that exact version.
-        let mut live_hashes: BTreeSet<String> = BTreeSet::new();
-        let mut write_seq: u64 = 0;
-
-        for op in ops {
-            match op {
-                FuzzOp::WriteFile { client, slot, dir, salt } => {
-                    let c = &mut clients[usize::from(client % 2)];
-                    let base_path = slot_path(dir, slot, false);
-                    // On OneDrive case-insensitive namespaces, avoid creating two sibling
-                    // case-colliding files on the same local client.
-                    let path = find_local_case_folded(c, &base_path.to_lowercase())
-                        .unwrap_or(base_path);
-
-                    // If this client already holds a version at `path`, user intentionally supersedes it.
-                    if let Some(prev_bytes) = c.synced_files().get(&path) {
-                        let prev_hash = quickxorhash_base64(prev_bytes);
-                        live_hashes.remove(&prev_hash);
-                    }
-
-                    write_seq += 1;
-                    let payload = format!("c{client}-seq{write_seq}-salt{salt}").into_bytes();
-                    let new_hash = quickxorhash_base64(&payload);
-                    c.write_file(&path, payload);
-                    live_hashes.insert(new_hash);
-                }
-                FuzzOp::DeleteFile { client, slot, dir } => {
-                    let c = &mut clients[usize::from(client % 2)];
-                    let target_lower = slot_path(dir, slot, false).to_lowercase();
-                    if let Some(existing_path) = find_local_case_folded(c, &target_lower) {
-                        if let Some(prev_bytes) = c.synced_files().get(&existing_path) {
-                            let prev_hash = quickxorhash_base64(prev_bytes);
-                            live_hashes.remove(&prev_hash);
-                        }
-                        c.delete_path(&existing_path);
-                    }
-                }
-                FuzzOp::RenameOrMove {
-                    client,
-                    from_slot,
-                    from_dir,
-                    to_slot,
-                    to_dir,
-                } => {
-                    let c = &mut clients[usize::from(client % 2)];
-                    let from_lower = slot_path(from_dir, from_slot, false).to_lowercase();
-                    let to_path = slot_path(to_dir, to_slot, false);
-                    let to_lower = to_path.to_lowercase();
-                    if from_lower == to_lower {
-                        continue;
-                    }
-                    if let Some(actual_from) = find_local_case_folded(c, &from_lower) {
-                        // Avoid local case-collision on target
-                        if let Some(existing_to) = find_local_case_folded(c, &to_lower) {
-                            if let Some(prev_bytes) = c.synced_files().get(&existing_to) {
-                                live_hashes.remove(&quickxorhash_base64(prev_bytes));
-                            }
-                            c.delete_path(&existing_to);
-                        }
-                        c.rename_or_move(&actual_from, &to_path);
-                    }
-                }
-                FuzzOp::CaseOnlyRename { client, slot, dir } => {
-                    let c = &mut clients[usize::from(client % 2)];
-                    let lower_path = slot_path(dir, slot, false);
-                    let upper_path = slot_path(dir, slot, true);
-                    if let Some(actual) = find_local_case_folded(c, &lower_path.to_lowercase()) {
-                        let flipped = if actual == lower_path {
-                            upper_path
-                        } else {
-                            lower_path
-                        };
-                        c.rename_or_move(&actual, &flipped);
-                    }
-                }
-                FuzzOp::WriteIgnoredLock { client, slot } => {
-                    let c = &mut clients[usize::from(client % 2)];
-                    let lock_path = format!("~$lock-{slot}.docx");
-                    c.write_file(&lock_path, b"office-temp-lock".to_vec());
-                }
-                FuzzOp::SyncClean { client, page_size } => {
-                    let c = &mut clients[usize::from(client % 2)];
-                    let res = c.sync_once(&mut server, usize::from(page_size), None);
-                    prop_assert!(res.is_ok(), "clean sync failed: {:?}", res.err());
-                }
-                FuzzOp::SyncCrash {
-                    client,
-                    page_size,
-                    crash_after,
-                } => {
-                    let c = &mut clients[usize::from(client % 2)];
-                    let res = c.sync_once(
-                        &mut server,
-                        usize::from(page_size),
-                        Some(usize::from(crash_after)),
-                    );
-                    prop_assert!(res.is_ok(), "crash sync failed: {:?}", res.err());
-                }
-            }
-        }
-
-        // Recovery & convergence rounds: A -> B -> A -> B
-        for _ in 0..2 {
-            for client in &mut clients {
-                let res = client.sync_once(&mut server, 2, None);
-                prop_assert!(res.is_ok(), "convergence sync failed: {:?}", res.err());
-            }
-        }
-
-        // Invariant 1: Exact convergence across both clients and server
-        let server_files = server.active_files();
-        prop_assert_eq!(clients[0].synced_files(), server_files.clone());
-        prop_assert_eq!(clients[1].synced_files(), server_files.clone());
-
-        // Invariant 2: Zero silent data loss
-        let converged_hashes: BTreeSet<String> = server_files
-            .values()
-            .map(|bytes| quickxorhash_base64(bytes))
-            .collect();
-        for required_hash in &live_hashes {
-            prop_assert!(
-                converged_hashes.contains(required_hash),
-                "SILENT DATA LOSS detected! Missing hash {required_hash}; server keys: {:?}",
-                server_files.keys().collect::<Vec<_>>()
-            );
-        }
-
-        // Invariant 3: Ignored Office lock files never leaked to server
-        for key in server_files.keys() {
-            prop_assert!(!key.starts_with("~$"), "ignored lock file leaked: {key}");
-        }
-
-        // Invariant 4: Idempotency (no-op sync after convergence)
-        for client in &mut clients {
-            let noop = client
-                .sync_once(&mut server, 2, None)
-                .expect("idempotent sync");
-            prop_assert!(
-                noop.plan.is_empty(),
-                "expected empty plan after convergence, got: {:?}",
-                noop.plan.actions
-            );
-        }
+        run_multi_client_trace(&ops)?;
     }
 }

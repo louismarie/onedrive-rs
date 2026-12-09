@@ -752,14 +752,14 @@ impl MockClient {
             }
             SyncAction::RenameLocal { from, to, .. } | SyncAction::MoveLocal { from, to } => {
                 self.rename_or_move(from, to);
-                let new_entry = self.make_baseline_entry(to);
+                let new_entry = self.make_renamed_baseline_entry(from, to);
                 self.journal
                     .commit_step(seq, vec![(from.clone(), None), (to.clone(), new_entry)]);
             }
             SyncAction::RenameRemote { from, to, .. } | SyncAction::MoveRemote { from, to, .. } => {
                 let item = server.rename_or_move(from, to)?;
                 self.delta_cache.items_by_id.insert(item.id.clone(), item);
-                let new_entry = self.make_baseline_entry(to);
+                let new_entry = self.make_renamed_baseline_entry(from, to);
                 self.journal
                     .commit_step(seq, vec![(from.clone(), None), (to.clone(), new_entry)]);
             }
@@ -880,6 +880,51 @@ impl MockClient {
             etag: remote.and_then(|r| r.etag.clone()),
             ctag: remote.and_then(|r| r.ctag.clone()),
             mtime_secs: None,
+        })
+    }
+
+    /// Builds the baseline entry for `to` after a rename/move from `from`.
+    ///
+    /// A rename/move aligns paths without transferring file bytes:
+    /// - If local and remote already hold identical content at `to`, record the converged entry.
+    /// - If their contents differ (meaning a follow-up `Upload` or `Download` is pending in the
+    ///   same plan), carry over the previous baseline's synchronized `hash` and `size` from `from`
+    ///   so that a crash before the follow-up transfer never corrupts the common-ancestor hash.
+    fn make_renamed_baseline_entry(&self, from: &str, to: &str) -> Option<SyncEntry> {
+        let local = self.entries.get(to)?;
+        let remote_snap = self.delta_cache.to_tree_snapshot();
+        let remote = remote_snap.get(to);
+
+        let local_hash = if local.kind == EntryKind::File {
+            Some(quickxorhash_base64(&local.content))
+        } else {
+            None
+        };
+        let content_converged = remote.is_some_and(|r| {
+            r.kind == local.kind && (local.kind == EntryKind::Folder || local_hash == r.hash)
+        });
+
+        if content_converged {
+            return self.make_baseline_entry(to);
+        }
+
+        let prev = self.journal.baseline.get(from)?;
+        Some(SyncEntry {
+            path: to.to_string(),
+            kind: prev.kind,
+            hash: prev.hash.clone(),
+            size: prev.size,
+            item_id: remote
+                .and_then(|r| r.item_id.clone())
+                .or_else(|| prev.item_id.clone()),
+            inode: Some(local.inode),
+            etag: remote
+                .and_then(|r| r.etag.clone())
+                .or_else(|| prev.etag.clone()),
+            ctag: remote
+                .and_then(|r| r.ctag.clone())
+                .or_else(|| prev.ctag.clone()),
+            mtime_secs: prev.mtime_secs,
         })
     }
 
