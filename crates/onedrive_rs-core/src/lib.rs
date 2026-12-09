@@ -13,8 +13,10 @@ pub mod journal;
 pub mod local_sync;
 pub mod policy;
 pub mod quickxorhash;
+pub mod security;
 pub mod simulator;
 pub mod sync_engine;
+pub mod watch;
 
 pub use db::{
     current_time_ns, AuditLogEntry, PendingUpload, PlaceholderState, SyncDb, TrackedItem,
@@ -36,22 +38,32 @@ pub use journal::{
     JournalStep, JournalStepStatus, RecoveryReport, SyncJournal, JOURNAL_SCHEMA_VERSION,
 };
 pub use local_sync::{
-    load_ignore_rules, scan_directory_tree, sync_local_with_mock_remote, LocalSyncReport,
-    STATE_JOURNAL_FILENAME,
+    load_ignore_rules, load_sync_list, scan_directory_tree, scan_directory_tree_with_report,
+    sync_local_with_mock_remote, LocalSyncReport, STATE_JOURNAL_FILENAME,
 };
 pub use policy::{
     glob_match, normalize_rel_path, validate_directory_tree, validate_path, validate_paths,
     validate_segment, CaseCollision, IgnorePattern, IgnoreRules, PathViolation, PathViolationKind,
-    ValidationReport, FORBIDDEN_CHARS, ONEDRIVE_MAX_PATH_UTF16, ONEDRIVE_MAX_SEGMENT_UTF16,
-    RESERVED_EXACT_NAMES, RESERVED_WINDOWS_NAMES,
+    SyncList, SyncListRule, ValidationReport, FORBIDDEN_CHARS, ONEDRIVE_MAX_PATH_UTF16,
+    ONEDRIVE_MAX_SEGMENT_UTF16, RESERVED_EXACT_NAMES, RESERVED_WINDOWS_NAMES, SYNC_LIST_FILENAME,
 };
 pub use quickxorhash::{
     base64_encode, hex_encode, quickxorhash_base64, quickxorhash_bytes, quickxorhash_file,
     quickxorhash_hex, quickxorhash_reader, QuickXorHash, QUICKXOR_DIGEST_BYTES, QUICKXOR_SHIFT,
     QUICKXOR_WIDTH_BITS,
 };
+pub use security::{
+    apply_executable_bit, classify_non_regular_entry, is_file_executable,
+    preserve_permissions_before_rename, resolve_confined_path, validate_confined_rel_path,
+    validate_parent_reference_cycles, validate_remote_drive_item, LocalSpecialKind,
+    SkippedLocalEntry, MAX_PARENT_CHAIN_DEPTH,
+};
 pub use simulator::{MockClient, MockGraphServer, MockLocalEntry, SyncRunOutcome};
 pub use sync_engine::{
     make_conflict_copy_path, plan_sync, plan_three_way_sync, ConflictSide, EntryKind, SyncAction,
     SyncConfig, SyncEntry, SyncPlan, SyncState, TreeSnapshot,
+};
+pub use watch::{
+    is_editor_temp_path, run_watch_loop, CoalescedEvent, CoalescedEventKind, EventCoalescer,
+    RawFsEvent, RawFsEventKind, WatchConfig, WatchShutdownToken, WatchStats,
 };

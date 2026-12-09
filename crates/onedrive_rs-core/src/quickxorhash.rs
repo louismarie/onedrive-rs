@@ -151,14 +151,14 @@ pub fn quickxorhash_hex(data: &[u8]) -> String {
     h.finalize_hex()
 }
 
-/// Streams a reader through QuickXorHash using a fixed 64 KiB buffer.
-pub fn quickxorhash_reader<R: Read>(
+/// Streams a reader through QuickXorHash using a caller-provided reusable buffer.
+pub fn quickxorhash_reader_with_buf<R: Read>(
     reader: &mut R,
+    buf: &mut [u8],
 ) -> Result<[u8; QUICKXOR_DIGEST_BYTES], CoreError> {
     let mut hasher = QuickXorHash::new();
-    let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = reader.read(buf)?;
         if n == 0 {
             break;
         }
@@ -167,6 +167,21 @@ pub fn quickxorhash_reader<R: Read>(
         }
     }
     Ok(hasher.finalize())
+}
+
+/// Streams a reader through QuickXorHash using a fixed 64 KiB buffer.
+pub fn quickxorhash_reader<R: Read>(
+    reader: &mut R,
+) -> Result<[u8; QUICKXOR_DIGEST_BYTES], CoreError> {
+    let mut buf = [0u8; 64 * 1024];
+    quickxorhash_reader_with_buf(reader, &mut buf)
+}
+
+/// Computes the official Base64-encoded QuickXorHash of a file on disk reusing `buf`.
+pub fn quickxorhash_file_with_buf(path: &Path, buf: &mut [u8]) -> Result<String, CoreError> {
+    let mut file = File::open(path)?;
+    let digest = quickxorhash_reader_with_buf(&mut file, buf)?;
+    Ok(base64_encode(&digest))
 }
 
 /// Computes the official Base64-encoded QuickXorHash of a file on disk.

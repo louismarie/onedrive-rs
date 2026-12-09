@@ -1,4 +1,4 @@
-use crate::policy::normalize_rel_path;
+use crate::security::{validate_parent_reference_cycles, validate_remote_drive_item};
 use crate::sync_engine::{EntryKind, SyncEntry, TreeSnapshot};
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
@@ -150,38 +150,24 @@ impl DriveItem {
             .and_then(|h| h.quick_xor_hash.as_deref())
     }
 
+    /// Computes the validated, root-confined drive-relative path from `parentReference.path` and `name`.
+    ///
+    /// Rejects path traversal (`..`), absolute paths, NUL/control bytes, embedded separators in `name`,
+    /// and self-referential `parentReference.id`.
+    pub fn validated_relative_path(&self) -> Result<Option<String>, CoreError> {
+        validate_remote_drive_item(self)
+    }
+
     /// Computes the normalized drive-relative path (e.g. `docs/report.docx`) from `parentReference.path` and `name`.
+    ///
+    /// Returns `None` for root items, tombstones, or any item whose path fails strict confinement checks.
     #[must_use]
     pub fn relative_path(&self) -> Option<String> {
-        if self.is_root() || self.name.is_empty() {
-            return None;
+        if let Ok(Some(safe)) = validate_remote_drive_item(self) {
+            return Some(safe);
         }
-        let parent_raw = self
-            .parent_reference
-            .as_ref()
-            .and_then(|p| p.path.as_deref())
-            .unwrap_or("");
-        let stripped = strip_graph_root_prefix(parent_raw);
-        let combined = if stripped.is_empty() {
-            self.name.clone()
-        } else {
-            format!("{stripped}/{}", self.name)
-        };
-        let norm = normalize_rel_path(&combined);
-        if norm.is_empty() {
-            None
-        } else {
-            Some(norm)
-        }
-    }
-}
-
-fn strip_graph_root_prefix(parent_path: &str) -> &str {
-    // Handles `/drive/root:`, `/drive/root:/folder`, `/drives/{id}/root:/folder`.
-    if let Some((_, after)) = parent_path.split_once("root:") {
-        after.trim_matches('/')
-    } else {
-        parent_path.trim_matches('/')
+        // Keep returning None for root, deleted, empty, or unsafe paths.
+        None
     }
 }
 
@@ -208,7 +194,8 @@ impl DeltaAccumulator {
         Self::default()
     }
 
-    /// Consumes a single `/delta` page, updating the materialized remote item map.
+    /// Consumes a single `/delta` page, validating every item for path-confinement and cycle safety
+    /// before updating the materialized remote item map.
     pub fn apply_page(&mut self, page: DeltaPage) -> Result<DeltaPageStatus, CoreError> {
         if page.odata_next_link.is_some() && page.odata_delta_link.is_some() {
             return Err(CoreError::DeltaProtocol(
@@ -216,16 +203,27 @@ impl DeltaAccumulator {
             ));
         }
 
+        // Validate every item on the page BEFORE mutating accumulator state so a malicious
+        // Graph response can never partially poison the local delta view.
+        for item in &page.value {
+            let _ = validate_remote_drive_item(item)?;
+        }
+
+        let mut staged = self.items_by_id.clone();
         for item in page.value {
             if item.is_root() {
                 continue;
             }
             if item.is_deleted() {
-                self.items_by_id.remove(&item.id);
+                staged.remove(&item.id);
             } else {
-                self.items_by_id.insert(item.id.clone(), item);
+                staged.insert(item.id.clone(), item);
             }
         }
+
+        // Reject cyclic `parentReference.id` chains or excessive nesting depth.
+        validate_parent_reference_cycles(&staged)?;
+        self.items_by_id = staged;
 
         self.pages_consumed += 1;
 
@@ -262,6 +260,37 @@ impl DeltaAccumulator {
         })
     }
 
+    /// Validates all accumulated items (confinement + cycle-free `parentReference.id`) and
+    /// materializes them into a deterministic `TreeSnapshot`.
+    pub fn to_tree_snapshot_checked(&self) -> Result<TreeSnapshot, CoreError> {
+        validate_parent_reference_cycles(&self.items_by_id)?;
+        let mut snap = TreeSnapshot::new();
+        for item in self.items_by_id.values() {
+            let Some(path) = validate_remote_drive_item(item)? else {
+                continue;
+            };
+            let kind = if item.folder.is_some() && item.file.is_none() {
+                EntryKind::Folder
+            } else {
+                EntryKind::File
+            };
+            let entry = SyncEntry {
+                path: path.clone(),
+                kind,
+                hash: item.quick_xor_hash().map(String::from),
+                size: item.size.unwrap_or(0),
+                item_id: Some(item.id.clone()),
+                inode: None,
+                etag: item.etag.clone(),
+                ctag: item.ctag.clone(),
+                mtime_secs: None,
+                is_executable: false,
+            };
+            snap.insert(path, entry);
+        }
+        Ok(snap)
+    }
+
     /// Materializes the current active items into a deterministic `TreeSnapshot`.
     #[must_use]
     pub fn to_tree_snapshot(&self) -> TreeSnapshot {
@@ -288,6 +317,7 @@ impl DeltaAccumulator {
                 etag: item.etag.clone(),
                 ctag: item.ctag.clone(),
                 mtime_secs: None,
+                is_executable: false,
             };
             snap.insert(path, entry);
         }

@@ -1,0 +1,6 @@
+{
+  "kind": "security_exec_bit_live",
+  "script_path": "scripts/deploy.sh",
+  "v1_content": "#!/bin/sh\necho deploy-v1\n",
+  "v2_content": "#!/bin/sh\necho deploy-v2\n"
+}

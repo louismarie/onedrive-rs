@@ -170,6 +170,78 @@
       "category": "live-disk-sync",
       "description": "Real on-disk .onedriveignore (globs, directories, negation), Office ~$* locks, .DS_Store, and SQLite WAL internal file exclusion over live HTTP",
       "fixture": "fixtures/28_onedriveignore_disk_live_sync.json"
+    },
+    {
+      "id": "29_watch_atomic_save_coalescing",
+      "category": "watch-daemon",
+      "description": "Deterministic EventCoalescer burst debouncing, atomic editor-save coalescing (write .tmp -> rename -> doc.md produces 1 Upsert, 0 .tmp), ephemeral cancel-out, and selective-sync filtering",
+      "fixture": "fixtures/29_watch_atomic_save_coalescing.json"
+    },
+    {
+      "id": "30_watch_daemon_live_http_sync",
+      "category": "watch-daemon",
+      "description": "Live OS watch daemon (notify + debounce) on real disk against local HTTP Graph mock server coalescing atomic editor save to 1 clean upload with zero .tmp uploads and polling remote edits",
+      "fixture": "fixtures/30_watch_daemon_live_http_sync.json"
+    },
+    {
+      "id": "31_selective_sync_nested_and_negation",
+      "category": "selective-sync",
+      "description": "Exact sync_list include/exclude glob evaluation: nested folder inclusion (/Projects/Active/*), negation (!*.pdf), ancestor traversal, and sibling exclusion",
+      "fixture": "fixtures/31_selective_sync_nested_and_negation.json"
+    },
+    {
+      "id": "32_selective_sync_toggle_no_remote_delete",
+      "category": "selective-sync",
+      "description": "Toggling a folder out of sync_list evicts local copies cleanly with ZERO destructive remote DELETEs on OneDrive and cleanly re-downloads when re-enabled",
+      "fixture": "fixtures/32_selective_sync_toggle_no_remote_delete.json"
+    },
+    {
+      "id": "33_delta_410_gone_resync_recovery",
+      "category": "resync-410",
+      "description": "Live HTTP 410 Gone expired delta token full re-enumeration detecting silent remote deletions while preserving local dirty edits and resolving concurrent edit-edit conflicts with zero data loss",
+      "fixture": "fixtures/33_delta_410_gone_resync_recovery.json"
+    },
+    {
+      "id": "34_delta_resync_required_error_code",
+      "category": "resync-410",
+      "description": "Live HTTP Graph JSON error.code == resyncRequired full multi-page delta recovery and convergence",
+      "fixture": "fixtures/34_delta_resync_required_error_code.json"
+    },
+    {
+      "id": "35_security_malicious_graph_path_traversal",
+      "category": "security",
+      "description": "Strict path-confinement guard rejecting malicious Graph API responses (../../etc/passwd, absolute paths, backslashes, NUL bytes, Windows drive prefixes) before touching disk",
+      "fixture": "fixtures/35_security_malicious_graph_path_traversal.json"
+    },
+    {
+      "id": "36_security_cyclic_parent_reference_graph",
+      "category": "security",
+      "description": "Adversarial Graph delta feeds with self-referencing and multi-node cyclic parentReference.id chains rejected cleanly without infinite recursion",
+      "fixture": "fixtures/36_security_cyclic_parent_reference_graph.json"
+    },
+    {
+      "id": "37_security_symlink_escape_and_special_files",
+      "category": "security",
+      "description": "Safe local disk scan & live HTTP sync skipping escaping symlinks, Unix domain sockets, and named FIFO pipes without hanging or leaking external files",
+      "fixture": "fixtures/37_security_symlink_escape_and_special_files.json"
+    },
+    {
+      "id": "38_security_executable_bit_preservation",
+      "category": "security",
+      "description": "Unix executable bit (+x / 0755) tracked in SQLite WAL and preserved across atomic remote download updates and Files On-Demand dehydrate/hydrate cycles",
+      "fixture": "fixtures/38_security_executable_bit_preservation.json"
+    },
+    {
+      "id": "39_partial_download_and_desktop_ini_ignores",
+      "category": "ignore",
+      "description": "Real-disk live HTTP sync excluding Office ~$* locks, .DS_Store, desktop.ini, and partial download .part/.crdownload files while syncing valid files",
+      "fixture": "fixtures/39_partial_download_and_desktop_ini_ignores.json"
+    },
+    {
+      "id": "40_scale_10000_file_disk_sqlite_benchmark",
+      "category": "benchmark",
+      "description": "10,000-file real-disk directory scan + SQLite WAL atomic persistence + three-way sync planning benchmark verifying exact counts and latency",
+      "fixture": "fixtures/40_scale_10000_file_disk_sqlite_benchmark.json"
     }
   ]
 }

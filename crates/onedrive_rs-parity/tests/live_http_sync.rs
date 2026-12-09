@@ -1,12 +1,16 @@
 use onedrive_rs_core::{
-    quickxorhash_base64, quickxorhash_file, CoreError, DiskSyncClient, DiskSyncConfig,
-    HttpGraphClient, HttpGraphConfig, PlaceholderState, SyncRunOptions, UPLOAD_CHUNK_ALIGNMENT,
+    is_file_executable, quickxorhash_base64, quickxorhash_file, run_watch_loop, CoreError,
+    DeltaPage, DiskSyncClient, DiskSyncConfig, DriveItem, FileFacet, HashesFacet, HttpGraphClient,
+    HttpGraphConfig, ItemReference, LocalSpecialKind, PlaceholderState, SyncList, SyncRunOptions,
+    WatchConfig, WatchShutdownToken, UPLOAD_CHUNK_ALIGNMENT,
 };
 use onedrive_rs_parity::LiveMockGraphServer;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 fn temp_workspace(label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -663,6 +667,409 @@ fn disk_sync_client_resolves_412_stale_etag_race_without_data_loss() {
     assert_eq!(
         fs::read(dir_a.join("notes-host-a-conflict.txt")).expect("read conflict"),
         b"v2-local-race-edit"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn live_watch_daemon_coalesces_atomic_editor_save_and_polls_remote_changes() {
+    let server = LiveMockGraphServer::start().expect("start mock server");
+    let ws = temp_workspace("watch-daemon-live");
+    let dir_a = ws.join("client_a");
+    fs::create_dir_all(&dir_a).expect("mkdir");
+
+    let mut client = DiskSyncClient::open(make_client_config(
+        dir_a.clone(),
+        "watch-host",
+        server.base_url(),
+    ))
+    .expect("open watch client");
+
+    let shutdown = WatchShutdownToken::new();
+    let shutdown_bg = shutdown.clone();
+    let watch_cfg = WatchConfig {
+        debounce_ms: 80,
+        poll_interval_ms: 120,
+        use_poll_fallback: false,
+        initial_sync: true,
+        max_cycles: None,
+    };
+
+    let handle = thread::spawn(move || run_watch_loop(&mut client, watch_cfg, shutdown_bg));
+
+    // Give watcher a brief moment to register inotify/FSEvents and complete initial sync.
+    thread::sleep(Duration::from_millis(80));
+
+    // Perform an atomic editor save: write temp file -> rename over doc.md (plus Office lock & .part noise).
+    write_file(&dir_a, "notes/.doc.md.tmp", b"draft-in-progress");
+    fs::write(dir_a.join("notes/.doc.md.tmp"), b"# Final Atomic Save\n").expect("update tmp");
+    fs::rename(dir_a.join("notes/.doc.md.tmp"), dir_a.join("notes/doc.md")).expect("atomic rename");
+    write_file(&dir_a, "notes/~$lock.docx", b"office lock noise");
+    write_file(&dir_a, "notes/download.zip.part", b"partial download noise");
+
+    // Also inject a remote file update on the server to verify continuous remote polling!
+    server.put_file_direct("remote/announcement.txt", b"hello from cloud".to_vec());
+
+    // Wait up to 3s for watch daemon to sync both directions.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let srv_has_doc = server
+            .active_files()
+            .get("notes/doc.md")
+            .is_some_and(|b| b == b"# Final Atomic Save\n");
+        let local_has_remote = dir_a.join("remote/announcement.txt").is_file();
+        if srv_has_doc && local_has_remote {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    shutdown.trigger();
+    let stats = handle
+        .join()
+        .expect("join watch thread")
+        .expect("watch loop ok");
+
+    assert!(stats.stopped_cleanly);
+    assert!(stats.sync_cycles >= 2);
+
+    // Server must have exact doc.md and ZERO `.tmp`, `~$`, or `.part` uploads!
+    let srv_files = server.active_files();
+    assert_eq!(
+        srv_files.get("notes/doc.md").map(Vec::as_slice),
+        Some(b"# Final Atomic Save\n".as_slice())
+    );
+    assert!(!srv_files.contains_key("notes/.doc.md.tmp"));
+    assert!(!srv_files.contains_key("notes/~$lock.docx"));
+    assert!(!srv_files.contains_key("notes/download.zip.part"));
+
+    let uploaded_paths = server.put_request_paths();
+    assert!(
+        uploaded_paths.iter().all(|p| !p.ends_with(".tmp")),
+        "atomic editor save must produce ZERO .tmp uploads, got {uploaded_paths:?}"
+    );
+    let doc_uploads = uploaded_paths
+        .iter()
+        .filter(|p| p.as_str() == "notes/doc.md")
+        .count();
+    assert_eq!(doc_uploads, 1, "expected exactly 1 clean upload of doc.md");
+    assert_eq!(
+        fs::read(dir_a.join("remote/announcement.txt")).expect("read remote"),
+        b"hello from cloud"
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn live_selective_sync_toggle_removes_local_without_remote_delete_and_re_enables_cleanly() {
+    let server = LiveMockGraphServer::start().expect("start mock server");
+    let ws = temp_workspace("selective-sync-toggle");
+    let dir_a = ws.join("client_a");
+    let dir_b = ws.join("client_b");
+
+    let mut client_a = DiskSyncClient::open(make_client_config(
+        dir_a.clone(),
+        "host-a",
+        server.base_url(),
+    ))
+    .expect("open A");
+    let mut client_b = DiskSyncClient::open(make_client_config(
+        dir_b.clone(),
+        "host-b",
+        server.base_url(),
+    ))
+    .expect("open B");
+
+    // Seed Active + Archive folders on Client A and sync to server & Client B.
+    write_file(&dir_a, "Projects/Active/spec.md", b"active spec");
+    write_file(&dir_a, "Projects/Active/brochure.pdf", b"pdf bytes");
+    write_file(&dir_a, "Projects/Archive/2024.txt", b"historical archive");
+    client_a.sync_once().expect("A initial");
+    client_b.sync_once().expect("B initial");
+    assert_eq!(server.active_files().len(), 3);
+    assert_eq!(server.delete_request_count(), 0);
+
+    // Toggle Projects/Archive AND *.pdf OUT of Client A's `sync_list`.
+    client_a.set_sync_list(SyncList::parse("/Projects/Active/*\n!*.pdf\n"));
+    let rep_evict = client_a.sync_once().expect("A selective evict");
+    assert!(
+        rep_evict.selective_sync_evicted >= 2,
+        "expected Archive + PDF evicted locally, got {}",
+        rep_evict.selective_sync_evicted
+    );
+
+    // Local copies removed cleanly on Client A...
+    assert!(dir_a.join("Projects/Active/spec.md").is_file());
+    assert!(!dir_a.join("Projects/Active/brochure.pdf").exists());
+    assert!(!dir_a.join("Projects/Archive/2024.txt").exists());
+    assert!(!dir_a.join("Projects/Archive").exists());
+
+    // ...with ZERO destructive DELETE requests sent to OneDrive!
+    assert_eq!(
+        server.delete_request_count(),
+        0,
+        "selective-sync deselection MUST NEVER send remote DELETEs"
+    );
+    assert_eq!(server.active_files().len(), 3);
+    assert!(server
+        .active_files()
+        .contains_key("Projects/Archive/2024.txt"));
+    assert!(server
+        .active_files()
+        .contains_key("Projects/Active/brochure.pdf"));
+
+    // Client B sees zero deletions.
+    assert!(client_b.sync_once().expect("B clean").plan.is_empty());
+    assert!(dir_b.join("Projects/Archive/2024.txt").is_file());
+
+    // Toggle Projects/Archive BACK into Client A's `sync_list` -> cleanly re-downloads!
+    client_a.set_sync_list(SyncList::parse(
+        "/Projects/Active/*\n/Projects/Archive/*\n!*.pdf\n",
+    ));
+    let _ = client_a.sync_once().expect("A re-include Archive");
+    assert_eq!(
+        fs::read(dir_a.join("Projects/Archive/2024.txt")).expect("restored archive"),
+        b"historical archive"
+    );
+    assert!(!dir_a.join("Projects/Active/brochure.pdf").exists());
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn live_delta_410_gone_and_resync_required_preserve_dirty_edits_and_detect_deletions() {
+    let server = LiveMockGraphServer::start().expect("start mock server");
+    server.set_delta_page_size(2);
+    let ws = temp_workspace("delta-410-recovery");
+    let dir_a = ws.join("client_a");
+
+    let mut client_a = DiskSyncClient::open(make_client_config(
+        dir_a.clone(),
+        "host-a",
+        server.base_url(),
+    ))
+    .expect("open A");
+
+    // Establish initial synced baseline.
+    write_file(&dir_a, "clean_deleted_remote.txt", b"v1-unchanged");
+    write_file(&dir_a, "deleted_remote_edited_local.txt", b"v1-shared");
+    write_file(&dir_a, "both_edited.txt", b"v1-both");
+    write_file(&dir_a, "untouched.txt", b"v1-keep");
+    client_a.sync_once().expect("initial sync");
+
+    // Out-of-band remote mutations + delta token expiry (HTTP 410 Gone)!
+    assert!(server.delete_file_direct("clean_deleted_remote.txt"));
+    assert!(server.delete_file_direct("deleted_remote_edited_local.txt"));
+    server.put_file_direct("both_edited.txt", b"v2-remote-edit".to_vec());
+    server.put_file_direct("new_remote.txt", b"v1-new-remote".to_vec());
+    server.expire_all_delta_tokens();
+
+    // Concurrent local dirty edits while client was offline.
+    write_file(
+        &dir_a,
+        "deleted_remote_edited_local.txt",
+        b"v2-local-dirty-must-survive",
+    );
+    write_file(&dir_a, "both_edited.txt", b"v2-local-edit");
+    write_file(&dir_a, "new_local.txt", b"v1-new-local");
+
+    let rep = client_a.sync_once().expect("410 Gone resync recovery");
+    assert!(rep.resync_410_recovered, "expected 410 Gone full recovery");
+    assert!(!rep.crashed);
+
+    // 1. Silent remote deletion of unmodified local file cleanly deleted locally!
+    assert!(!dir_a.join("clean_deleted_remote.txt").exists());
+    // 2. Local dirty edit on silently deleted remote file SURVIVED and re-uploaded!
+    assert_eq!(
+        fs::read(dir_a.join("deleted_remote_edited_local.txt")).expect("read"),
+        b"v2-local-dirty-must-survive"
+    );
+    assert_eq!(
+        server
+            .active_files()
+            .get("deleted_remote_edited_local.txt")
+            .map(Vec::as_slice),
+        Some(b"v2-local-dirty-must-survive".as_slice())
+    );
+    // 3. Concurrent edit-edit preserved BOTH versions!
+    assert_eq!(
+        fs::read(dir_a.join("both_edited.txt")).expect("read"),
+        b"v2-remote-edit"
+    );
+    assert_eq!(
+        fs::read(dir_a.join("both_edited-host-a-conflict.txt")).expect("read conflict"),
+        b"v2-local-edit"
+    );
+    // 4. New files on both sides synced cleanly.
+    assert_eq!(
+        fs::read(dir_a.join("new_remote.txt")).expect("read new remote"),
+        b"v1-new-remote"
+    );
+    assert_eq!(
+        server
+            .active_files()
+            .get("new_local.txt")
+            .map(Vec::as_slice),
+        Some(b"v1-new-local".as_slice())
+    );
+
+    // Also test JSON `error.code == "resyncRequired"` with HTTP 400 status.
+    server.force_next_delta_resync_required(400);
+    let rep2 = client_a.sync_once().expect("resyncRequired code recovery");
+    assert!(rep2.resync_410_recovered);
+    assert!(rep2.plan.is_empty());
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn live_malicious_graph_delta_payload_rejected_before_touching_disk() {
+    let server = LiveMockGraphServer::start().expect("start mock server");
+    let ws = temp_workspace("malicious-graph");
+    let dir_a = ws.join("client_a");
+    let mut client = DiskSyncClient::open(make_client_config(
+        dir_a.clone(),
+        "host-a",
+        server.base_url(),
+    ))
+    .expect("open client");
+
+    // Inject malicious path-traversal DriveItem over live HTTP delta!
+    server.inject_raw_delta_page(DeltaPage {
+        odata_context: None,
+        odata_next_link: None,
+        odata_delta_link: Some(format!("{}/me/drive/root/delta?token=1", server.base_url())),
+        value: vec![DriveItem {
+            id: "evil-1".into(),
+            name: "../../pwned.txt".into(),
+            etag: Some("\"e1\"".into()),
+            ctag: None,
+            size: Some(4),
+            file: Some(FileFacet {
+                mime_type: None,
+                hashes: Some(HashesFacet {
+                    quick_xor_hash: Some(quickxorhash_base64(b"evil")),
+                    sha1_hash: None,
+                    sha256_hash: None,
+                }),
+            }),
+            folder: None,
+            deleted: None,
+            parent_reference: Some(ItemReference {
+                drive_id: None,
+                id: Some("root".into()),
+                path: Some("/drive/root:".into()),
+            }),
+            last_modified_date_time: None,
+        }],
+    });
+
+    let err = client.sync_once();
+    assert!(
+        matches!(err, Err(CoreError::SecurityViolation { .. })),
+        "expected SecurityViolation on traversal payload, got {err:?}"
+    );
+    assert!(!ws.join("pwned.txt").exists());
+    assert!(!dir_a.join("pwned.txt").exists());
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[cfg(unix)]
+#[test]
+fn live_unix_symlink_escape_fifo_socket_safety_and_executable_bit_preservation() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    let server = LiveMockGraphServer::start().expect("start mock server");
+    let ws = temp_workspace("unix-security-exec");
+    let dir_a = ws.join("client_a");
+    let dir_b = ws.join("client_b");
+    let outside = ws.join("outside_secrets");
+    fs::create_dir_all(&dir_a).expect("mkdir a");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    fs::write(outside.join("passwords.txt"), b"SUPER_SECRET_DO_NOT_UPLOAD").expect("secret");
+
+    // 1. Create escaping file symlink, escaping dir symlink, Unix socket, and named FIFO pipe in sync root!
+    symlink(outside.join("passwords.txt"), dir_a.join("escape_file.txt")).expect("symlink file");
+    symlink(&outside, dir_a.join("escape_dir")).expect("symlink dir");
+    let _sock = UnixListener::bind(dir_a.join("daemon.sock")).expect("bind unix socket");
+    let fifo_status = Command::new("mkfifo")
+        .arg(dir_a.join("blocking.fifo"))
+        .status()
+        .expect("run mkfifo");
+    assert!(fifo_status.success(), "mkfifo failed");
+
+    // 2. Create a normal executable script (`chmod 0755`).
+    write_file(&dir_a, "bin/deploy.sh", b"#!/bin/sh\necho v1\n");
+    fs::set_permissions(
+        dir_a.join("bin/deploy.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod +x");
+
+    let mut client_a = DiskSyncClient::open(make_client_config(
+        dir_a.clone(),
+        "host-a",
+        server.base_url(),
+    ))
+    .expect("open A");
+    let mut client_b = DiskSyncClient::open(make_client_config(
+        dir_b.clone(),
+        "host-b",
+        server.base_url(),
+    ))
+    .expect("open B");
+
+    // Sync MUST complete quickly without hanging on FIFO and without leaking escaping symlinks!
+    let rep_a1 = client_a.sync_once().expect("sync A1");
+    let skipped_kinds: BTreeSet<LocalSpecialKind> = rep_a1
+        .skipped_special_entries
+        .iter()
+        .map(|s| s.kind)
+        .collect();
+    assert!(skipped_kinds.contains(&LocalSpecialKind::SymlinkEscape));
+    assert!(skipped_kinds.contains(&LocalSpecialKind::Socket));
+    assert!(skipped_kinds.contains(&LocalSpecialKind::Fifo));
+
+    let srv_files = server.active_files();
+    assert_eq!(srv_files.len(), 1);
+    assert!(srv_files.contains_key("bin/deploy.sh"));
+    assert!(!srv_files.contains_key("escape_file.txt"));
+    assert!(!srv_files.contains_key("escape_dir/passwords.txt"));
+
+    // Verify executable bit tracked in SQLite DB and preserved across remote download update + dehydrate/hydrate!
+    let tracked = client_a
+        .db()
+        .get_item_by_path("bin/deploy.sh")
+        .expect("get")
+        .expect("tracked");
+    assert!(tracked.is_executable);
+
+    // Client B updates `bin/deploy.sh`; Client A downloads v2 atomically and MUST keep `+x`!
+    client_b.sync_once().expect("B1");
+    write_file(&dir_b, "bin/deploy.sh", b"#!/bin/sh\necho v2\n");
+    client_b.sync_once().expect("B2");
+    client_a.sync_once().expect("A2 download v2");
+    assert_eq!(
+        fs::read(dir_a.join("bin/deploy.sh")).expect("read v2"),
+        b"#!/bin/sh\necho v2\n"
+    );
+    assert!(
+        is_file_executable(&fs::symlink_metadata(dir_a.join("bin/deploy.sh")).expect("meta")),
+        "executable bit must survive atomic remote update!"
+    );
+
+    // Dehydrate -> Hydrate must also preserve `+x`!
+    client_a.dehydrate_file("bin/deploy.sh").expect("dehydrate");
+    assert!(!dir_a.join("bin/deploy.sh").exists());
+    client_a.hydrate_file("bin/deploy.sh").expect("hydrate");
+    assert!(
+        is_file_executable(&fs::symlink_metadata(dir_a.join("bin/deploy.sh")).expect("meta")),
+        "executable bit must survive dehydrate -> hydrate!"
     );
 
     let _ = fs::remove_dir_all(&ws);

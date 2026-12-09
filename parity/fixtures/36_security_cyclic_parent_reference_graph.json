@@ -1,0 +1,37 @@
+{
+  "kind": "security_graph_cycles",
+  "self_cycle_page": {
+    "@odata.deltaLink": "http://localhost/delta?token=1",
+    "value": [
+      {
+        "id": "node-self",
+        "name": "loop.txt",
+        "parentReference": { "id": "node-self", "path": "/drive/root:" },
+        "file": { "hashes": { "quickXorHash": "qxh" } }
+      }
+    ]
+  },
+  "multi_node_cycle_page": {
+    "@odata.deltaLink": "http://localhost/delta?token=2",
+    "value": [
+      {
+        "id": "node-a",
+        "name": "a",
+        "parentReference": { "id": "node-c", "path": "/drive/root:" },
+        "folder": {}
+      },
+      {
+        "id": "node-b",
+        "name": "b",
+        "parentReference": { "id": "node-a", "path": "/drive/root:/a" },
+        "folder": {}
+      },
+      {
+        "id": "node-c",
+        "name": "c",
+        "parentReference": { "id": "node-b", "path": "/drive/root:/a/b" },
+        "folder": {}
+      }
+    ]
+  }
+}

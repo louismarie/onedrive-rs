@@ -1,0 +1,24 @@
+{
+  "kind": "watch_coalescer",
+  "debounce_ms": 200,
+  "sync_list": "/Projects/Active/*\n!*.pdf\n",
+  "events": [
+    { "rel_path": "Projects/Active/.doc.md.tmp", "kind": "create", "timestamp_ms": 100 },
+    { "rel_path": "Projects/Active/.doc.md.tmp", "kind": "modify", "timestamp_ms": 115 },
+    { "rel_path": "Projects/Active/.doc.md.tmp", "kind": "modify", "timestamp_ms": 130 },
+    { "rel_path": "Projects/Active/.doc.md.tmp", "kind": "rename_pair", "to": "Projects/Active/doc.md", "timestamp_ms": 145 },
+    { "rel_path": "Projects/Active/~$doc.docx", "kind": "create", "timestamp_ms": 150 },
+    { "rel_path": "Projects/Active/file.bin.part", "kind": "create", "timestamp_ms": 155 },
+    { "rel_path": "Projects/Active/ephemeral.txt", "kind": "create", "timestamp_ms": 160 },
+    { "rel_path": "Projects/Active/ephemeral.txt", "kind": "remove", "timestamp_ms": 170 },
+    { "rel_path": "Projects/Active/spec.pdf", "kind": "create", "timestamp_ms": 175 },
+    { "rel_path": "Projects/Archive/old.txt", "kind": "modify", "timestamp_ms": 180 },
+    { "rel_path": "Projects/Active/notes.txt", "kind": "modify", "timestamp_ms": 185 },
+    { "rel_path": "Projects/Active/notes.txt", "kind": "modify", "timestamp_ms": 195 }
+  ],
+  "flush_at_ms": 450,
+  "expected_events": [
+    { "rel_path": "Projects/Active/doc.md", "kind": { "kind": "upsert" } },
+    { "rel_path": "Projects/Active/notes.txt", "kind": { "kind": "upsert" } }
+  ]
+}

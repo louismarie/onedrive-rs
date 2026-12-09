@@ -1,4 +1,4 @@
-use crate::policy::{validate_paths, IgnoreRules, ValidationReport};
+use crate::policy::{validate_paths, IgnoreRules, SyncList, ValidationReport};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -76,6 +76,8 @@ pub struct SyncEntry {
     pub ctag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtime_secs: Option<i64>,
+    #[serde(default)]
+    pub is_executable: bool,
 }
 
 impl SyncEntry {
@@ -92,6 +94,7 @@ impl SyncEntry {
             etag: None,
             ctag: None,
             mtime_secs: None,
+            is_executable: false,
         }
     }
 
@@ -108,6 +111,7 @@ impl SyncEntry {
             etag: None,
             ctag: None,
             mtime_secs: None,
+            is_executable: false,
         }
     }
 }
@@ -115,12 +119,14 @@ impl SyncEntry {
 /// Deterministic snapshot of a directory tree keyed by slash-separated relative path.
 pub type TreeSnapshot = BTreeMap<String, SyncEntry>;
 
-/// Configuration governing sync planning, ignore filtering, path validation, and conflict naming.
+/// Configuration governing sync planning, ignore filtering, selective sync, path validation, and conflict naming.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyncConfig {
     pub host_name: String,
     #[serde(default)]
     pub ignore_rules: IgnoreRules,
+    #[serde(default)]
+    pub sync_list: SyncList,
     #[serde(default = "default_true")]
     pub validate_paths: bool,
 }
@@ -134,6 +140,7 @@ impl Default for SyncConfig {
         Self {
             host_name: "local".to_string(),
             ignore_rules: IgnoreRules::default(),
+            sync_list: SyncList::default(),
             validate_paths: true,
         }
     }
@@ -325,13 +332,11 @@ pub fn plan_three_way_sync(
 ) -> SyncPlan {
     let mut ignored_set = BTreeSet::new();
 
-    // Step 1: Ignore filtering
+    // Step 1: Ignore & selective-sync (`sync_list`) filtering
     let mut local_filtered = TreeSnapshot::new();
     for (p, e) in local {
-        if config
-            .ignore_rules
-            .is_ignored(p, e.kind == EntryKind::Folder)
-        {
+        let is_dir = e.kind == EntryKind::Folder;
+        if config.ignore_rules.is_ignored(p, is_dir) || !config.sync_list.is_included(p, is_dir) {
             ignored_set.insert(p.clone());
         } else {
             local_filtered.insert(p.clone(), e.clone());
@@ -340,10 +345,8 @@ pub fn plan_three_way_sync(
 
     let mut remote_filtered = TreeSnapshot::new();
     for (p, e) in remote {
-        if config
-            .ignore_rules
-            .is_ignored(p, e.kind == EntryKind::Folder)
-        {
+        let is_dir = e.kind == EntryKind::Folder;
+        if config.ignore_rules.is_ignored(p, is_dir) || !config.sync_list.is_included(p, is_dir) {
             ignored_set.insert(p.clone());
         } else {
             remote_filtered.insert(p.clone(), e.clone());
@@ -352,10 +355,8 @@ pub fn plan_three_way_sync(
 
     let mut base_filtered = TreeSnapshot::new();
     for (p, e) in baseline {
-        if !config
-            .ignore_rules
-            .is_ignored(p, e.kind == EntryKind::Folder)
-        {
+        let is_dir = e.kind == EntryKind::Folder;
+        if !config.ignore_rules.is_ignored(p, is_dir) && config.sync_list.is_included(p, is_dir) {
             base_filtered.insert(p.clone(), e.clone());
         }
     }

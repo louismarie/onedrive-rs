@@ -1,0 +1,10 @@
+{
+  "kind": "watch_daemon_live",
+  "debounce_ms": 75,
+  "poll_interval_ms": 120,
+  "temp_path": "docs/.report.md.tmp",
+  "target_path": "docs/report.md",
+  "final_content": "# Quarterly Report\nSaved atomically via .tmp rename.\n",
+  "remote_path": "cloud/notice.txt",
+  "remote_content": "Remote push received by watch daemon."
+}

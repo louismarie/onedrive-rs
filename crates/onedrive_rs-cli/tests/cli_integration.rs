@@ -134,3 +134,54 @@ fn cli_sync_exposes_graph_url_and_requires_target() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_watch_help_and_sync_list_filtering() {
+    let help = Command::new(bin())
+        .args(["watch", "--help"])
+        .output()
+        .expect("run watch --help");
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).expect("utf8");
+    assert!(help_text.contains("--local"));
+    assert!(help_text.contains("--graph-url"));
+    assert!(help_text.contains("--debounce-ms"));
+    assert!(help_text.contains("--poll-interval-ms"));
+    assert!(help_text.contains("--sync-list"));
+    assert!(help_text.contains("--max-cycles"));
+    assert!(help_text.contains("--poll-fallback"));
+
+    // Test `--sync-list` selective sync filtering on `onedrive-rs sync`
+    let dir = temp_dir("sync-list-cli");
+    let local = dir.join("local");
+    let remote = dir.join("remote");
+    fs::create_dir_all(local.join("Projects/Active")).expect("mkdir");
+    fs::create_dir_all(local.join("Projects/Archive")).expect("mkdir");
+    fs::create_dir_all(&remote).expect("mkdir");
+
+    fs::write(local.join("Projects/Active/spec.md"), b"active").expect("write");
+    fs::write(local.join("Projects/Active/draft.pdf"), b"pdf").expect("write");
+    fs::write(local.join("Projects/Archive/old.txt"), b"archive").expect("write");
+    let sl_path = dir.join("custom_sync_list");
+    fs::write(&sl_path, "/Projects/Active/*\n!*.pdf\n").expect("write sync_list");
+
+    let out = Command::new(bin())
+        .args([
+            "sync",
+            "--local",
+            local.to_str().expect("utf8"),
+            "--mock-remote",
+            remote.to_str().expect("utf8"),
+            "--sync-list",
+            sl_path.to_str().expect("utf8"),
+            "--json",
+        ])
+        .output()
+        .expect("run sync with sync-list");
+    assert!(out.status.success());
+    assert!(remote.join("Projects/Active/spec.md").is_file());
+    assert!(!remote.join("Projects/Active/draft.pdf").exists());
+    assert!(!remote.join("Projects/Archive/old.txt").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}

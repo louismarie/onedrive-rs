@@ -2,12 +2,14 @@
 
 use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
-    compute_retry_delay, plan_sync, plan_three_way_sync, quickxorhash_base64, quickxorhash_file,
-    quickxorhash_hex, validate_paths, CoreError, DeltaAccumulator, DeltaPage, DeltaPageStatus,
-    DiskSyncClient, DiskSyncConfig, HttpGraphClient, HttpGraphConfig, MockClient, MockGraphServer,
-    PendingUpload, PlaceholderState, QuickXorHash, SyncAction, SyncConfig, SyncDb, SyncEntry,
-    SyncRunOptions, SyncState, TrackedItem, TreeSnapshot, UploadSessionState,
-    UPLOAD_CHUNK_ALIGNMENT,
+    compute_retry_delay, is_file_executable, plan_sync, plan_three_way_sync, quickxorhash_base64,
+    quickxorhash_file, quickxorhash_hex, run_watch_loop, scan_directory_tree, validate_paths,
+    validate_remote_drive_item, CoalescedEvent, CoreError, DeltaAccumulator, DeltaPage,
+    DeltaPageStatus, DiskSyncClient, DiskSyncConfig, DriveItem, EventCoalescer, HttpGraphClient,
+    HttpGraphConfig, IgnoreRules, LocalSpecialKind, MockClient, MockGraphServer, PendingUpload,
+    PlaceholderState, QuickXorHash, RawFsEvent, RawFsEventKind, SyncAction, SyncConfig, SyncDb,
+    SyncEntry, SyncList, SyncRunOptions, SyncState, TrackedItem, TreeSnapshot, UploadSessionState,
+    WatchConfig, WatchShutdownToken, UPLOAD_CHUNK_ALIGNMENT,
 };
 use onedrive_rs_parity::LiveMockGraphServer;
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Parser)]
@@ -107,6 +110,17 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
         "two_client_disk_conflict" => eval_two_client_disk_conflict(fixture),
         "placeholder_lifecycle" => eval_placeholder_lifecycle(fixture),
         "onedriveignore_disk_live" => eval_onedriveignore_disk_live(fixture),
+        "watch_coalescer" => eval_watch_coalescer(fixture),
+        "watch_daemon_live" => eval_watch_daemon_live(fixture),
+        "selective_sync_rules" => eval_selective_sync_rules(fixture),
+        "selective_sync_toggle_live" => eval_selective_sync_toggle_live(fixture),
+        "delta_410_live" => eval_delta_410_live(fixture),
+        "delta_resync_code_live" => eval_delta_resync_code_live(fixture),
+        "security_graph_traversal" => eval_security_graph_traversal(fixture),
+        "security_graph_cycles" => eval_security_graph_cycles(fixture),
+        "security_local_specials_live" => eval_security_local_specials_live(fixture),
+        "security_exec_bit_live" => eval_security_exec_bit_live(fixture),
+        "scale_10000_disk_sqlite" => eval_scale_10000_disk_sqlite(fixture),
         other => Err(format!("unknown parity fixture kind '{other}'").into()),
     }
 }
@@ -750,17 +764,25 @@ fn collect_synced_disk_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, s
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let lower = name.to_ascii_lowercase();
             if name.starts_with(".onedrive-rs-state.db")
                 || name.starts_with(".onedrive-rs-tmp-")
                 || name == ".onedriveignore"
+                || name == "sync_list"
                 || name == ".DS_Store"
                 || name.starts_with("~$")
+                || lower == "desktop.ini"
+                || lower.ends_with(".part")
+                || lower.ends_with(".crdownload")
             {
                 continue;
             }
-            if p.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() {
                 walk(root, &p, out)?;
-            } else if p.is_file() {
+            } else if meta.is_file() {
                 let rel = p
                     .strip_prefix(root)
                     .map_err(std::io::Error::other)?
@@ -1482,6 +1504,751 @@ fn eval_onedriveignore_disk_live(
 }
 
 // ---------------------------------------------------------------------------
+// Pass 3 Evaluators: Watch Daemon, Selective Sync, 410 Recovery, Security, 10k Disk+SQLite
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct RawEventSpec {
+    rel_path: String,
+    kind: String,
+    #[serde(default)]
+    to: Option<String>,
+    timestamp_ms: u64,
+    #[serde(default)]
+    is_dir: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct WatchCoalescerFixture {
+    debounce_ms: u64,
+    #[serde(default)]
+    sync_list: Option<String>,
+    events: Vec<RawEventSpec>,
+    flush_at_ms: u64,
+    expected_events: Vec<CoalescedEvent>,
+}
+
+fn eval_watch_coalescer(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: WatchCoalescerFixture = serde_json::from_value(fixture)?;
+    let mut coalescer = EventCoalescer::new(f.debounce_ms);
+    let ignore = IgnoreRules::default();
+    let sync_list = f
+        .sync_list
+        .as_deref()
+        .map(SyncList::parse)
+        .unwrap_or_default();
+
+    for ev in &f.events {
+        let kind = match ev.kind.as_str() {
+            "create" => RawFsEventKind::Create,
+            "modify" => RawFsEventKind::Modify,
+            "remove" => RawFsEventKind::Remove,
+            "rename_from" => RawFsEventKind::RenameFrom,
+            "rename_to" => RawFsEventKind::RenameTo,
+            "rename_pair" => RawFsEventKind::RenamePair {
+                to: ev.to.clone().unwrap_or_default(),
+            },
+            other => return Err(format!("unknown raw event kind '{other}'").into()),
+        };
+        coalescer.push(RawFsEvent {
+            rel_path: ev.rel_path.clone(),
+            kind,
+            timestamp_ms: ev.timestamp_ms,
+            is_dir: ev.is_dir,
+        });
+    }
+
+    let got = coalescer.flush_ready(f.flush_at_ms, &ignore, &sync_list);
+    let ok = got == f.expected_events;
+    Ok((
+        ok,
+        format!(
+            "raw_events={} coalesced={} (zero_tmp={})",
+            f.events.len(),
+            got.len(),
+            got.iter().all(|e| !e.rel_path.ends_with(".tmp"))
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct WatchDaemonLiveFixture {
+    debounce_ms: u64,
+    poll_interval_ms: u64,
+    temp_path: String,
+    target_path: String,
+    final_content: String,
+    remote_path: String,
+    remote_content: String,
+}
+
+fn eval_watch_daemon_live(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: WatchDaemonLiveFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    let guard = TempDirGuard::new("watch-daemon-live")?;
+    let dir_a = guard.path().join("client_a");
+    fs::create_dir_all(&dir_a)?;
+
+    let mut client = DiskSyncClient::open(make_fast_disk_config(
+        dir_a.clone(),
+        "watch-host",
+        server.base_url(),
+    ))?;
+
+    let shutdown = WatchShutdownToken::new();
+    let shutdown_bg = shutdown.clone();
+    let watch_cfg = WatchConfig {
+        debounce_ms: f.debounce_ms,
+        poll_interval_ms: f.poll_interval_ms,
+        use_poll_fallback: false,
+        initial_sync: true,
+        max_cycles: None,
+    };
+
+    let handle = thread::spawn(move || run_watch_loop(&mut client, watch_cfg, shutdown_bg));
+    thread::sleep(Duration::from_millis(60));
+
+    // Real atomic editor save on disk: write .tmp -> update .tmp -> rename to target
+    write_disk_file(&dir_a, &f.temp_path, b"partial-editor-buffer")?;
+    write_disk_file(&dir_a, &f.temp_path, f.final_content.as_bytes())?;
+    fs::rename(dir_a.join(&f.temp_path), dir_a.join(&f.target_path))?;
+    // Push remote update to verify continuous remote polling
+    server.put_file_direct(&f.remote_path, f.remote_content.as_bytes().to_vec());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let up_ok = server
+            .active_files()
+            .get(&f.target_path)
+            .is_some_and(|b| b == f.final_content.as_bytes());
+        let dl_ok = dir_a.join(&f.remote_path).is_file();
+        if up_ok && dl_ok {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    shutdown.trigger();
+    let stats = handle.join().map_err(|_| "watch thread panicked")??;
+
+    let uploaded = server.put_request_paths();
+    let target_uploads = uploaded.iter().filter(|p| *p == &f.target_path).count();
+    let zero_tmp = uploaded.iter().all(|p| !p.ends_with(".tmp"));
+    let remote_pulled = fs::read(dir_a.join(&f.remote_path))
+        .ok()
+        .is_some_and(|b| b == f.remote_content.as_bytes());
+    let server_exact = server
+        .active_files()
+        .get(&f.target_path)
+        .is_some_and(|b| b == f.final_content.as_bytes());
+
+    let ok =
+        stats.stopped_cleanly && target_uploads == 1 && zero_tmp && remote_pulled && server_exact;
+    Ok((
+        ok,
+        format!(
+            "cycles={} target_uploads={target_uploads} zero_tmp={zero_tmp} remote_pulled={remote_pulled}",
+            stats.sync_cycles
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectiveRuleCase {
+    path: String,
+    is_dir: bool,
+    expected_included: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectiveSyncRulesFixture {
+    sync_list: String,
+    cases: Vec<SelectiveRuleCase>,
+}
+
+fn eval_selective_sync_rules(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: SelectiveSyncRulesFixture = serde_json::from_value(fixture)?;
+    let list = SyncList::parse(&f.sync_list);
+    let mut matched = 0usize;
+    for case in &f.cases {
+        let got = list.is_included(&case.path, case.is_dir);
+        if got != case.expected_included {
+            return Ok((
+                false,
+                format!(
+                    "mismatch on '{}' (is_dir={}): got={got}, expected={}",
+                    case.path, case.is_dir, case.expected_included
+                ),
+            ));
+        }
+        matched += 1;
+    }
+    Ok((true, format!("verified {matched} selective-sync rules")))
+}
+
+#[derive(Debug, Deserialize)]
+struct SelectiveSyncToggleFixture {
+    initial_files: BTreeMap<String, String>,
+    restricted_sync_list: String,
+    reexpanded_sync_list: String,
+    expected_local_when_restricted: Vec<String>,
+    expected_local_when_reexpanded: Vec<String>,
+}
+
+fn eval_selective_sync_toggle_live(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: SelectiveSyncToggleFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    let guard = TempDirGuard::new("selective-toggle")?;
+    let dir_a = guard.path().join("client_a");
+    let mut client_a = DiskSyncClient::open(make_fast_disk_config(
+        dir_a.clone(),
+        "host-a",
+        server.base_url(),
+    ))?;
+
+    for (p, c) in &f.initial_files {
+        write_disk_file(&dir_a, p, c.as_bytes())?;
+    }
+    client_a.sync_once()?;
+
+    // Toggle folder/files OUT of sync_list
+    client_a.set_sync_list(SyncList::parse(&f.restricted_sync_list));
+    let rep_evict = client_a.sync_once()?;
+    let local_restricted: Vec<String> =
+        collect_synced_disk_files(&dir_a)?.keys().cloned().collect();
+    let zero_remote_deletes = server.delete_request_count() == 0;
+    let remote_intact = server.active_files().len() == f.initial_files.len();
+
+    // Toggle folder BACK into sync_list
+    client_a.set_sync_list(SyncList::parse(&f.reexpanded_sync_list));
+    client_a.sync_once()?;
+    let local_reexpanded: Vec<String> =
+        collect_synced_disk_files(&dir_a)?.keys().cloned().collect();
+
+    let ok = local_restricted == f.expected_local_when_restricted
+        && zero_remote_deletes
+        && remote_intact
+        && local_reexpanded == f.expected_local_when_reexpanded;
+    Ok((
+        ok,
+        format!(
+            "evicted={} remote_deletes={} remote_files={} restored={}",
+            rep_evict.selective_sync_evicted,
+            server.delete_request_count(),
+            server.active_files().len(),
+            local_reexpanded.len()
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct Delta410LiveFixture {
+    delta_page_size: usize,
+    baseline_files: BTreeMap<String, String>,
+    remote_deletes: Vec<String>,
+    remote_writes: BTreeMap<String, String>,
+    local_writes: BTreeMap<String, String>,
+    expected_conflict_copy: String,
+}
+
+fn eval_delta_410_live(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: Delta410LiveFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    server.set_delta_page_size(f.delta_page_size);
+    let guard = TempDirGuard::new("delta-410")?;
+    let dir_a = guard.path().join("client_a");
+
+    let mut client = DiskSyncClient::open(make_fast_disk_config(
+        dir_a.clone(),
+        "host-a",
+        server.base_url(),
+    ))?;
+
+    for (p, c) in &f.baseline_files {
+        write_disk_file(&dir_a, p, c.as_bytes())?;
+    }
+    client.sync_once()?;
+
+    // Remote out-of-band mutations + 410 Gone delta token expiration
+    for p in &f.remote_deletes {
+        let _ = server.delete_file_direct(p);
+    }
+    for (p, c) in &f.remote_writes {
+        server.put_file_direct(p, c.as_bytes().to_vec());
+    }
+    server.expire_all_delta_tokens();
+
+    // Concurrent local dirty edits
+    for (p, c) in &f.local_writes {
+        write_disk_file(&dir_a, p, c.as_bytes())?;
+    }
+
+    let rep = client.sync_once()?;
+    let local_files = collect_synced_disk_files(&dir_a)?;
+    let srv_files = server.active_files();
+
+    let silent_del_applied = !local_files.contains_key("silent_remote_delete.txt");
+    let dirty_edit_survived = srv_files
+        .get("deleted_remote_dirty_local.txt")
+        .is_some_and(|b| b == f.local_writes["deleted_remote_dirty_local.txt"].as_bytes());
+    let conflict_preserved = srv_files.contains_key(&f.expected_conflict_copy);
+    let converged = local_files == srv_files;
+    let idempotent = client.sync_once()?.plan.is_empty();
+
+    let ok = rep.resync_410_recovered
+        && silent_del_applied
+        && dirty_edit_survived
+        && conflict_preserved
+        && converged
+        && idempotent;
+    Ok((
+        ok,
+        format!(
+            "recovered={} silent_del={silent_del_applied} dirty_kept={dirty_edit_survived} conflict={conflict_preserved} converged={converged}",
+            rep.resync_410_recovered
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct DeltaResyncCodeFixture {
+    forced_status: u16,
+    delta_page_size: usize,
+    baseline_files: BTreeMap<String, String>,
+    remote_writes: BTreeMap<String, String>,
+    local_writes: BTreeMap<String, String>,
+}
+
+fn eval_delta_resync_code_live(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: DeltaResyncCodeFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    server.set_delta_page_size(f.delta_page_size);
+    let guard = TempDirGuard::new("delta-resync-code")?;
+    let dir_a = guard.path().join("client_a");
+
+    let mut client = DiskSyncClient::open(make_fast_disk_config(
+        dir_a.clone(),
+        "host-a",
+        server.base_url(),
+    ))?;
+
+    for (p, c) in &f.baseline_files {
+        write_disk_file(&dir_a, p, c.as_bytes())?;
+    }
+    client.sync_once()?;
+
+    for (p, c) in &f.remote_writes {
+        server.put_file_direct(p, c.as_bytes().to_vec());
+    }
+    for (p, c) in &f.local_writes {
+        write_disk_file(&dir_a, p, c.as_bytes())?;
+    }
+    server.force_next_delta_resync_required(f.forced_status);
+
+    let rep = client.sync_once()?;
+    let converged = collect_synced_disk_files(&dir_a)? == server.active_files();
+    let ok = rep.resync_410_recovered && converged && rep.delta_pages_fetched >= 2;
+    Ok((
+        ok,
+        format!(
+            "status={} recovered={} pages={} converged={converged}",
+            f.forced_status, rep.resync_410_recovered, rep.delta_pages_fetched
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct SecurityTraversalFixture {
+    malicious_items: Vec<DriveItem>,
+}
+
+fn eval_security_graph_traversal(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: SecurityTraversalFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    let guard = TempDirGuard::new("sec-traversal")?;
+    let dir_a = guard.path().join("client_a");
+    let mut client = DiskSyncClient::open(make_fast_disk_config(
+        dir_a.clone(),
+        "host-a",
+        server.base_url(),
+    ))?;
+
+    let mut rejected = 0usize;
+    for item in &f.malicious_items {
+        if matches!(
+            validate_remote_drive_item(item),
+            Err(CoreError::SecurityViolation { .. })
+        ) {
+            rejected += 1;
+        }
+    }
+
+    // Also inject the first malicious item over live HTTP delta and confirm DiskSyncClient rejects it!
+    let mut live_rejected = false;
+    if let Some(first) = f.malicious_items.first().cloned() {
+        server.inject_raw_delta_page(DeltaPage {
+            odata_context: None,
+            odata_next_link: None,
+            odata_delta_link: Some(format!("{}/me/drive/root/delta?token=1", server.base_url())),
+            value: vec![first],
+        });
+        live_rejected = matches!(client.sync_once(), Err(CoreError::SecurityViolation { .. }));
+    }
+
+    let ok = rejected == f.malicious_items.len() && live_rejected;
+    Ok((
+        ok,
+        format!(
+            "rejected={rejected}/{} live_http_rejected={live_rejected}",
+            f.malicious_items.len()
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct SecurityCyclesFixture {
+    self_cycle_page: DeltaPage,
+    multi_node_cycle_page: DeltaPage,
+}
+
+fn eval_security_graph_cycles(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: SecurityCyclesFixture = serde_json::from_value(fixture)?;
+    let mut acc1 = DeltaAccumulator::new();
+    let self_rejected = matches!(
+        acc1.apply_page(f.self_cycle_page),
+        Err(CoreError::SecurityViolation { .. })
+    );
+
+    let mut acc2 = DeltaAccumulator::new();
+    let multi_rejected = matches!(
+        acc2.apply_page(f.multi_node_cycle_page),
+        Err(CoreError::SecurityViolation { .. })
+    );
+
+    let ok = self_rejected
+        && multi_rejected
+        && acc1.items_by_id.is_empty()
+        && acc2.items_by_id.is_empty();
+    Ok((
+        ok,
+        format!("self_cycle_rejected={self_rejected} multi_cycle_rejected={multi_rejected}"),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct SecurityLocalSpecialsFixture {
+    valid_file: String,
+    valid_content: String,
+    outside_secret_content: String,
+}
+
+fn eval_security_local_specials_live(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: SecurityLocalSpecialsFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    let guard = TempDirGuard::new("sec-specials")?;
+    let dir_a = guard.path().join("client_a");
+    let outside = guard.path().join("outside");
+    fs::create_dir_all(&dir_a)?;
+    fs::create_dir_all(&outside)?;
+    fs::write(
+        outside.join("secret.txt"),
+        f.outside_secret_content.as_bytes(),
+    )?;
+    write_disk_file(&dir_a, &f.valid_file, f.valid_content.as_bytes())?;
+
+    #[cfg(unix)]
+    let _sock_guard = {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+
+        symlink(outside.join("secret.txt"), dir_a.join("escape_file.txt"))?;
+        symlink(&outside, dir_a.join("escape_dir"))?;
+        let sock = UnixListener::bind(dir_a.join("ipc.sock"))?;
+        let _ = Command::new("mkfifo")
+            .arg(dir_a.join("pipe.fifo"))
+            .status()?;
+        Some(sock)
+    };
+
+    let mut client = DiskSyncClient::open(make_fast_disk_config(
+        dir_a.clone(),
+        "host-a",
+        server.base_url(),
+    ))?;
+    let rep = client.sync_once()?;
+
+    let srv = server.active_files();
+    let only_valid_uploaded = srv.len() == 1
+        && srv
+            .get(&f.valid_file)
+            .is_some_and(|b| b == f.valid_content.as_bytes());
+
+    #[cfg(unix)]
+    let specials_detected = {
+        let kinds: BTreeSet<LocalSpecialKind> =
+            rep.skipped_special_entries.iter().map(|s| s.kind).collect();
+        kinds.contains(&LocalSpecialKind::SymlinkEscape)
+            && kinds.contains(&LocalSpecialKind::Socket)
+            && kinds.contains(&LocalSpecialKind::Fifo)
+    };
+    #[cfg(not(unix))]
+    let specials_detected = true;
+
+    let ok = only_valid_uploaded && specials_detected;
+    Ok((
+        ok,
+        format!(
+            "uploaded={} skipped_specials={} no_secret_leak={only_valid_uploaded}",
+            srv.len(),
+            rep.skipped_special_entries.len()
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct SecurityExecBitFixture {
+    script_path: String,
+    v1_content: String,
+    v2_content: String,
+}
+
+fn eval_security_exec_bit_live(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: SecurityExecBitFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    let guard = TempDirGuard::new("sec-exec")?;
+    let dir_a = guard.path().join("client_a");
+    let dir_b = guard.path().join("client_b");
+
+    write_disk_file(&dir_a, &f.script_path, f.v1_content.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            dir_a.join(&f.script_path),
+            fs::Permissions::from_mode(0o755),
+        )?;
+    }
+
+    let mut client_a = DiskSyncClient::open(make_fast_disk_config(
+        dir_a.clone(),
+        "host-a",
+        server.base_url(),
+    ))?;
+    let mut client_b = DiskSyncClient::open(make_fast_disk_config(
+        dir_b.clone(),
+        "host-b",
+        server.base_url(),
+    ))?;
+
+    client_a.sync_once()?;
+    client_b.sync_once()?;
+    write_disk_file(&dir_b, &f.script_path, f.v2_content.as_bytes())?;
+    client_b.sync_once()?;
+    client_a.sync_once()?;
+
+    let updated_ok = fs::read(dir_a.join(&f.script_path))? == f.v2_content.as_bytes();
+    #[cfg(unix)]
+    let exec_after_update = is_file_executable(&fs::symlink_metadata(dir_a.join(&f.script_path))?);
+    #[cfg(not(unix))]
+    let exec_after_update = true;
+
+    client_a.dehydrate_file(&f.script_path)?;
+    client_a.hydrate_file(&f.script_path)?;
+    #[cfg(unix)]
+    let exec_after_hydrate = is_file_executable(&fs::symlink_metadata(dir_a.join(&f.script_path))?);
+    #[cfg(not(unix))]
+    let exec_after_hydrate = true;
+
+    let ok = updated_ok && exec_after_update && exec_after_hydrate;
+    Ok((
+        ok,
+        format!(
+            "v2_ok={updated_ok} exec_after_update={exec_after_update} exec_after_hydrate={exec_after_hydrate}"
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct Scale10000DiskSqliteFixture {
+    file_count: usize,
+    dir_buckets: usize,
+    local_modifies: usize,
+    remote_modifies: usize,
+    local_renames: usize,
+    conflicts: usize,
+    max_total_ms: u128,
+}
+
+struct Scale10000Result {
+    scan_ms: u128,
+    sqlite_write_ms: u128,
+    sqlite_read_ms: u128,
+    plan_ms: u128,
+    total_ms: u128,
+    actions: usize,
+    ok: bool,
+}
+
+fn run_scale_10000_disk_sqlite(
+    f: &Scale10000DiskSqliteFixture,
+) -> Result<Scale10000Result, Box<dyn std::error::Error>> {
+    let guard = TempDirGuard::new("scale-10k-disk")?;
+    let root = guard.path().join("tree");
+    let db_path = guard.path().join("state.db");
+    let buckets = f.dir_buckets.max(1);
+
+    // Pre-create bucket directories and 10,000 real files on disk.
+    for b in 0..buckets {
+        fs::create_dir_all(root.join(format!("b_{b:03}")))?;
+    }
+    for i in 0..f.file_count {
+        let b = i % buckets;
+        let file_path = root.join(format!("b_{b:03}/f_{i:05}.txt"));
+        fs::write(file_path, format!("payload-{i:05}"))?;
+    }
+
+    // 1. Real disk scan + QuickXorHash of all 10,000 files
+    let t_scan = Instant::now();
+    let scanned = scan_directory_tree(&root, &IgnoreRules::default())?;
+    let scan_ms = t_scan.elapsed().as_millis();
+
+    // 2. Persist all 10,000 tracked items + bucket dirs atomically in SQLite WAL
+    let tracked_rows: Vec<TrackedItem> = scanned
+        .values()
+        .enumerate()
+        .map(|(idx, e)| TrackedItem {
+            item_id: format!("id-{idx:05}"),
+            path: e.path.clone(),
+            parent_id: Some("root".into()),
+            etag: Some(format!("\"e-{idx}\"")),
+            ctag: Some(format!("\"c-{idx}\"")),
+            quickxorhash: e.hash.clone(),
+            size: e.size,
+            mtime_ns: e.mtime_secs.map(|s| s * 1_000_000_000),
+            is_dir: e.kind == onedrive_rs_core::EntryKind::Folder,
+            placeholder_state: PlaceholderState::Hydrated,
+            local_inode: e.inode,
+            is_executable: e.is_executable,
+        })
+        .collect();
+
+    let t_db_write = Instant::now();
+    let mut db = SyncDb::open(&db_path)?;
+    db.upsert_items_atomic(&tracked_rows)?;
+    db.set_delta_link(Some("delta-10k-v1"))?;
+    let sqlite_write_ms = t_db_write.elapsed().as_millis();
+
+    // 3. Reload full 10,000-file baseline snapshot from SQLite WAL
+    let t_db_read = Instant::now();
+    let baseline = db.to_tree_snapshot()?;
+    let sqlite_read_ms = t_db_read.elapsed().as_millis();
+
+    // 4. Apply disjoint local/remote modifies, renames & conflicts and run 3-way sync planner
+    let mut local = baseline.clone();
+    let mut remote = baseline.clone();
+    let mut cursor = 0usize;
+
+    for _ in 0..f.local_modifies {
+        let p = format!("b_{:03}/f_{cursor:05}.txt", cursor % buckets);
+        if let Some(e) = local.get_mut(&p) {
+            e.hash = Some(format!("qxh-local-{cursor}"));
+        }
+        cursor += 1;
+    }
+    for _ in 0..f.remote_modifies {
+        let p = format!("b_{:03}/f_{cursor:05}.txt", cursor % buckets);
+        if let Some(e) = remote.get_mut(&p) {
+            e.hash = Some(format!("qxh-remote-{cursor}"));
+        }
+        cursor += 1;
+    }
+    for _ in 0..f.local_renames {
+        let old_p = format!("b_{:03}/f_{cursor:05}.txt", cursor % buckets);
+        let new_p = format!("b_{:03}/ren_{cursor:05}.txt", cursor % buckets);
+        if let Some(mut e) = local.remove(&old_p) {
+            e.path = new_p.clone();
+            local.insert(new_p, e);
+        }
+        cursor += 1;
+    }
+    for _ in 0..f.conflicts {
+        let p = format!("b_{:03}/f_{cursor:05}.txt", cursor % buckets);
+        if let Some(e) = local.get_mut(&p) {
+            e.hash = Some(format!("qxh-cl-{cursor}"));
+        }
+        if let Some(e) = remote.get_mut(&p) {
+            e.hash = Some(format!("qxh-cr-{cursor}"));
+        }
+        cursor += 1;
+    }
+
+    let t_plan = Instant::now();
+    let plan = plan_three_way_sync(&baseline, &local, &remote, &SyncConfig::default());
+    let plan_ms = t_plan.elapsed().as_millis();
+    let total_ms = scan_ms + sqlite_write_ms + sqlite_read_ms + plan_ms;
+
+    let expected_actions = f.local_modifies + f.remote_modifies + f.local_renames + f.conflicts;
+    let file_entries_in_db = baseline
+        .values()
+        .filter(|e| e.kind == onedrive_rs_core::EntryKind::File)
+        .count();
+    let ok = file_entries_in_db == f.file_count
+        && plan.actions.len() == expected_actions
+        && total_ms <= f.max_total_ms;
+
+    Ok(Scale10000Result {
+        scan_ms,
+        sqlite_write_ms,
+        sqlite_read_ms,
+        plan_ms,
+        total_ms,
+        actions: plan.actions.len(),
+        ok,
+    })
+}
+
+fn eval_scale_10000_disk_sqlite(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: Scale10000DiskSqliteFixture = serde_json::from_value(fixture)?;
+    let r = run_scale_10000_disk_sqlite(&f)?;
+    Ok((
+        r.ok,
+        format!(
+            "files={} actions={} scan={}ms db_write={}ms db_read={}ms plan={}ms total={}ms",
+            f.file_count,
+            r.actions,
+            r.scan_ms,
+            r.sqlite_write_ms,
+            r.sqlite_read_ms,
+            r.plan_ms,
+            r.total_ms
+        ),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Runner & Bench
 // ---------------------------------------------------------------------------
 
@@ -1594,15 +2361,33 @@ fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
         avg_plan_ms
     );
 
-    // 3. Full parity corpus (10 iterations)
+    // 3. 10,000-file real-disk scan + SQLite WAL persistence + 3-way sync plan benchmark
+    let scale10k = Scale10000DiskSqliteFixture {
+        file_count: 10_000,
+        dir_buckets: 100,
+        local_modifies: 50,
+        remote_modifies: 50,
+        local_renames: 25,
+        conflicts: 10,
+        max_total_ms: 15_000,
+    };
+    let r10k = run_scale_10000_disk_sqlite(&scale10k)?;
+    println!(
+        "10,000-file real-disk + SQLite WAL sync: total={} ms (scan={} ms, sqlite_write={} ms, sqlite_read={} ms, plan={} ms, actions={})",
+        r10k.total_ms, r10k.scan_ms, r10k.sqlite_write_ms, r10k.sqlite_read_ms, r10k.plan_ms, r10k.actions
+    );
+
+    // 4. Full parity corpus (3 iterations)
+    let corpus_iters = 3usize;
     let t_corpus = Instant::now();
-    for _ in 0..10 {
+    for _ in 0..corpus_iters {
         run_verify(true, false)?;
     }
+    let corpus_ms = t_corpus.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "10 full parity corpus iterations completed in {:.2} ms ({:.2} ms/iter)",
-        t_corpus.elapsed().as_secs_f64() * 1000.0,
-        (t_corpus.elapsed().as_secs_f64() * 1000.0) / 10.0
+        "{corpus_iters} full parity corpus iterations completed in {:.2} ms ({:.2} ms/iter)",
+        corpus_ms,
+        corpus_ms / corpus_iters as f64
     );
     Ok(())
 }

@@ -1,0 +1,16 @@
+{
+  "kind": "selective_sync_rules",
+  "sync_list": "# Selective sync: only Projects/Active minus PDFs, plus root README\n/Projects/Active/*\n!*.pdf\n/README.md\n",
+  "cases": [
+    { "path": "Projects", "is_dir": true, "expected_included": true },
+    { "path": "Projects/Active", "is_dir": true, "expected_included": true },
+    { "path": "Projects/Active/spec.md", "is_dir": false, "expected_included": true },
+    { "path": "Projects/Active/sub/data.csv", "is_dir": false, "expected_included": true },
+    { "path": "Projects/Active/draft.pdf", "is_dir": false, "expected_included": false },
+    { "path": "Projects/Active/sub/brochure.pdf", "is_dir": false, "expected_included": false },
+    { "path": "Projects/Archive", "is_dir": true, "expected_included": false },
+    { "path": "Projects/Archive/2024.txt", "is_dir": false, "expected_included": false },
+    { "path": "README.md", "is_dir": false, "expected_included": true },
+    { "path": "Other/notes.md", "is_dir": false, "expected_included": false }
+  ]
+}

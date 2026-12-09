@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const STATE_DB_FILENAME: &str = ".onedrive-rs-state.db";
 
 /// Current SQLite schema version.
-pub const DB_SCHEMA_VERSION: u32 = 1;
+pub const DB_SCHEMA_VERSION: u32 = 2;
 
 /// Files On-Demand placeholder hydration state persisted per tracked item.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -70,6 +70,8 @@ pub struct TrackedItem {
     pub placeholder_state: PlaceholderState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_inode: Option<u64>,
+    #[serde(default)]
+    pub is_executable: bool,
 }
 
 impl TrackedItem {
@@ -90,6 +92,7 @@ impl TrackedItem {
             etag: self.etag.clone(),
             ctag: self.ctag.clone(),
             mtime_secs: self.mtime_ns.map(|ns| ns.div_euclid(1_000_000_000)),
+            is_executable: self.is_executable,
         }
     }
 }
@@ -177,7 +180,8 @@ impl SyncDb {
                 mtime_ns          INTEGER,
                 is_dir            INTEGER NOT NULL DEFAULT 0,
                 placeholder_state TEXT NOT NULL DEFAULT 'hydrated',
-                local_inode       INTEGER
+                local_inode       INTEGER,
+                is_executable     INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_tracked_items_path ON tracked_items(path);
@@ -208,8 +212,27 @@ impl SyncDb {
             ",
         )?;
 
+        // Non-destructive migration for v1 databases missing `is_executable`.
+        let mut has_exec_col = false;
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(tracked_items)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for col in cols {
+                if col? == "is_executable" {
+                    has_exec_col = true;
+                }
+            }
+        }
+        if !has_exec_col {
+            self.conn.execute(
+                "ALTER TABLE tracked_items ADD COLUMN is_executable INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+
         self.conn.execute(
-            "INSERT OR IGNORE INTO sync_meta (key, value) VALUES ('schema_version', ?1)",
+            "INSERT INTO sync_meta (key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![DB_SCHEMA_VERSION.to_string()],
         )?;
         Ok(())
@@ -288,7 +311,7 @@ impl SyncDb {
         let row = self
             .conn
             .query_row(
-                "SELECT item_id, path, parent_id, etag, ctag, quickxorhash, size, mtime_ns, is_dir, placeholder_state, local_inode
+                "SELECT item_id, path, parent_id, etag, ctag, quickxorhash, size, mtime_ns, is_dir, placeholder_state, local_inode, is_executable
                  FROM tracked_items WHERE path = ?1",
                 params![path],
                 row_to_tracked_item,
@@ -305,7 +328,7 @@ impl SyncDb {
         let row = self
             .conn
             .query_row(
-                "SELECT item_id, path, parent_id, etag, ctag, quickxorhash, size, mtime_ns, is_dir, placeholder_state, local_inode
+                "SELECT item_id, path, parent_id, etag, ctag, quickxorhash, size, mtime_ns, is_dir, placeholder_state, local_inode, is_executable
                  FROM tracked_items WHERE item_id = ?1",
                 params![item_id],
                 row_to_tracked_item,
@@ -339,7 +362,7 @@ impl SyncDb {
     /// Lists all tracked items ordered deterministically by `path ASC`.
     pub fn list_items(&self) -> Result<Vec<TrackedItem>, CoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT item_id, path, parent_id, etag, ctag, quickxorhash, size, mtime_ns, is_dir, placeholder_state, local_inode
+            "SELECT item_id, path, parent_id, etag, ctag, quickxorhash, size, mtime_ns, is_dir, placeholder_state, local_inode, is_executable
              FROM tracked_items ORDER BY path ASC",
         )?;
         let rows = stmt.query_map([], row_to_tracked_item)?;
@@ -564,15 +587,15 @@ impl SyncDb {
 
 fn upsert_item_in_tx(tx: &rusqlite::Transaction<'_>, item: &TrackedItem) -> Result<(), CoreError> {
     // Clear any stale row occupying the same path under a different item_id (e.g. replaced item).
-    tx.execute(
-        "DELETE FROM tracked_items WHERE path = ?1 AND item_id != ?2",
-        params![item.path, item.item_id],
-    )?;
-    tx.execute(
+    let mut del_stmt =
+        tx.prepare_cached("DELETE FROM tracked_items WHERE path = ?1 AND item_id != ?2")?;
+    del_stmt.execute(params![item.path, item.item_id])?;
+
+    let mut ins_stmt = tx.prepare_cached(
         "INSERT INTO tracked_items (
             item_id, path, parent_id, etag, ctag, quickxorhash, size,
-            mtime_ns, is_dir, placeholder_state, local_inode
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            mtime_ns, is_dir, placeholder_state, local_inode, is_executable
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(item_id) DO UPDATE SET
             path = excluded.path,
             parent_id = excluded.parent_id,
@@ -583,21 +606,23 @@ fn upsert_item_in_tx(tx: &rusqlite::Transaction<'_>, item: &TrackedItem) -> Resu
             mtime_ns = excluded.mtime_ns,
             is_dir = excluded.is_dir,
             placeholder_state = excluded.placeholder_state,
-            local_inode = excluded.local_inode",
-        params![
-            item.item_id,
-            item.path,
-            item.parent_id,
-            item.etag,
-            item.ctag,
-            item.quickxorhash,
-            u64_to_i64(item.size),
-            item.mtime_ns,
-            if item.is_dir { 1_i64 } else { 0_i64 },
-            item.placeholder_state.as_str(),
-            item.local_inode.map(u64_to_i64),
-        ],
+            local_inode = excluded.local_inode,
+            is_executable = excluded.is_executable",
     )?;
+    ins_stmt.execute(params![
+        item.item_id,
+        item.path,
+        item.parent_id,
+        item.etag,
+        item.ctag,
+        item.quickxorhash,
+        u64_to_i64(item.size),
+        item.mtime_ns,
+        if item.is_dir { 1_i64 } else { 0_i64 },
+        item.placeholder_state.as_str(),
+        item.local_inode.map(u64_to_i64),
+        if item.is_executable { 1_i64 } else { 0_i64 },
+    ])?;
     Ok(())
 }
 
@@ -615,6 +640,7 @@ fn row_to_tracked_item(
     let is_dir_raw: i64 = row.get(8)?;
     let placeholder_raw: String = row.get(9)?;
     let local_inode_raw: Option<i64> = row.get(10)?;
+    let is_executable_raw: i64 = row.get(11)?;
 
     let placeholder_state = match PlaceholderState::parse(&placeholder_raw) {
         Ok(s) => s,
@@ -633,6 +659,7 @@ fn row_to_tracked_item(
         is_dir: is_dir_raw != 0,
         placeholder_state,
         local_inode: local_inode_raw.map(i64_to_u64),
+        is_executable: is_executable_raw != 0,
     }))
 }
 

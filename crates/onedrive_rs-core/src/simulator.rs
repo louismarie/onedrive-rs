@@ -43,6 +43,7 @@ struct ServerUploadSession {
 pub struct MockGraphServer {
     next_item_num: u64,
     revision: u64,
+    min_valid_delta_revision: u64,
     items: BTreeMap<String, ServerItem>,
     upload_sessions: BTreeMap<String, ServerUploadSession>,
     next_session_num: u64,
@@ -52,6 +53,12 @@ impl MockGraphServer {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Expires all delta tokens issued at or before the current server revision,
+    /// forcing subsequent incremental delta requests to return `CoreError::ResyncRequired` (HTTP 410).
+    pub fn expire_delta_tokens(&mut self) {
+        self.min_valid_delta_revision = self.revision.saturating_add(1);
     }
 
     /// Returns the current server revision number.
@@ -220,6 +227,17 @@ impl MockGraphServer {
     ) -> Result<Vec<DeltaPage>, CoreError> {
         let effective_page_size = page_size.max(1);
         let since_rev = parse_delta_token(delta_token)?;
+        if let Some(rev) = since_rev {
+            if rev < self.min_valid_delta_revision {
+                return Err(CoreError::ResyncRequired {
+                    status: 410,
+                    message: format!(
+                        "delta token rev_{rev} expired (min valid rev_{})",
+                        self.min_valid_delta_revision
+                    ),
+                });
+            }
+        }
 
         let mut changed: Vec<DriveItem> = self
             .items
@@ -495,7 +513,7 @@ pub struct MockLocalEntry {
     pub inode: u64,
 }
 
-/// Summary of one simulated sync run (including whether a mid-sync crash occurred).
+/// Summary of one simulated sync run (including whether a mid-sync crash or 410 resync occurred).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyncRunOutcome {
     pub recovery: RecoveryReport,
@@ -503,6 +521,8 @@ pub struct SyncRunOutcome {
     pub steps_executed: usize,
     pub crashed: bool,
     pub delta_pages_fetched: usize,
+    #[serde(default)]
+    pub resync_410_recovered: bool,
 }
 
 /// Simulated independent OneDrive client with its own local filesystem, inode table,
@@ -631,6 +651,7 @@ impl MockClient {
                     etag: None,
                     ctag: None,
                     mtime_secs: None,
+                    is_executable: false,
                 },
                 EntryKind::Folder => SyncEntry {
                     path: path.clone(),
@@ -646,6 +667,7 @@ impl MockClient {
                     etag: None,
                     ctag: None,
                     mtime_secs: None,
+                    is_executable: false,
                 },
             };
             snap.insert(path.clone(), sync_entry);
@@ -669,7 +691,18 @@ impl MockClient {
         if self.journal.delta_token.is_none() {
             self.delta_cache = DeltaAccumulator::new();
         }
-        let pages = server.fetch_delta_pages(self.journal.delta_token.as_deref(), page_size)?;
+        let mut resync_410_recovered = false;
+        let pages = match server.fetch_delta_pages(self.journal.delta_token.as_deref(), page_size) {
+            Ok(p) => p,
+            Err(CoreError::ResyncRequired { .. }) => {
+                // Full delta re-enumeration while keeping `self.journal.baseline` intact so
+                // three-way diffing detects silent remote deletions vs local dirty edits!
+                resync_410_recovered = true;
+                self.delta_cache = DeltaAccumulator::new();
+                server.fetch_delta_pages(None, page_size)?
+            }
+            Err(e) => return Err(e),
+        };
         let delta_pages_fetched = pages.len();
         let new_delta_token = self.delta_cache.apply_all_pages(pages)?;
 
@@ -710,6 +743,7 @@ impl MockClient {
             steps_executed,
             crashed,
             delta_pages_fetched,
+            resync_410_recovered,
         })
     }
 
@@ -880,6 +914,7 @@ impl MockClient {
             etag: remote.and_then(|r| r.etag.clone()),
             ctag: remote.and_then(|r| r.ctag.clone()),
             mtime_secs: None,
+            is_executable: false,
         })
     }
 
@@ -925,6 +960,7 @@ impl MockClient {
                 .and_then(|r| r.ctag.clone())
                 .or_else(|| prev.ctag.clone()),
             mtime_secs: prev.mtime_secs,
+            is_executable: prev.is_executable,
         })
     }
 
@@ -955,6 +991,7 @@ impl MockClient {
                             etag: re.etag.clone(),
                             ctag: re.ctag.clone(),
                             mtime_secs: None,
+                            is_executable: le.is_executable,
                         },
                     );
                 }

@@ -2,10 +2,12 @@
 
 use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
-    load_ignore_rules, quickxorhash_file, sync_local_with_mock_remote, validate_directory_tree,
-    DiskSyncClient, DiskSyncConfig, IgnoreRules, SyncAction, SyncConfig, SyncRunOptions,
+    load_ignore_rules, quickxorhash_file, run_watch_loop, sync_local_with_mock_remote,
+    validate_directory_tree, DiskSyncClient, DiskSyncConfig, IgnoreRules, SyncAction, SyncConfig,
+    SyncList, SyncRunOptions, WatchConfig, WatchShutdownToken,
 };
 use serde::Serialize;
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -68,6 +70,10 @@ enum Command {
         #[arg(long)]
         db: Option<PathBuf>,
 
+        /// Optional selective-sync `sync_list` file (defaults to `<local>/sync_list` if present)
+        #[arg(long)]
+        sync_list: Option<PathBuf>,
+
         /// Host label used for deterministic conflict copy filenames
         #[arg(long, default_value = "local")]
         host: String,
@@ -77,6 +83,53 @@ enum Command {
         dry_run: bool,
 
         /// Output structured JSON report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Continuously watch a local directory and sync bidirectionally with Microsoft Graph
+    Watch {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Microsoft Graph API base URL (e.g. https://graph.microsoft.com/v1.0 or local mock server)
+        #[arg(long)]
+        graph_url: String,
+
+        /// Optional OAuth2 Bearer access token for Microsoft Graph HTTP requests
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional selective-sync `sync_list` file (defaults to `<local>/sync_list` if present)
+        #[arg(long)]
+        sync_list: Option<PathBuf>,
+
+        /// Host label used for deterministic conflict copy filenames
+        #[arg(long, default_value = "local")]
+        host: String,
+
+        /// Debounce window in milliseconds for burst & atomic editor-save coalescing
+        #[arg(long, default_value_t = 250)]
+        debounce_ms: u64,
+
+        /// Periodic Microsoft Graph delta polling interval in milliseconds
+        #[arg(long, default_value_t = 2000)]
+        poll_interval_ms: u64,
+
+        /// Force deterministic polling watcher fallback instead of native OS notifications
+        #[arg(long)]
+        poll_fallback: bool,
+
+        /// Optional maximum number of sync cycles before stopping cleanly
+        #[arg(long)]
+        max_cycles: Option<usize>,
+
+        /// Output structured JSON watch summary upon clean shutdown
         #[arg(long)]
         json: bool,
     },
@@ -155,13 +208,20 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             graph_url,
             token,
             db,
+            sync_list,
             host,
             dry_run,
             json,
         }) => {
+            let explicit_sync_list = match sync_list {
+                Some(path) => SyncList::parse(&fs::read_to_string(&path)?),
+                None => SyncList::default(),
+            };
+
             if let Some(remote_dir) = mock_remote {
                 let cfg = SyncConfig {
                     host_name: host,
+                    sync_list: explicit_sync_list,
                     ..SyncConfig::default()
                 };
                 let report = sync_local_with_mock_remote(&local, &remote_dir, &cfg, dry_run)?;
@@ -187,6 +247,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             if let Some(url) = graph_url {
                 let mut cfg = DiskSyncConfig::new(&local, host, url);
                 cfg.graph_config.access_token = token;
+                cfg.sync_config.sync_list = explicit_sync_list;
                 if let Some(db_path) = db {
                     cfg.db_path = db_path;
                 }
@@ -200,13 +261,15 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 } else {
                     let mode = if dry_run { "DRY-RUN" } else { "SYNCED" };
                     println!(
-                        "[{mode}] local='{}' <-> graph | delta_pages={} actions={} applied={} chunks={} resumed={} ignored={}",
+                        "[{mode}] local='{}' <-> graph | delta_pages={} actions={} applied={} chunks={} resumed={} resync_410={} evicted={} ignored={}",
                         report.root_dir,
                         report.delta_pages_fetched,
                         report.plan.actions.len(),
                         report.applied_actions,
                         report.chunks_uploaded,
                         report.uploads_resumed,
+                        report.resync_410_recovered,
+                        report.selective_sync_evicted,
                         report.plan.ignored.len()
                     );
                     for action in &report.plan.actions {
@@ -218,9 +281,56 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
             Err("either --mock-remote <DIR> or --graph-url <URL> is required".into())
         }
+        Some(Command::Watch {
+            local,
+            graph_url,
+            token,
+            db,
+            sync_list,
+            host,
+            debounce_ms,
+            poll_interval_ms,
+            poll_fallback,
+            max_cycles,
+            json,
+        }) => {
+            let mut cfg = DiskSyncConfig::new(&local, host, graph_url);
+            cfg.graph_config.access_token = token;
+            if let Some(db_path) = db {
+                cfg.db_path = db_path;
+            }
+            if let Some(sl_path) = sync_list {
+                cfg.sync_config.sync_list = SyncList::parse(&fs::read_to_string(&sl_path)?);
+            }
+            let mut client = DiskSyncClient::open(cfg)?;
+            let watch_cfg = WatchConfig {
+                debounce_ms,
+                poll_interval_ms,
+                use_poll_fallback: poll_fallback,
+                initial_sync: true,
+                max_cycles,
+            };
+            let shutdown = WatchShutdownToken::new();
+            let stats = run_watch_loop(&mut client, watch_cfg, shutdown)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                println!(
+                    "[WATCH-STOPPED] cycles={} fs_events={} coalesced_batches={} uploads={} downloads={} resyncs_410={} poll_fallback={}",
+                    stats.sync_cycles,
+                    stats.fs_events_received,
+                    stats.coalesced_batches,
+                    stats.uploads_triggered,
+                    stats.downloads_triggered,
+                    stats.resyncs_410,
+                    stats.used_poll_fallback
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         None => {
             println!(
-                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync` (use `--help` for details).",
+                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync`, `watch` (use `--help` for details).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(ExitCode::SUCCESS)

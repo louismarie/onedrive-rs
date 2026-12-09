@@ -1,0 +1,24 @@
+{
+  "kind": "delta_410_live",
+  "delta_page_size": 2,
+  "baseline_files": {
+    "silent_remote_delete.txt": "v1-unchanged-local",
+    "deleted_remote_dirty_local.txt": "v1-shared",
+    "concurrent_edit.txt": "v1-both",
+    "stable.txt": "v1-stable"
+  },
+  "remote_deletes": [
+    "silent_remote_delete.txt",
+    "deleted_remote_dirty_local.txt"
+  ],
+  "remote_writes": {
+    "concurrent_edit.txt": "v2-remote-authoritative",
+    "added_remotely.txt": "v1-cloud-new"
+  },
+  "local_writes": {
+    "deleted_remote_dirty_local.txt": "v2-local-dirty-must-survive",
+    "concurrent_edit.txt": "v2-local-conflict-edit",
+    "added_locally.txt": "v1-local-new"
+  },
+  "expected_conflict_copy": "concurrent_edit-host-a-conflict.txt"
+}

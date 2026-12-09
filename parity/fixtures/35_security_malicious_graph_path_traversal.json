@@ -1,0 +1,35 @@
+{
+  "kind": "security_graph_traversal",
+  "malicious_items": [
+    {
+      "id": "mal-1",
+      "name": "../../etc/passwd",
+      "parentReference": { "id": "root", "path": "/drive/root:" }
+    },
+    {
+      "id": "mal-2",
+      "name": "/etc/shadow",
+      "parentReference": { "id": "root", "path": "/drive/root:" }
+    },
+    {
+      "id": "mal-3",
+      "name": "win\\escape.txt",
+      "parentReference": { "id": "root", "path": "/drive/root:" }
+    },
+    {
+      "id": "mal-4",
+      "name": "nul\u0000byte.txt",
+      "parentReference": { "id": "root", "path": "/drive/root:" }
+    },
+    {
+      "id": "mal-5",
+      "name": "ok.txt",
+      "parentReference": { "id": "p1", "path": "/drive/root:/../../escape" }
+    },
+    {
+      "id": "mal-6",
+      "name": "C:drive.txt",
+      "parentReference": { "id": "root", "path": "/drive/root:" }
+    }
+  ]
+}

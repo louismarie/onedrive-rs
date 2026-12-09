@@ -42,6 +42,7 @@ fn sqlite_wal_persistence_across_reopen() {
             is_dir: false,
             placeholder_state: PlaceholderState::Pinned,
             local_inode: Some(42),
+            is_executable: false,
         };
         db.commit_sync_batch(
             &[item],
@@ -191,6 +192,7 @@ proptest! {
                         is_dir: false,
                         placeholder_state: ph,
                         local_inode: Some(size),
+                        is_executable: false,
                     };
                     db.upsert_item(&item).expect("upsert");
                 }

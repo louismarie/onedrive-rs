@@ -315,7 +315,12 @@ fn collect_paths_recursive(
 
     for path in entries {
         let meta = fs::symlink_metadata(&path)?;
-        let is_dir = meta.is_dir();
+        let ft = meta.file_type();
+        // Never follow symlinks or open FIFOs/sockets/devices during tree validation.
+        if !ft.is_dir() && !ft.is_file() {
+            continue;
+        }
+        let is_dir = ft.is_dir();
         let rel = path
             .strip_prefix(root)
             .map_err(|e| CoreError::InvalidPath {
@@ -350,13 +355,26 @@ pub struct IgnorePattern {
     pub pattern: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Ignore rule engine supporting Microsoft OneDrive defaults (`.DS_Store`, `~$*` Office lock files,
-/// internal state journal) plus `.onedriveignore` glob patterns.
+/// `desktop.ini`, partial download `.part`/`.crdownload` files, internal state DB/journal)
+/// plus `.onedriveignore` glob patterns.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IgnoreRules {
+    #[serde(default = "default_true")]
     pub ignore_ds_store: bool,
+    #[serde(default = "default_true")]
     pub ignore_office_locks: bool,
+    #[serde(default = "default_true")]
+    pub ignore_desktop_ini: bool,
+    #[serde(default = "default_true")]
+    pub ignore_partial_downloads: bool,
+    #[serde(default = "default_true")]
     pub ignore_internal_state: bool,
+    #[serde(default)]
     pub patterns: Vec<IgnorePattern>,
 }
 
@@ -365,6 +383,8 @@ impl Default for IgnoreRules {
         Self {
             ignore_ds_store: true,
             ignore_office_locks: true,
+            ignore_desktop_ini: true,
+            ignore_partial_downloads: true,
             ignore_internal_state: true,
             patterns: Vec::new(),
         }
@@ -381,7 +401,7 @@ impl IgnoreRules {
     }
 
     /// Appends rules parsed from `.onedriveignore` lines (`#` comments, blank lines,
-    /// `!` negation, trailing `/` directory-only, leading `/` root-anchored, `*` and `?` globs).
+    /// `!` negation, trailing `/` directory-only, leading `/` root-anchored, `*`, `**`, and `?` globs).
     pub fn add_onedriveignore(&mut self, content: &str) {
         for raw_line in content.lines() {
             let line = raw_line.trim();
@@ -425,6 +445,7 @@ impl IgnoreRules {
 
         // Check built-in OneDrive system/temp exclusions on every segment.
         for seg in normalized.split('/') {
+            let lower = seg.to_ascii_lowercase();
             if self.ignore_internal_state
                 && (seg == ".onedrive-rs-state.json"
                     || seg == ".onedrive-rs-state.db"
@@ -432,7 +453,9 @@ impl IgnoreRules {
                     || seg == ".onedrive-rs-state.db-shm"
                     || seg == ".onedrive-rs-state.db-journal"
                     || seg.starts_with(".onedrive-rs-tmp-")
-                    || seg == ".onedriveignore")
+                    || seg == ".onedriveignore"
+                    || seg == "sync_list"
+                    || seg == ".onedrive-rs-sync-list")
             {
                 return true;
             }
@@ -440,6 +463,16 @@ impl IgnoreRules {
                 return true;
             }
             if self.ignore_office_locks && seg.starts_with("~$") {
+                return true;
+            }
+            if self.ignore_desktop_ini && lower == "desktop.ini" {
+                return true;
+            }
+            if self.ignore_partial_downloads
+                && (lower.ends_with(".part")
+                    || lower.ends_with(".crdownload")
+                    || lower.ends_with(".partial"))
+            {
                 return true;
             }
         }
@@ -453,6 +486,233 @@ impl IgnoreRules {
         }
         ignored
     }
+}
+
+/// Default filename for selective sync rules inside a sync root.
+pub const SYNC_LIST_FILENAME: &str = "sync_list";
+
+/// A single parsed selective-sync rule from `sync_list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncListRule {
+    pub raw: String,
+    /// `true` when prefixed with `!` (exclude matching paths).
+    pub excluded: bool,
+    pub dir_only: bool,
+    pub anchored: bool,
+    pub pattern: String,
+}
+
+/// Selective-sync inclusion/exclusion engine (`sync_list`).
+///
+/// Supports nested folder inclusion (`/Projects/Active/*`), directory subtrees (`/Documents`),
+/// negation (`!*.pdf`, `!/Projects/Active/secret/*`), and `*` / `**` / `?` globs.
+/// When empty, all non-ignored paths are included.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SyncList {
+    #[serde(default)]
+    pub rules: Vec<SyncListRule>,
+}
+
+impl SyncList {
+    /// Parses a `sync_list` configuration string.
+    #[must_use]
+    pub fn parse(content: &str) -> Self {
+        let mut list = Self::default();
+        list.add_rules(content);
+        list
+    }
+
+    /// Appends rules parsed from `sync_list` lines.
+    pub fn add_rules(&mut self, content: &str) {
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (excluded, rest) = if let Some(stripped) = line.strip_prefix('!') {
+                (true, stripped.trim())
+            } else {
+                (false, line)
+            };
+            let (dir_only, rest) = if let Some(stripped) = rest.strip_suffix('/') {
+                (true, stripped)
+            } else {
+                (false, rest)
+            };
+            let (anchored, pat) = if let Some(stripped) = rest.strip_prefix('/') {
+                (true, stripped)
+            } else {
+                (rest.contains('/'), rest)
+            };
+            if !pat.is_empty() {
+                self.rules.push(SyncListRule {
+                    raw: line.to_string(),
+                    excluded,
+                    dir_only,
+                    anchored,
+                    pattern: pat.replace('\\', "/"),
+                });
+            }
+        }
+    }
+
+    /// Returns `true` when no selective-sync rules are configured (sync everything).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Returns `true` if at least one positive inclusion rule exists (whitelist mode).
+    #[must_use]
+    pub fn has_include_rules(&self) -> bool {
+        self.rules.iter().any(|r| !r.excluded)
+    }
+
+    /// Deterministic canonical fingerprint of the active `sync_list` rules.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        let mut buf = String::new();
+        for rule in &self.rules {
+            if rule.excluded {
+                buf.push('!');
+            }
+            if rule.anchored {
+                buf.push('/');
+            }
+            buf.push_str(&rule.pattern);
+            if rule.dir_only {
+                buf.push('/');
+            }
+            buf.push('\n');
+        }
+        crate::quickxorhash::quickxorhash_base64(buf.as_bytes())
+    }
+
+    /// Evaluates whether `rel_path` should be synced under this `sync_list`.
+    ///
+    /// - If `sync_list` is empty, returns `true`.
+    /// - If positive inclusion rules exist, starts excluded (`false`) and applies rules in order
+    ///   (last match wins); ancestor directories needed to reach an included rule remain included
+    ///   unless explicitly negated.
+    /// - If only `!` exclusion rules exist, starts included (`true`) and excludes matching paths.
+    #[must_use]
+    pub fn is_included(&self, rel_path: &str, is_dir: bool) -> bool {
+        if self.rules.is_empty() {
+            return true;
+        }
+        let normalized = normalize_rel_path(rel_path);
+        if normalized.is_empty() {
+            return true;
+        }
+
+        let whitelist_mode = self.has_include_rules();
+        let mut included = !whitelist_mode;
+
+        for rule in &self.rules {
+            if sync_list_rule_matches(rule, &normalized, is_dir) {
+                included = !rule.excluded;
+            }
+        }
+
+        // For directories in whitelist mode, allow traversing ancestor directories needed to
+        // reach a positive inclusion pattern (unless that directory itself was explicitly excluded).
+        if !included && is_dir && whitelist_mode {
+            let mut ancestor_needed = false;
+            for rule in &self.rules {
+                if !rule.excluded && is_dir_ancestor_of_rule(&normalized, rule) {
+                    ancestor_needed = true;
+                } else if rule.excluded && sync_list_rule_matches(rule, &normalized, true) {
+                    ancestor_needed = false;
+                }
+            }
+            if ancestor_needed {
+                return true;
+            }
+        }
+
+        included
+    }
+}
+
+fn sync_list_rule_matches(rule: &SyncListRule, rel_path: &str, is_dir: bool) -> bool {
+    let pat = &rule.pattern;
+    if rule.dir_only {
+        let mut prefix = String::new();
+        let segments: Vec<&str> = rel_path.split('/').collect();
+        for (idx, &seg) in segments.iter().enumerate() {
+            let is_last = idx + 1 == segments.len();
+            if is_last && !is_dir {
+                continue;
+            }
+            if idx > 0 {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            if rule.anchored {
+                if glob_match_path(pat, &prefix) {
+                    return true;
+                }
+            } else if glob_match(pat, seg) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if rule.anchored {
+        if glob_match_path(pat, rel_path) {
+            return true;
+        }
+        // A folder-level rule like `/Projects/Active` includes its entire subtree `Projects/Active/...`
+        // unless the pattern already ends with a wildcard.
+        if !pat.contains('*') && !pat.contains('?') {
+            if let Some(rest) = rel_path.strip_prefix(pat) {
+                if rest.starts_with('/') {
+                    return true;
+                }
+            }
+        }
+        false
+    } else {
+        // Unanchored rule matches any segment or full path (e.g. `!*.pdf` matches `Projects/Active/doc.pdf`).
+        rel_path.split('/').any(|seg| glob_match(pat, seg)) || glob_match_path(pat, rel_path)
+    }
+}
+
+fn is_dir_ancestor_of_rule(dir_path: &str, rule: &SyncListRule) -> bool {
+    if !rule.anchored {
+        // An unanchored positive rule like `*.md` can match inside any directory.
+        return true;
+    }
+    let dir_segs: Vec<&str> = dir_path.split('/').collect();
+    let pat_segs: Vec<&str> = rule.pattern.split('/').collect();
+    if dir_segs.len() >= pat_segs.len() {
+        return false;
+    }
+    for (d, p) in dir_segs.iter().zip(pat_segs.iter()) {
+        if *p == "**" {
+            return true;
+        }
+        if !glob_match(p, d) {
+            return false;
+        }
+    }
+    true
+}
+
+fn glob_match_path(pattern: &str, path: &str) -> bool {
+    // Normalize `/**/` or `**` into glob matching over path string.
+    let collapsed = pattern.replace("**", "*");
+    if glob_match(&collapsed, path) {
+        return true;
+    }
+    // Also handle `dir/**` matching `dir` itself when `is_dir` is evaluated.
+    if let Some(prefix) = pattern.strip_suffix("/**") {
+        if glob_match(&prefix.replace("**", "*"), path) {
+            return true;
+        }
+    }
+    false
 }
 
 fn pattern_matches(rule: &IgnorePattern, rel_path: &str, is_dir: bool) -> bool {

@@ -115,10 +115,15 @@ struct MockServerState {
     path_index: BTreeMap<String, String>,
     upload_sessions: BTreeMap<String, LiveUploadSession>,
     delta_cursors: BTreeMap<String, PendingDeltaCursor>,
+    min_valid_delta_seq: u64,
+    forced_resync_status: Option<u16>,
+    injected_delta_pages: VecDeque<DeltaPage>,
     injected_errors: VecDeque<(u16, Option<String>)>,
     corrupt_next_download: bool,
     request_count: u64,
     chunk_put_count: u64,
+    delete_request_count: u64,
+    put_request_paths: Vec<String>,
 }
 
 impl MockServerState {
@@ -134,10 +139,15 @@ impl MockServerState {
             path_index: BTreeMap::new(),
             upload_sessions: BTreeMap::new(),
             delta_cursors: BTreeMap::new(),
+            min_valid_delta_seq: 0,
+            forced_resync_status: None,
+            injected_delta_pages: VecDeque::new(),
             injected_errors: VecDeque::new(),
             corrupt_next_download: false,
             request_count: 0,
             chunk_put_count: 0,
+            delete_request_count: 0,
+            put_request_paths: Vec::new(),
         }
     }
 
@@ -309,6 +319,16 @@ impl MockServerState {
     }
 
     fn handle_delta(&mut self, query: Option<&str>) -> Result<DeltaPage, (u16, String)> {
+        if let Some(raw_page) = self.injected_delta_pages.pop_front() {
+            return Ok(raw_page);
+        }
+        if let Some(status) = self.forced_resync_status.take() {
+            return Err((
+                status,
+                "forced resyncRequired: delta token invalidated".to_string(),
+            ));
+        }
+
         let params = parse_query_params(query);
 
         if let Some(cursor_key) = params.get("cursor") {
@@ -330,6 +350,15 @@ impl MockServerState {
             let since_seq: u64 = tok_str
                 .parse()
                 .map_err(|_| (400, format!("invalid delta token '{tok_str}'")))?;
+            if since_seq < self.min_valid_delta_seq {
+                return Err((
+                    410,
+                    format!(
+                        "expired delta token '{since_seq}' (min valid seq {}); resync required",
+                        self.min_valid_delta_seq
+                    ),
+                ));
+            }
             // Collect all items modified strictly after `since_seq` (including tombstones).
             let mut changed: Vec<&StoredItem> = self
                 .items_by_id
@@ -814,6 +843,59 @@ impl LiveMockGraphServer {
             .map(|(_, item)| item)
     }
 
+    /// Directly deletes an active file or folder in server state (simulating out-of-band remote deletion).
+    pub fn delete_file_direct(&self, rel_path: &str) -> bool {
+        let folded = normalize_rel_path(rel_path).to_lowercase();
+        let Ok(mut st) = self.state.lock() else {
+            return false;
+        };
+        let Some(id) = st.path_index.get(&folded).cloned() else {
+            return false;
+        };
+        st.delete_item(&id, None).is_ok()
+    }
+
+    /// Expires all previously issued `/delta?token=...` tokens so incremental syncs receive HTTP `410 Gone` (`resyncRequired`).
+    pub fn expire_all_delta_tokens(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.min_valid_delta_seq = st.change_seq.saturating_add(1);
+            st.delta_cursors.clear();
+        }
+    }
+
+    /// Forces the very next `GET /me/drive/root/delta` response to return `status` with Graph `error.code == "resyncRequired"`.
+    pub fn force_next_delta_resync_required(&self, status: u16) {
+        if let Ok(mut st) = self.state.lock() {
+            st.forced_resync_status = Some(status);
+        }
+    }
+
+    /// Enqueues a raw `DeltaPage` to be returned verbatim on the next `GET /me/drive/root/delta` call
+    /// (for adversarial security testing of malicious Graph payloads).
+    pub fn inject_raw_delta_page(&self, page: DeltaPage) {
+        if let Ok(mut st) = self.state.lock() {
+            st.injected_delta_pages.push_back(page);
+        }
+    }
+
+    /// Total HTTP `DELETE /me/drive/items/{id}` requests received by the server.
+    #[must_use]
+    pub fn delete_request_count(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|st| st.delete_request_count)
+            .unwrap_or(0)
+    }
+
+    /// Recorded drive-relative paths uploaded via simple `PUT :/content` or chunked `createUploadSession`.
+    #[must_use]
+    pub fn put_request_paths(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|st| st.put_request_paths.clone())
+            .unwrap_or_default()
+    }
+
     /// Returns a deterministic map of all active (non-deleted) remote file paths -> raw bytes.
     #[must_use]
     pub fn active_files(&self) -> BTreeMap<String, Vec<u8>> {
@@ -1066,7 +1148,21 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
                 Ok(v) => HttpResponse::json(200, &v),
                 Err(e) => HttpResponse::error(500, e.to_string()),
             },
-            Err((code, msg)) => HttpResponse::error(code, msg),
+            Err((code, msg)) => {
+                if msg.contains("resyncRequired") || code == 410 {
+                    HttpResponse::json(
+                        code,
+                        &json!({
+                            "error": {
+                                "code": "resyncRequired",
+                                "message": msg
+                            }
+                        }),
+                    )
+                } else {
+                    HttpResponse::error(code, msg)
+                }
+            }
         };
     }
 
@@ -1123,13 +1219,16 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
                 return HttpResponse::error(400, "invalid percent-encoding in path");
             };
             return match req.method.as_str() {
-                "PUT" => match st.put_file_internal(&rel_path, req.body.clone(), if_match) {
-                    Ok((status, item)) => match serde_json::to_value(item) {
-                        Ok(v) => HttpResponse::json(status, &v),
-                        Err(e) => HttpResponse::error(500, e.to_string()),
-                    },
-                    Err((code, msg)) => HttpResponse::error(code, msg),
-                },
+                "PUT" => {
+                    st.put_request_paths.push(normalize_rel_path(&rel_path));
+                    match st.put_file_internal(&rel_path, req.body.clone(), if_match) {
+                        Ok((status, item)) => match serde_json::to_value(item) {
+                            Ok(v) => HttpResponse::json(status, &v),
+                            Err(e) => HttpResponse::error(500, e.to_string()),
+                        },
+                        Err((code, msg)) => HttpResponse::error(code, msg),
+                    }
+                }
                 "GET" => {
                     let folded = normalize_rel_path(&rel_path).to_lowercase();
                     let Some(id) = st.path_index.get(&folded).cloned() else {
@@ -1161,6 +1260,7 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
             let Ok(rel_path) = percent_decode(enc_rel) else {
                 return HttpResponse::error(400, "invalid percent-encoding in path");
             };
+            st.put_request_paths.push(normalize_rel_path(&rel_path));
             return match st.create_upload_session(&rel_path, if_match) {
                 Ok(sess) => match serde_json::to_value(sess) {
                     Ok(v) => HttpResponse::json(200, &v),
@@ -1268,10 +1368,13 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
                     Err((code, msg)) => HttpResponse::error(code, msg),
                 }
             }
-            "DELETE" => match st.delete_item(&item_id, if_match) {
-                Ok(()) => HttpResponse::empty(204),
-                Err((code, msg)) => HttpResponse::error(code, msg),
-            },
+            "DELETE" => {
+                st.delete_request_count += 1;
+                match st.delete_item(&item_id, if_match) {
+                    Ok(()) => HttpResponse::empty(204),
+                    Err((code, msg)) => HttpResponse::error(code, msg),
+                }
+            }
             _ => HttpResponse::error(405, "method not allowed on /items/{id}"),
         };
     }

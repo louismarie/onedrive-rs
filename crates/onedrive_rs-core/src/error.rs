@@ -49,6 +49,15 @@ pub enum CoreError {
     #[error("placeholder state transition error for '{path}': {reason}")]
     PlaceholderState { path: String, reason: String },
 
+    #[error("Microsoft Graph delta token expired (HTTP {status} resyncRequired): {message}")]
+    ResyncRequired { status: u16, message: String },
+
+    #[error("security violation for '{path}': {reason}")]
+    SecurityViolation { path: String, reason: String },
+
+    #[error("filesystem watcher error: {0}")]
+    Watch(String),
+
     #[error("simulation error: {0}")]
     Simulation(String),
 }

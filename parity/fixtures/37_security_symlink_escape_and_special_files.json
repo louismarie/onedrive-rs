@@ -1,0 +1,6 @@
+{
+  "kind": "security_local_specials_live",
+  "valid_file": "safe/readme.txt",
+  "valid_content": "legitimate-synced-payload",
+  "outside_secret_content": "TOP_SECRET_MUST_NEVER_UPLOAD"
+}

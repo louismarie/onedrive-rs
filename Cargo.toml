@@ -14,6 +14,7 @@ repository = "https://github.com/louismarie/onedrive-rs"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 proptest = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

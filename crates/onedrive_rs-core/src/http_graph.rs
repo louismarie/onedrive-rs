@@ -3,6 +3,7 @@ use crate::graph::{
     UploadSession, DEFAULT_UPLOAD_CHUNK_SIZE, UPLOAD_CHUNK_ALIGNMENT,
 };
 use crate::quickxorhash::QuickXorHash;
+use crate::security::preserve_permissions_before_rename;
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -490,6 +491,7 @@ impl HttpGraphClient {
 
         match write_result {
             Ok(result) => {
+                preserve_permissions_before_rename(dest_path, &tmp_path, false)?;
                 fs::rename(&tmp_path, dest_path)?;
                 Ok(result)
             }
@@ -664,6 +666,9 @@ impl HttpGraphClient {
                         }
 
                         let message = resp.into_string().unwrap_or_default();
+                        if status == 410 || is_graph_resync_required(&message) {
+                            return Err(CoreError::ResyncRequired { status, message });
+                        }
                         if status == 412 {
                             return Err(CoreError::PreconditionFailed {
                                 path: resource_label.to_string(),
@@ -780,6 +785,16 @@ pub fn percent_decode(input: &str) -> Result<String, CoreError> {
         path: input.to_string(),
         reason: format!("invalid UTF-8 after percent-decoding: {e}"),
     })
+}
+
+fn is_graph_resync_required(body: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    val.get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|code| code.eq_ignore_ascii_case("resyncRequired"))
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {

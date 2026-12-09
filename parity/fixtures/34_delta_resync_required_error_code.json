@@ -1,0 +1,15 @@
+{
+  "kind": "delta_resync_code_live",
+  "forced_status": 400,
+  "delta_page_size": 1,
+  "baseline_files": {
+    "a.txt": "alpha-v1",
+    "b.txt": "beta-v1"
+  },
+  "remote_writes": {
+    "c.txt": "gamma-v1"
+  },
+  "local_writes": {
+    "a.txt": "alpha-v2-local"
+  }
+}

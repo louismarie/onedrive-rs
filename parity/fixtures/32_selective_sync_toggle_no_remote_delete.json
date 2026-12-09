@@ -1,0 +1,17 @@
+{
+  "kind": "selective_sync_toggle_live",
+  "initial_files": {
+    "Projects/Active/plan.md": "active-plan-v1",
+    "Projects/Active/brochure.pdf": "pdf-excluded-later",
+    "Projects/Archive/old_2024.txt": "archive-must-stay-in-cloud"
+  },
+  "restricted_sync_list": "/Projects/Active/*\n!*.pdf\n",
+  "reexpanded_sync_list": "/Projects/Active/*\n/Projects/Archive/*\n!*.pdf\n",
+  "expected_local_when_restricted": [
+    "Projects/Active/plan.md"
+  ],
+  "expected_local_when_reexpanded": [
+    "Projects/Active/plan.md",
+    "Projects/Archive/old_2024.txt"
+  ]
+}

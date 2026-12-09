@@ -1,0 +1,18 @@
+{
+  "kind": "onedriveignore_disk_live",
+  "onedriveignore": "# Custom ignore on top of built-in defaults\n*.bak\n",
+  "files": {
+    "docs/report.docx": "real-docx-payload",
+    "docs/~$report.docx": "office-lock-must-ignore",
+    "docs/.DS_Store": "finder-metadata-must-ignore",
+    "docs/desktop.ini": "windows-shell-ini-must-ignore",
+    "downloads/movie.mkv.part": "partial-download-must-ignore",
+    "downloads/installer.exe.crdownload": "chrome-partial-must-ignore",
+    "docs/old.bak": "custom-ignored-bak",
+    "notes/todo.md": "real-markdown-payload"
+  },
+  "expected_synced_paths": [
+    "docs/report.docx",
+    "notes/todo.md"
+  ]
+}
