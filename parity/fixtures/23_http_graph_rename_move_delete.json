@@ -1,0 +1,7 @@
+{
+  "kind": "http_rename_move_delete",
+  "initial_path": "inbox/draft.txt",
+  "content": "quarterly-plan-2026",
+  "renamed_path": "inbox/reviewed.txt",
+  "moved_path": "published/2026/final.txt"
+}

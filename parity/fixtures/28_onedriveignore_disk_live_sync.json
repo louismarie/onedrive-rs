@@ -1,0 +1,16 @@
+{
+  "kind": "onedriveignore_disk_live",
+  "onedriveignore": "# Exclude build outputs and debug logs\n*.log\n!release.log\nbuild/\n",
+  "files": {
+    "app.log": "ignored debug log",
+    "release.log": "included release log",
+    "build/artifact.o": "ignored object file",
+    "~$WordLock.docx": "ignored office lock",
+    ".DS_Store": "ignored finder file",
+    "src/main.rs": "fn main() {}"
+  },
+  "expected_synced_paths": [
+    "release.log",
+    "src/main.rs"
+  ]
+}

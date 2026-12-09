@@ -1,0 +1,10 @@
+{
+  "kind": "sqlite_upload_recovery",
+  "local_path": "backups/database.dump",
+  "upload_url": "https://graph.microsoft.com/v1.0/uploadSessions/sess-000099",
+  "total_size": 1638400,
+  "chunk_size": 327680,
+  "advance_offsets": [327680, 655360, 983040],
+  "quickxorhash": "aCgDG9jwBhDc4Q1yawMZAAAAAAA=",
+  "expected_resumed_offset": 983040
+}

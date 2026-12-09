@@ -24,6 +24,31 @@ pub enum CoreError {
     #[error("corrupt sync journal: {0}")]
     JournalCorrupt(String),
 
+    #[error("SQLite database error: {0}")]
+    Database(#[from] rusqlite::Error),
+
+    #[error("HTTP transport error: {0}")]
+    HttpTransport(String),
+
+    #[error("Microsoft Graph API error (HTTP {status}): {message}")]
+    GraphApi { status: u16, message: String },
+
+    #[error("optimistic concurrency conflict (HTTP 412 Precondition Failed) for '{path}'")]
+    PreconditionFailed { path: String, message: String },
+
+    #[error("rate limit retries exhausted (HTTP {status}) after {attempts} attempts")]
+    RateLimited { status: u16, attempts: u32 },
+
+    #[error("QuickXorHash integrity mismatch for '{path}': expected {expected}, actual {actual}")]
+    HashMismatch {
+        path: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("placeholder state transition error for '{path}': {reason}")]
+    PlaceholderState { path: String, reason: String },
+
     #[error("simulation error: {0}")]
     Simulation(String),
 }

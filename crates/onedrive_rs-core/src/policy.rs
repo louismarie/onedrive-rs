@@ -427,6 +427,10 @@ impl IgnoreRules {
         for seg in normalized.split('/') {
             if self.ignore_internal_state
                 && (seg == ".onedrive-rs-state.json"
+                    || seg == ".onedrive-rs-state.db"
+                    || seg == ".onedrive-rs-state.db-wal"
+                    || seg == ".onedrive-rs-state.db-shm"
+                    || seg == ".onedrive-rs-state.db-journal"
                     || seg.starts_with(".onedrive-rs-tmp-")
                     || seg == ".onedriveignore")
             {

@@ -1,0 +1,19 @@
+{
+  "kind": "http_delta_live",
+  "page_size": 2,
+  "initial_files": {
+    "a/one.txt": "first",
+    "a/two.txt": "second",
+    "b/three.txt": "third",
+    "c/café.txt": "fourth-unicode"
+  },
+  "update_path": "a/two.txt",
+  "update_content": "second-updated",
+  "delete_path": "b/three.txt",
+  "expected_min_initial_pages": 3,
+  "expected_final_files": {
+    "a/one.txt": "first",
+    "a/two.txt": "second-updated",
+    "c/café.txt": "fourth-unicode"
+  }
+}

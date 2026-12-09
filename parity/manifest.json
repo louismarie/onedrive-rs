@@ -98,6 +98,78 @@
       "category": "benchmark",
       "description": "5,000-file three-way sync tree plan latency & determinism benchmark (modifies, renames, conflicts, ignored temp files)",
       "fixture": "fixtures/16_scale_5000_file_tree_plan.json"
+    },
+    {
+      "id": "17_sqlite_wal_state_persistence",
+      "category": "sqlite-wal",
+      "description": "Persistent SQLite WAL sync DB atomic batch commit of delta_link, tracked items, placeholder states, and audit log across DB reopen",
+      "fixture": "fixtures/17_sqlite_wal_state_persistence.json"
+    },
+    {
+      "id": "18_sqlite_upload_session_crash_recovery",
+      "category": "sqlite-wal",
+      "description": "SQLite WAL pending resumable upload session offset durability & clean recovery across process restarts",
+      "fixture": "fixtures/18_sqlite_upload_session_crash_recovery.json"
+    },
+    {
+      "id": "19_http_graph_delta_live_pagination",
+      "category": "http-graph",
+      "description": "Live HTTP GET /me/drive/root/delta multi-page @odata.nextLink -> @odata.deltaLink cursor pagination & incremental tombstones",
+      "fixture": "fixtures/19_http_graph_delta_live_pagination.json"
+    },
+    {
+      "id": "20_http_graph_simple_upload_etag_412",
+      "category": "http-graph",
+      "description": "Live HTTP PUT /me/drive/root:/{path}:/content with If-Match eTag optimistic concurrency rejecting stale writes with HTTP 412",
+      "fixture": "fixtures/20_http_graph_simple_upload_etag_412.json"
+    },
+    {
+      "id": "21_http_graph_chunked_upload_live_resume",
+      "category": "http-graph",
+      "description": "Live HTTP 320 KiB chunked upload (>1 MiB) with forced mid-upload crash, SQLite reopen, GET uploadUrl resume, and QuickXorHash verification",
+      "fixture": "fixtures/21_http_graph_chunked_upload_live_resume.json"
+    },
+    {
+      "id": "22_http_graph_rate_limit_429_503_backoff",
+      "category": "http-graph",
+      "description": "Live HTTP 429 Too Many Requests (Retry-After) & 503 Service Unavailable automatic exponential backoff recovery",
+      "fixture": "fixtures/22_http_graph_rate_limit_429_503_backoff.json"
+    },
+    {
+      "id": "23_http_graph_rename_move_delete",
+      "category": "http-graph",
+      "description": "Live HTTP PATCH /me/drive/items/{id} rename/move preserving item_id & DELETE tombstone propagation across delta feeds",
+      "fixture": "fixtures/23_http_graph_rename_move_delete.json"
+    },
+    {
+      "id": "24_http_graph_download_qxh_atomic",
+      "category": "http-graph",
+      "description": "Live HTTP GET /me/drive/items/{id}/content streaming download with QuickXorHash corruption rejection & atomic temp-file rename",
+      "fixture": "fixtures/24_http_graph_download_qxh_atomic.json"
+    },
+    {
+      "id": "25_two_client_disk_unicode_binary_sync",
+      "category": "live-disk-sync",
+      "description": "Two real on-disk SQLite WAL clients syncing nested dirs, binary blobs, Unicode filenames, and >1 MiB multi-chunk uploads over live HTTP",
+      "fixture": "fixtures/25_two_client_disk_unicode_binary_sync.json"
+    },
+    {
+      "id": "26_two_client_disk_edit_edit_conflict",
+      "category": "live-disk-sync",
+      "description": "Two real on-disk clients with concurrent edit-edit conflict over live HTTP converging with conflict copy preserved & zero data loss",
+      "fixture": "fixtures/26_two_client_disk_edit_edit_conflict.json"
+    },
+    {
+      "id": "27_files_on_demand_placeholder_lifecycle",
+      "category": "placeholders",
+      "description": "Files On-Demand Hydrated/Dehydrated/Pinned placeholder transitions proving dehydrated files are never deleted remotely and pinned refuses dehydration",
+      "fixture": "fixtures/27_files_on_demand_placeholder_lifecycle.json"
+    },
+    {
+      "id": "28_onedriveignore_disk_live_sync",
+      "category": "live-disk-sync",
+      "description": "Real on-disk .onedriveignore (globs, directories, negation), Office ~$* locks, .DS_Store, and SQLite WAL internal file exclusion over live HTTP",
+      "fixture": "fixtures/28_onedriveignore_disk_live_sync.json"
     }
   ]
 }

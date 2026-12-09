@@ -1,0 +1,50 @@
+{
+  "kind": "sqlite_wal_persistence",
+  "delta_link": "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=wal-cursor-42",
+  "items": [
+    {
+      "item_id": "item-001",
+      "path": "docs/architecture.md",
+      "parent_id": "root",
+      "etag": "\"etag-001-v1\"",
+      "ctag": "\"ctag-001-v1\"",
+      "quickxorhash": "aCgDG9jwBhDc4Q1yawMZAAAAAAA=",
+      "size": 11,
+      "mtime_ns": 1700000000000000000,
+      "is_dir": false,
+      "placeholder_state": "pinned",
+      "local_inode": 1001
+    },
+    {
+      "item_id": "item-002",
+      "path": "archive/cold_blob.bin",
+      "parent_id": "item-003",
+      "etag": "\"etag-002-v3\"",
+      "ctag": "\"ctag-002-v2\"",
+      "quickxorhash": "AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "size": 8192,
+      "mtime_ns": 1700000005000000000,
+      "is_dir": false,
+      "placeholder_state": "dehydrated",
+      "local_inode": null
+    },
+    {
+      "item_id": "item-003",
+      "path": "archive",
+      "parent_id": "root",
+      "etag": "\"etag-003-v1\"",
+      "ctag": "\"ctag-003-v1\"",
+      "quickxorhash": null,
+      "size": 0,
+      "mtime_ns": 1700000001000000000,
+      "is_dir": true,
+      "placeholder_state": "hydrated",
+      "local_inode": 1003
+    }
+  ],
+  "expected_sorted_paths": [
+    "archive",
+    "archive/cold_blob.bin",
+    "docs/architecture.md"
+  ]
+}

@@ -4,8 +4,11 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
 )]
 
+pub mod db;
+pub mod disk_sync;
 pub mod error;
 pub mod graph;
+pub mod http_graph;
 pub mod journal;
 pub mod local_sync;
 pub mod policy;
@@ -13,11 +16,21 @@ pub mod quickxorhash;
 pub mod simulator;
 pub mod sync_engine;
 
+pub use db::{
+    current_time_ns, AuditLogEntry, PendingUpload, PlaceholderState, SyncDb, TrackedItem,
+    DB_SCHEMA_VERSION, STATE_DB_FILENAME,
+};
+pub use disk_sync::{DiskSyncClient, DiskSyncConfig, DiskSyncReport, SyncRunOptions};
 pub use error::CoreError;
 pub use graph::{
     ByteRange, DeletedFacet, DeltaAccumulator, DeltaPage, DeltaPageStatus, DriveItem, FileFacet,
     FolderFacet, HashesFacet, ItemReference, UploadChunkResponse, UploadSession,
     UploadSessionPlanner, UploadSessionState, DEFAULT_UPLOAD_CHUNK_SIZE, UPLOAD_CHUNK_ALIGNMENT,
+};
+pub use http_graph::{
+    compute_retry_delay, encode_graph_path_segments, percent_decode, percent_encode_segment,
+    DeltaFetchSummary, DownloadResult, HttpGraphClient, HttpGraphConfig, RetryStats,
+    DEFAULT_GRAPH_BASE_URL, SIMPLE_UPLOAD_MAX_BYTES,
 };
 pub use journal::{
     JournalStep, JournalStepStatus, RecoveryReport, SyncJournal, JOURNAL_SCHEMA_VERSION,

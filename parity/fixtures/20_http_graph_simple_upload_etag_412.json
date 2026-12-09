@@ -1,0 +1,7 @@
+{
+  "kind": "http_etag_412",
+  "path": "contracts/agreement.txt",
+  "v1_content": "initial-clause-v1",
+  "v2_content": "approved-clause-v2",
+  "stale_write_content": "stale-overwrite-attempt"
+}

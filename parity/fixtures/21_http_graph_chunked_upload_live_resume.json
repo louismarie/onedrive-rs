@@ -1,0 +1,9 @@
+{
+  "kind": "http_chunked_resume_live",
+  "target_path": "media/recording_4k.bin",
+  "total_size": 1350000,
+  "chunk_size": 327680,
+  "crash_after_chunks": 2,
+  "expected_resumed_chunks": 3,
+  "expected_total_server_chunks": 5
+}

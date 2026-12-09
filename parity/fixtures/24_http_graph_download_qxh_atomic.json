@@ -1,0 +1,6 @@
+{
+  "kind": "http_download_qxh_atomic",
+  "path": "vault/keys.bin",
+  "v1_content": "verified-v1-payload",
+  "v2_content": "verified-v2-payload-updated"
+}

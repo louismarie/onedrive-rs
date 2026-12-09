@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  verify-before-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy strict check
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test suite
+        run: cargo test --workspace
+      - name: Parity harness gate
+        run: cargo run --locked -p onedrive_rs-parity -- verify --strict
+
+  build-artifacts:
+    needs: verify-before-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin: onedrive-rs
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: onedrive-rs
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: onedrive-rs.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked -p onedrive_rs-cli --target ${{ matrix.target }}
+      - name: Package tar.gz
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
+          cp LICENSE README.md PARITY.md dist/
+          tar -czf "onedrive-rs-${{ matrix.target }}.tar.gz" -C dist .
+          shasum -a 256 "onedrive-rs-${{ matrix.target }}.tar.gz" > "onedrive-rs-${{ matrix.target }}.tar.gz.sha256"
+      - name: Package zip
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
+          Copy-Item LICENSE, README.md, PARITY.md dist/
+          Compress-Archive -Path dist/* -DestinationPath "onedrive-rs-${{ matrix.target }}.zip" -Force
+          $hash = (Get-FileHash "onedrive-rs-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  onedrive-rs-${{ matrix.target }}.zip" | Out-File -Encoding ascii "onedrive-rs-${{ matrix.target }}.zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: onedrive-rs-${{ matrix.target }}
+          path: |
+            onedrive-rs-${{ matrix.target }}.${{ matrix.archive }}
+            onedrive-rs-${{ matrix.target }}.${{ matrix.archive }}.sha256
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

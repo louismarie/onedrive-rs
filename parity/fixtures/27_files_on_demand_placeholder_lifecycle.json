@@ -1,0 +1,6 @@
+{
+  "kind": "placeholder_lifecycle",
+  "path": "archive/dataset.bin",
+  "v1_content": "cold-archive-v1-bytes",
+  "v2_content": "cold-archive-v2-refreshed-bytes"
+}

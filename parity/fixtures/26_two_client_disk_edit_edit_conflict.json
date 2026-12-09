@@ -1,0 +1,10 @@
+{
+  "kind": "two_client_disk_conflict",
+  "path": "finance/forecast.csv",
+  "baseline_content": "month,rev\njan,100\n",
+  "client_a_host": "laptop-a",
+  "client_a_edit": "month,rev\njan,120\n",
+  "client_b_host": "desktop-b",
+  "client_b_edit": "month,rev\njan,135\n",
+  "expected_conflict_copy_path": "finance/forecast-desktop-b-conflict.csv"
+}

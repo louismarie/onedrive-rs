@@ -110,3 +110,27 @@ fn cli_sync_dry_run_and_apply_json() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_sync_exposes_graph_url_and_requires_target() {
+    let help = Command::new(bin())
+        .args(["sync", "--help"])
+        .output()
+        .expect("run sync --help");
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).expect("utf8");
+    assert!(help_text.contains("--graph-url"));
+    assert!(help_text.contains("--token"));
+    assert!(help_text.contains("--db"));
+
+    let dir = temp_dir("sync-no-target");
+    let err = Command::new(bin())
+        .args(["sync", "--local", dir.to_str().expect("utf8")])
+        .output()
+        .expect("run sync missing target");
+    assert!(!err.status.success());
+    let stderr = String::from_utf8(err.stderr).expect("utf8");
+    assert!(stderr.contains("--mock-remote") && stderr.contains("--graph-url"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

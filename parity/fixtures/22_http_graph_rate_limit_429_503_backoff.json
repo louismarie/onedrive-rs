@@ -1,0 +1,11 @@
+{
+  "kind": "http_rate_limit_backoff",
+  "injected_errors": [
+    { "status": 429, "retry_after": "1" },
+    { "status": 503, "retry_after": null },
+    { "status": 429, "retry_after": "0" }
+  ],
+  "expected_429_count": 2,
+  "expected_503_count": 1,
+  "retry_after_check_secs": 9
+}

@@ -2,15 +2,20 @@
 
 use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
-    plan_sync, plan_three_way_sync, quickxorhash_base64, quickxorhash_hex, validate_paths,
-    DeltaAccumulator, DeltaPage, DeltaPageStatus, MockClient, MockGraphServer, QuickXorHash,
-    SyncAction, SyncConfig, SyncEntry, SyncState, TreeSnapshot, UploadSessionState,
+    compute_retry_delay, plan_sync, plan_three_way_sync, quickxorhash_base64, quickxorhash_file,
+    quickxorhash_hex, validate_paths, CoreError, DeltaAccumulator, DeltaPage, DeltaPageStatus,
+    DiskSyncClient, DiskSyncConfig, HttpGraphClient, HttpGraphConfig, MockClient, MockGraphServer,
+    PendingUpload, PlaceholderState, QuickXorHash, SyncAction, SyncConfig, SyncDb, SyncEntry,
+    SyncRunOptions, SyncState, TrackedItem, TreeSnapshot, UploadSessionState,
+    UPLOAD_CHUNK_ALIGNMENT,
 };
+use onedrive_rs_parity::LiveMockGraphServer;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Parser)]
 #[command(name = "onedrive_rs-parity")]
@@ -90,6 +95,18 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
         "chunked_upload_resume" => eval_chunked_upload_resume(fixture),
         "multi_client_crash_sim" => eval_multi_client_crash_sim(fixture),
         "scale_5000_tree" => eval_scale_5000_tree(fixture),
+        "sqlite_wal_persistence" => eval_sqlite_wal_persistence(fixture),
+        "sqlite_upload_recovery" => eval_sqlite_upload_recovery(fixture),
+        "http_delta_live" => eval_http_delta_live(fixture),
+        "http_etag_412" => eval_http_etag_412(fixture),
+        "http_chunked_resume_live" => eval_http_chunked_resume_live(fixture),
+        "http_rate_limit_backoff" => eval_http_rate_limit_backoff(fixture),
+        "http_rename_move_delete" => eval_http_rename_move_delete(fixture),
+        "http_download_qxh_atomic" => eval_http_download_qxh_atomic(fixture),
+        "two_client_disk_sync" => eval_two_client_disk_sync(fixture),
+        "two_client_disk_conflict" => eval_two_client_disk_conflict(fixture),
+        "placeholder_lifecycle" => eval_placeholder_lifecycle(fixture),
+        "onedriveignore_disk_live" => eval_onedriveignore_disk_live(fixture),
         other => Err(format!("unknown parity fixture kind '{other}'").into()),
     }
 }
@@ -665,6 +682,801 @@ fn eval_scale_5000_tree(
             f.file_count,
             plan.actions.len(),
             plan.ignored.len()
+        ),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2 Evaluators: SQLite WAL, Live HTTP Graph, 2-Client Disk Sync & Placeholders
+// ---------------------------------------------------------------------------
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(label: &str) -> Result<Self, std::io::Error> {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let idx = N.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "onedrive-rs-parity-{label}-{}-{idx}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_disk_file(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let full = root.join(rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(full, bytes)
+}
+
+fn make_fast_disk_config(root: PathBuf, host: &str, base_url: &str) -> DiskSyncConfig {
+    let mut cfg = DiskSyncConfig::new(root, host, base_url);
+    cfg.graph_config.initial_backoff_ms = 2;
+    cfg.graph_config.max_backoff_ms = 20;
+    cfg.graph_config.retry_after_cap_ms = Some(10);
+    cfg.graph_config.simple_upload_max_bytes = 512 * 1024;
+    cfg.graph_config.upload_chunk_size = UPLOAD_CHUNK_ALIGNMENT;
+    cfg
+}
+
+fn collect_synced_disk_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, std::io::Error> {
+    fn walk(
+        root: &Path,
+        cur: &Path,
+        out: &mut BTreeMap<String, Vec<u8>>,
+    ) -> Result<(), std::io::Error> {
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for e in fs::read_dir(cur)? {
+            entries.push(e?.path());
+        }
+        entries.sort();
+        for p in entries {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name.starts_with(".onedrive-rs-state.db")
+                || name.starts_with(".onedrive-rs-tmp-")
+                || name == ".onedriveignore"
+                || name == ".DS_Store"
+                || name.starts_with("~$")
+            {
+                continue;
+            }
+            if p.is_dir() {
+                walk(root, &p, out)?;
+            } else if p.is_file() {
+                let rel = p
+                    .strip_prefix(root)
+                    .map_err(std::io::Error::other)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel, fs::read(&p)?);
+            }
+        }
+        Ok(())
+    }
+    let mut map = BTreeMap::new();
+    walk(root, root, &mut map)?;
+    Ok(map)
+}
+
+#[derive(Debug, Deserialize)]
+struct SqliteWalFixture {
+    delta_link: String,
+    items: Vec<TrackedItem>,
+    expected_sorted_paths: Vec<String>,
+}
+
+fn eval_sqlite_wal_persistence(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: SqliteWalFixture = serde_json::from_value(fixture)?;
+    let guard = TempDirGuard::new("sqlite-wal")?;
+    let db_path = guard.path().join(".onedrive-rs-state.db");
+
+    let journal_mode;
+    {
+        let mut db = SyncDb::open(&db_path)?;
+        journal_mode = db.journal_mode()?.to_lowercase();
+        db.commit_sync_batch(
+            &f.items,
+            &[],
+            Some(&f.delta_link),
+            &[("sync_complete", None, None, "parity batch commit")],
+        )?;
+        db.checkpoint_wal()?;
+    }
+
+    let db2 = SyncDb::open(&db_path)?;
+    let delta_ok = db2.get_delta_link()?.as_deref() == Some(f.delta_link.as_str());
+    let reloaded = db2.list_items()?;
+    let paths: Vec<String> = reloaded.iter().map(|i| i.path.clone()).collect();
+    let audit = db2.list_audit_log(10)?;
+    let placeholders_ok = f.items.iter().all(|orig| {
+        reloaded
+            .iter()
+            .find(|r| r.item_id == orig.item_id)
+            .is_some_and(|r| r.placeholder_state == orig.placeholder_state && r.etag == orig.etag)
+    });
+
+    let ok = journal_mode == "wal"
+        && delta_ok
+        && paths == f.expected_sorted_paths
+        && placeholders_ok
+        && audit.len() == 1;
+
+    Ok((
+        ok,
+        format!(
+            "journal={journal_mode} items={} delta_ok={delta_ok} audit={}",
+            reloaded.len(),
+            audit.len()
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct SqliteUploadRecoveryFixture {
+    local_path: String,
+    upload_url: String,
+    total_size: u64,
+    chunk_size: u64,
+    advance_offsets: Vec<u64>,
+    quickxorhash: String,
+    expected_resumed_offset: u64,
+}
+
+fn eval_sqlite_upload_recovery(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: SqliteUploadRecoveryFixture = serde_json::from_value(fixture)?;
+    let guard = TempDirGuard::new("sqlite-upload")?;
+    let db_path = guard.path().join(".onedrive-rs-state.db");
+
+    {
+        let mut db = SyncDb::open(&db_path)?;
+        db.upsert_pending_upload(&PendingUpload {
+            upload_url: f.upload_url.clone(),
+            local_path: f.local_path.clone(),
+            total_size: f.total_size,
+            next_offset: 0,
+            chunk_size: f.chunk_size,
+            quickxorhash: f.quickxorhash.clone(),
+            expiration_date_time: "2099-01-01T00:00:00Z".into(),
+            created_at_ns: 1,
+            updated_at_ns: 1,
+        })?;
+        for &offset in &f.advance_offsets {
+            db.update_pending_upload_offset(&f.local_path, offset)?;
+        }
+    }
+
+    // Reopen fresh DB handle simulating crash restart
+    let mut db2 = SyncDb::open(&db_path)?;
+    let recovered = db2
+        .get_pending_upload(&f.local_path)?
+        .ok_or("missing persisted upload session after reopen")?;
+    let offset_ok = recovered.next_offset == f.expected_resumed_offset
+        && recovered.upload_url == f.upload_url
+        && recovered.quickxorhash == f.quickxorhash;
+    let removed = db2.remove_pending_upload(&f.local_path)?;
+    let empty_after = db2.list_pending_uploads()?.is_empty();
+
+    let ok = offset_ok && removed && empty_after;
+    Ok((
+        ok,
+        format!(
+            "resumed_offset={} removed={removed} empty_after={empty_after}",
+            recovered.next_offset
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpDeltaLiveFixture {
+    page_size: usize,
+    initial_files: BTreeMap<String, String>,
+    update_path: String,
+    update_content: String,
+    delete_path: String,
+    expected_min_initial_pages: usize,
+    expected_final_files: BTreeMap<String, String>,
+}
+
+fn eval_http_delta_live(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpDeltaLiveFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    server.set_delta_page_size(f.page_size);
+
+    for (path, content) in &f.initial_files {
+        server.put_file_direct(path, content.as_bytes().to_vec());
+    }
+
+    let client = HttpGraphClient::new(HttpGraphConfig::with_base_url(server.base_url()))?;
+    let (mut acc, init_summary) = client.fetch_all_delta(None)?;
+
+    // Mutate remotely: update one file, delete another
+    let _ = client.simple_upload_bytes(&f.update_path, f.update_content.as_bytes(), None)?;
+    let del_item = client.get_item_by_path(&f.delete_path)?;
+    client.delete_item(&del_item.id, None)?;
+
+    // Incremental delta using persisted deltaLink
+    let inc_summary = client.fetch_delta_into(&mut acc, Some(&init_summary.delta_link))?;
+
+    let snap = acc.to_tree_snapshot();
+    let mut got_hashes = BTreeMap::new();
+    for (p, e) in &snap {
+        if let Some(h) = &e.hash {
+            got_hashes.insert(p.clone(), h.clone());
+        }
+    }
+    let exp_hashes: BTreeMap<String, String> = f
+        .expected_final_files
+        .iter()
+        .map(|(p, c)| (p.clone(), quickxorhash_base64(c.as_bytes())))
+        .collect();
+
+    let ok = init_summary.pages_fetched >= f.expected_min_initial_pages
+        && inc_summary.tombstones_seen >= 1
+        && got_hashes == exp_hashes;
+    Ok((
+        ok,
+        format!(
+            "init_pages={} inc_pages={} tombstones={} active_files={}",
+            init_summary.pages_fetched,
+            inc_summary.pages_fetched,
+            inc_summary.tombstones_seen,
+            got_hashes.len()
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpEtag412Fixture {
+    path: String,
+    v1_content: String,
+    v2_content: String,
+    stale_write_content: String,
+}
+
+fn eval_http_etag_412(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpEtag412Fixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    let client = HttpGraphClient::new(HttpGraphConfig::with_base_url(server.base_url()))?;
+
+    let v1 = client.simple_upload_bytes(&f.path, f.v1_content.as_bytes(), None)?;
+    let v1_etag = v1.etag.ok_or("missing v1 eTag")?;
+
+    let v2 = client.simple_upload_bytes(&f.path, f.v2_content.as_bytes(), Some(&v1_etag))?;
+    let v2_etag = v2.etag.clone().ok_or("missing v2 eTag")?;
+
+    let stale =
+        client.simple_upload_bytes(&f.path, f.stale_write_content.as_bytes(), Some(&v1_etag));
+    let rejected_412 = matches!(stale, Err(CoreError::PreconditionFailed { .. }));
+
+    let final_bytes = client.download_item_bytes(&v2.id, v2.quick_xor_hash())?;
+    let preserved_v2 = final_bytes == f.v2_content.as_bytes();
+    let ok = v1_etag != v2_etag && rejected_412 && preserved_v2;
+    Ok((
+        ok,
+        format!(
+            "etag_changed={} rejected_412={rejected_412} v2_intact={preserved_v2}",
+            v1_etag != v2_etag
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpChunkedResumeLiveFixture {
+    target_path: String,
+    total_size: usize,
+    chunk_size: u64,
+    crash_after_chunks: usize,
+    expected_resumed_chunks: usize,
+    expected_total_server_chunks: u64,
+}
+
+fn eval_http_chunked_resume_live(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpChunkedResumeLiveFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    let guard = TempDirGuard::new("chunked-resume-live")?;
+    let dir_a = guard.path().join("client_a");
+
+    let payload: Vec<u8> = (0..f.total_size)
+        .map(|i| ((i.wrapping_mul(41) + 13) & 0xFF) as u8)
+        .collect();
+    let expected_qxh = quickxorhash_base64(&payload);
+    write_disk_file(&dir_a, &f.target_path, &payload)?;
+
+    let mut cfg = make_fast_disk_config(dir_a.clone(), "host-a", server.base_url());
+    cfg.graph_config.upload_chunk_size = f.chunk_size;
+
+    let crashed_chunks;
+    let persisted_offset;
+    {
+        let mut client = DiskSyncClient::open(cfg.clone())?;
+        let rep = client.sync_once_with_options(SyncRunOptions {
+            crash_after_chunks: Some(f.crash_after_chunks),
+            ..SyncRunOptions::default()
+        })?;
+        crashed_chunks = rep.chunks_uploaded;
+        persisted_offset = client
+            .db()
+            .get_pending_upload(&f.target_path)?
+            .map(|p| p.next_offset)
+            .unwrap_or(0);
+        if !rep.crashed {
+            return Ok((false, "expected crash mid-upload".into()));
+        }
+    }
+
+    let resumed_rep;
+    let pending_cleared;
+    {
+        let mut client = DiskSyncClient::open(cfg)?;
+        resumed_rep = client.sync_once()?;
+        pending_cleared = client.db().list_pending_uploads()?.is_empty();
+    }
+
+    let srv_bytes = server
+        .active_files()
+        .remove(&f.target_path)
+        .unwrap_or_default();
+    let qxh_ok = quickxorhash_base64(&srv_bytes) == expected_qxh;
+
+    let ok = crashed_chunks == f.crash_after_chunks
+        && persisted_offset == (f.crash_after_chunks as u64) * f.chunk_size
+        && resumed_rep.uploads_resumed == 1
+        && resumed_rep.chunks_uploaded == f.expected_resumed_chunks
+        && server.chunk_put_count() == f.expected_total_server_chunks
+        && pending_cleared
+        && qxh_ok;
+
+    Ok((
+        ok,
+        format!(
+            "pre_crash_chunks={crashed_chunks} offset={persisted_offset} resumed_chunks={} srv_chunks={} qxh_ok={qxh_ok}",
+            resumed_rep.chunks_uploaded,
+            server.chunk_put_count()
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct InjectedHttpErr {
+    status: u16,
+    retry_after: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpRateLimitFixture {
+    injected_errors: Vec<InjectedHttpErr>,
+    expected_429_count: u64,
+    expected_503_count: u64,
+    retry_after_check_secs: u64,
+}
+
+fn eval_http_rate_limit_backoff(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpRateLimitFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    server.put_file_direct("hello.txt", b"world".to_vec());
+    server.inject_http_errors(
+        f.injected_errors
+            .iter()
+            .map(|e| (e.status, e.retry_after.clone()))
+            .collect(),
+    );
+
+    let mut cfg = HttpGraphConfig::with_base_url(server.base_url());
+    cfg.initial_backoff_ms = 2;
+    cfg.max_backoff_ms = 20;
+    cfg.retry_after_cap_ms = Some(10);
+    let client = HttpGraphClient::new(cfg)?;
+
+    let (acc, _) = client.fetch_all_delta(None)?;
+    let stats = client.retry_stats();
+
+    let header_str = f.retry_after_check_secs.to_string();
+    let exact_retry_after = compute_retry_delay(Some(&header_str), 0, 200, 30_000, None)
+        == Duration::from_secs(f.retry_after_check_secs);
+
+    let ok = stats.status_429_count == f.expected_429_count
+        && stats.status_503_count == f.expected_503_count
+        && acc.to_tree_snapshot().len() == 1
+        && exact_retry_after;
+
+    Ok((
+        ok,
+        format!(
+            "retries={} (429={}, 503={}) retry_after_ok={exact_retry_after}",
+            stats.total_retries, stats.status_429_count, stats.status_503_count
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpRenameMoveDeleteFixture {
+    initial_path: String,
+    content: String,
+    renamed_path: String,
+    moved_path: String,
+}
+
+fn eval_http_rename_move_delete(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpRenameMoveDeleteFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    let client = HttpGraphClient::new(HttpGraphConfig::with_base_url(server.base_url()))?;
+
+    let created = client.simple_upload_bytes(&f.initial_path, f.content.as_bytes(), None)?;
+    let (_, d1) = client.fetch_all_delta(None)?;
+
+    let (_, rename_name) = f
+        .renamed_path
+        .rsplit_once('/')
+        .unwrap_or(("", f.renamed_path.as_str()));
+    let renamed = client.rename_or_move_item(
+        &created.id,
+        Some(rename_name),
+        None,
+        None,
+        created.etag.as_deref(),
+    )?;
+
+    let (move_parent, move_name) = f
+        .moved_path
+        .rsplit_once('/')
+        .unwrap_or(("", f.moved_path.as_str()));
+    let moved = client.rename_or_move_item(
+        &created.id,
+        Some(move_name),
+        None,
+        Some(move_parent),
+        renamed.etag.as_deref(),
+    )?;
+
+    let id_preserved = renamed.id == created.id && moved.id == created.id;
+    let moved_path_ok = moved.relative_path().as_deref() == Some(f.moved_path.as_str());
+
+    client.delete_item(&created.id, moved.etag.as_deref())?;
+    let (mut acc, _) = client.fetch_all_delta(None)?;
+    let del_summary = client.fetch_delta_into(&mut acc, Some(&d1.delta_link))?;
+
+    let ok = id_preserved
+        && moved_path_ok
+        && del_summary.tombstones_seen >= 1
+        && server.active_files().is_empty();
+    Ok((
+        ok,
+        format!(
+            "id_preserved={id_preserved} moved_ok={moved_path_ok} tombstones={}",
+            del_summary.tombstones_seen
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpDownloadQxhFixture {
+    path: String,
+    v1_content: String,
+    v2_content: String,
+}
+
+fn eval_http_download_qxh_atomic(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: HttpDownloadQxhFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    let guard = TempDirGuard::new("dl-qxh-atomic")?;
+    let client = HttpGraphClient::new(HttpGraphConfig::with_base_url(server.base_url()))?;
+
+    let v1 = client.simple_upload_bytes(&f.path, f.v1_content.as_bytes(), None)?;
+    let dest = guard.path().join(&f.path);
+    let dl1 = client.download_item_to_file(&v1.id, &dest, v1.quick_xor_hash())?;
+
+    let v2 = client.simple_upload_bytes(&f.path, f.v2_content.as_bytes(), None)?;
+    server.corrupt_next_download();
+    let corrupt_err = client.download_item_to_file(&v2.id, &dest, v2.quick_xor_hash());
+    let rejected_corrupt = matches!(corrupt_err, Err(CoreError::HashMismatch { .. }));
+    let v1_preserved_after_corrupt = fs::read(&dest)? == f.v1_content.as_bytes();
+
+    let dl2 = client.download_item_to_file(&v2.id, &dest, v2.quick_xor_hash())?;
+    let v2_after_retry = fs::read(&dest)? == f.v2_content.as_bytes();
+
+    let ok = dl1.bytes_written == f.v1_content.len() as u64
+        && rejected_corrupt
+        && v1_preserved_after_corrupt
+        && dl2.bytes_written == f.v2_content.len() as u64
+        && v2_after_retry;
+    Ok((
+        ok,
+        format!(
+            "rejected_corrupt={rejected_corrupt} intact_on_err={v1_preserved_after_corrupt} v2_ok={v2_after_retry}"
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct TwoClientDiskSyncFixture {
+    delta_page_size: usize,
+    client_a_files: BTreeMap<String, String>,
+    client_b_files: BTreeMap<String, String>,
+    binary_path: String,
+    binary_len: usize,
+    large_file_path: String,
+    large_file_len: usize,
+}
+
+fn eval_two_client_disk_sync(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: TwoClientDiskSyncFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    server.set_delta_page_size(f.delta_page_size);
+
+    let guard = TempDirGuard::new("two-client-disk")?;
+    let dir_a = guard.path().join("client_a");
+    let dir_b = guard.path().join("client_b");
+
+    let mut client_a = DiskSyncClient::open(make_fast_disk_config(
+        dir_a.clone(),
+        "host-a",
+        server.base_url(),
+    ))?;
+    let mut client_b = DiskSyncClient::open(make_fast_disk_config(
+        dir_b.clone(),
+        "host-b",
+        server.base_url(),
+    ))?;
+
+    for (p, c) in &f.client_a_files {
+        write_disk_file(&dir_a, p, c.as_bytes())?;
+    }
+    let bin_blob: Vec<u8> = (0..=255u8).cycle().take(f.binary_len).collect();
+    write_disk_file(&dir_a, &f.binary_path, &bin_blob)?;
+
+    let large_blob: Vec<u8> = (0..f.large_file_len)
+        .map(|i| ((i.wrapping_mul(17) + 5) & 0xFF) as u8)
+        .collect();
+    let expected_large_qxh = quickxorhash_base64(&large_blob);
+    write_disk_file(&dir_a, &f.large_file_path, &large_blob)?;
+
+    for (p, c) in &f.client_b_files {
+        write_disk_file(&dir_b, p, c.as_bytes())?;
+    }
+
+    let rep_a1 = client_a.sync_once()?;
+    let rep_b1 = client_b.sync_once()?;
+    let _ = client_a.sync_once()?;
+
+    let files_a = collect_synced_disk_files(&dir_a)?;
+    let files_b = collect_synced_disk_files(&dir_b)?;
+    let files_srv = server.active_files();
+
+    let converged = files_a == files_srv && files_b == files_srv;
+    let qxh_ok = quickxorhash_file(&dir_b.join(&f.large_file_path))? == expected_large_qxh;
+    let idempotent = client_a.sync_once()?.plan.is_empty() && client_b.sync_once()?.plan.is_empty();
+
+    let ok = converged && qxh_ok && idempotent && rep_a1.chunks_uploaded >= 3;
+    Ok((
+        ok,
+        format!(
+            "files={} chunks={} delta_pages_b={} qxh_ok={qxh_ok} idempotent={idempotent}",
+            files_srv.len(),
+            rep_a1.chunks_uploaded,
+            rep_b1.delta_pages_fetched
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct TwoClientConflictFixture {
+    path: String,
+    baseline_content: String,
+    client_a_host: String,
+    client_a_edit: String,
+    client_b_host: String,
+    client_b_edit: String,
+    expected_conflict_copy_path: String,
+}
+
+fn eval_two_client_disk_conflict(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: TwoClientConflictFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    let guard = TempDirGuard::new("two-client-conflict")?;
+    let dir_a = guard.path().join("client_a");
+    let dir_b = guard.path().join("client_b");
+
+    let mut client_a = DiskSyncClient::open(make_fast_disk_config(
+        dir_a.clone(),
+        &f.client_a_host,
+        server.base_url(),
+    ))?;
+    let mut client_b = DiskSyncClient::open(make_fast_disk_config(
+        dir_b.clone(),
+        &f.client_b_host,
+        server.base_url(),
+    ))?;
+
+    write_disk_file(&dir_a, &f.path, f.baseline_content.as_bytes())?;
+    client_a.sync_once()?;
+    client_b.sync_once()?;
+
+    // Divergent offline edits on both real disks
+    write_disk_file(&dir_a, &f.path, f.client_a_edit.as_bytes())?;
+    write_disk_file(&dir_b, &f.path, f.client_b_edit.as_bytes())?;
+
+    client_a.sync_once()?;
+    client_b.sync_once()?;
+    client_a.sync_once()?;
+
+    let files_a = collect_synced_disk_files(&dir_a)?;
+    let files_b = collect_synced_disk_files(&dir_b)?;
+    let files_srv = server.active_files();
+
+    let converged = files_a == files_srv && files_b == files_srv;
+    let has_conflict_copy = files_srv.contains_key(&f.expected_conflict_copy_path);
+    let contents: BTreeSet<Vec<u8>> = files_srv.values().cloned().collect();
+    let zero_loss = contents.contains(f.client_a_edit.as_bytes())
+        && contents.contains(f.client_b_edit.as_bytes());
+    let idempotent = client_a.sync_once()?.plan.is_empty() && client_b.sync_once()?.plan.is_empty();
+
+    let ok = converged && has_conflict_copy && zero_loss && idempotent;
+    Ok((
+        ok,
+        format!(
+            "converged={converged} conflict_copy={has_conflict_copy} zero_loss={zero_loss} idempotent={idempotent}"
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct PlaceholderLifecycleFixture {
+    path: String,
+    v1_content: String,
+    v2_content: String,
+}
+
+fn eval_placeholder_lifecycle(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: PlaceholderLifecycleFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    let guard = TempDirGuard::new("placeholder-lifecycle")?;
+    let dir_a = guard.path().join("client_a");
+    let dir_b = guard.path().join("client_b");
+
+    let mut client_a = DiskSyncClient::open(make_fast_disk_config(
+        dir_a.clone(),
+        "host-a",
+        server.base_url(),
+    ))?;
+    let mut client_b = DiskSyncClient::open(make_fast_disk_config(
+        dir_b.clone(),
+        "host-b",
+        server.base_url(),
+    ))?;
+
+    write_disk_file(&dir_a, &f.path, f.v1_content.as_bytes())?;
+    client_a.sync_once()?;
+    client_b.sync_once()?;
+
+    client_b.dehydrate_file(&f.path)?;
+    let dehydrated_removed_local = !dir_b.join(&f.path).exists();
+    let sync_no_delete =
+        client_b.sync_once()?.plan.is_empty() && server.active_files().contains_key(&f.path);
+
+    // Remote update while dehydrated refreshes metadata only
+    write_disk_file(&dir_a, &f.path, f.v2_content.as_bytes())?;
+    client_a.sync_once()?;
+    client_b.sync_once()?;
+    let stayed_dehydrated = !dir_b.join(&f.path).exists()
+        && client_b
+            .db()
+            .get_item_by_path(&f.path)?
+            .is_some_and(|t| t.placeholder_state == PlaceholderState::Dehydrated);
+
+    // Hydrate restores v2 bytes
+    let dl = client_b.hydrate_file(&f.path)?;
+    let hydrated_v2_ok = fs::read(dir_b.join(&f.path))? == f.v2_content.as_bytes()
+        && dl.quickxorhash == quickxorhash_base64(f.v2_content.as_bytes());
+
+    // Pin refuses dehydration, unpin allows it again
+    client_b.pin_file(&f.path)?;
+    let pin_blocked_dehydrate = matches!(
+        client_b.dehydrate_file(&f.path),
+        Err(CoreError::PlaceholderState { .. })
+    );
+    client_b.unpin_file(&f.path)?;
+    client_b.dehydrate_file(&f.path)?;
+    let final_dehydrated = !dir_b.join(&f.path).exists();
+
+    let ok = dehydrated_removed_local
+        && sync_no_delete
+        && stayed_dehydrated
+        && hydrated_v2_ok
+        && pin_blocked_dehydrate
+        && final_dehydrated;
+    Ok((
+        ok,
+        format!(
+            "no_delete={sync_no_delete} meta_refresh={stayed_dehydrated} hydrate_v2={hydrated_v2_ok} pin_guard={pin_blocked_dehydrate}"
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct OnedriveignoreDiskFixture {
+    onedriveignore: String,
+    files: BTreeMap<String, String>,
+    expected_synced_paths: Vec<String>,
+}
+
+fn eval_onedriveignore_disk_live(
+    fixture: serde_json::Value,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let f: OnedriveignoreDiskFixture = serde_json::from_value(fixture)?;
+    let server = LiveMockGraphServer::start()?;
+    let guard = TempDirGuard::new("ignore-disk-live")?;
+    let dir_a = guard.path().join("client_a");
+    let dir_b = guard.path().join("client_b");
+
+    let mut client_a = DiskSyncClient::open(make_fast_disk_config(
+        dir_a.clone(),
+        "host-a",
+        server.base_url(),
+    ))?;
+    let mut client_b = DiskSyncClient::open(make_fast_disk_config(
+        dir_b.clone(),
+        "host-b",
+        server.base_url(),
+    ))?;
+
+    write_disk_file(&dir_a, ".onedriveignore", f.onedriveignore.as_bytes())?;
+    for (p, content) in &f.files {
+        write_disk_file(&dir_a, p, content.as_bytes())?;
+    }
+
+    client_a.sync_once()?;
+    client_b.sync_once()?;
+
+    let got_srv: Vec<String> = server.active_files().keys().cloned().collect();
+    let got_b: Vec<String> = collect_synced_disk_files(&dir_b)?.keys().cloned().collect();
+
+    let ok = got_srv == f.expected_synced_paths && got_b == f.expected_synced_paths;
+    Ok((
+        ok,
+        format!(
+            "synced={} filtered={}",
+            got_srv.len(),
+            f.files.len().saturating_sub(got_srv.len())
         ),
     ))
 }

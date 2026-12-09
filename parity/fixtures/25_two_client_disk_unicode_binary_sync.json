@@ -1,0 +1,16 @@
+{
+  "kind": "two_client_disk_sync",
+  "delta_page_size": 2,
+  "client_a_files": {
+    "projets/données/café_日本語_🚀.txt": "Bonjour 日本語 🌍",
+    "docs/readme.md": "# Shared Workspace"
+  },
+  "client_b_files": {
+    "notes/étoile.txt": "Client B Unicode note",
+    "team/roadmap.md": "Q3 -> Q4 milestones"
+  },
+  "binary_path": "assets/binary_256.bin",
+  "binary_len": 4096,
+  "large_file_path": "media/chunked_payload.bin",
+  "large_file_len": 1100000
+}

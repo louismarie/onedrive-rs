@@ -3,7 +3,7 @@
 > **Independent clean-room Rust reimplementation targeting compatibility with Microsoft OneDrive Desktop Sync Client.**
 > Not affiliated with or endorsed by the upstream project or trademark holders.
 
-Low-RAM native Rust OneDrive sync engine featuring Microsoft's 160-bit QuickXorHash, OneDrive filename & case-collision validation, a verified three-way sync & conflict resolution state machine, Microsoft Graph `/me/drive/root/delta` + resumable 320 KiB chunked upload protocol models, a crash-safe write-ahead sync journal, and a 1,000-trace multi-client crash-convergence fuzzer.
+Low-RAM native Rust OneDrive sync engine featuring Microsoft's 160-bit QuickXorHash, OneDrive filename & case-collision validation, a verified three-way sync & conflict resolution state machine, a persistent **SQLite WAL sync state database**, a **live Microsoft Graph HTTP client** (`/me/drive/root/delta` pagination, `If-Match` eTag optimistic concurrency, 320 KiB resumable chunked uploads, `429`/`503` `Retry-After` exponential backoff, atomic QuickXorHash-verified streaming downloads), **Files On-Demand** placeholder state transitions (`Hydrated` | `Dehydrated` | `Pinned`), and a 1,000-case property & crash-convergence test suite.
 
 **Why:** OneDrive's official desktop client frequently spikes CPU/RAM during indexing, stalls on large trees, and breaks silently on sync conflicts.
 
@@ -32,35 +32,42 @@ Clone and work on https://github.com/louismarie/onedrive-rs.
 
 Every feature in this repository is gated by a **differential parity harness** (`crates/onedrive_rs-parity`) and **property-based stability tests** (`proptest`):
 
-- **Recorded Parity Score:** **16/16 (100.0%)** — see [PARITY.md](./PARITY.md) and [parity/parity-report.json](./parity/parity-report.json).
-- **Fuzz & Unit Suite:** 33 unit tests + 3 CLI integration tests + **1,000 randomized multi-client crash & convergence `proptest` traces** proving eventual convergence, zero silent data loss, and idempotency.
-- **Safety Guarantees:** `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]` in `onedrive_rs-core`, deterministic `BTreeMap`/`BTreeSet` outputs.
+- **Recorded Parity Score:** **28/28 (100.0%)** — see [PARITY.md](./PARITY.md) and [parity/parity-report.json](./parity/parity-report.json).
+- **Test & Fuzz Suite:** 57 total test cases (33 core unit tests + 6 SQLite/HTTP unit & property tests + 6 crash-convergence fuzz/regression tests + 8 live TCP/HTTP 2-client on-disk sync & crash-recovery integration tests + 4 CLI integration tests), verified with `PROPTEST_CASES=1000` proving eventual convergence, zero silent data loss, and idempotency.
+- **Safety Guarantees:** `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]` in `onedrive_rs-core`, ACID SQLite WAL persistence, deterministic `BTreeMap`/`BTreeSet` outputs.
 
 ### Benchmarks (`./scripts/bench.sh`, release build)
 
 | Workload | Result |
 |---|---:|
-| QuickXorHash streaming throughput (32 MiB buffer) | **570.2 MiB/s** (`56.12 ms`) |
-| 5,000-file three-way sync plan (modifies, renames, conflicts, validation, ignores) | **59.09 ms** avg (10 runs) |
-| Full 16-fixture parity corpus (incl. 1 MiB chunked upload resume & 5,000-file scale) | **89.97 ms/iter** |
+| QuickXorHash streaming throughput (32 MiB buffer) | **672.2 MiB/s** (`47.61 ms`) |
+| 5,000-file three-way sync plan (modifies, renames, conflicts, validation, ignores) | **47.91 ms** avg (10 runs) |
+| Full 28-fixture parity corpus (incl. SQLite WAL fsyncs, live TCP/HTTP mock server, >1 MiB chunked crash-resume, 2-client disk sync & 5,000-file scale) | **3,599.48 ms/iter** |
 
 ### Modes
 
-- `cargo run -p onedrive_rs-parity -- verify` — runs the Rust engine against all 16 recorded fixtures & invariants, regenerates `PARITY.md` and `parity/parity-report.json`.
+- `cargo run -p onedrive_rs-parity -- verify` — runs the Rust engine against all 28 recorded fixtures & live HTTP invariants, regenerates `PARITY.md` and `parity/parity-report.json`.
 - `cargo run -p onedrive_rs-parity -- verify --live-oracle` — runs differential verification with live oracle flag.
-- `./scripts/verify-parity.sh` — full local & CI quality gate (`fmt`, `clippy -D warnings`, unit tests, 1,000-trace `proptest` fuzzing, parity harness, release build).
+- `./scripts/verify-parity.sh` — full local & CI quality gate (`fmt`, `clippy -D warnings`, workspace tests, differential parity harness, release build).
 - `./scripts/bench.sh` — reproducible latency and QuickXorHash throughput benchmark.
 
 ### Parity Matrix
 
 - [x] Official Microsoft 160-bit QuickXorHash + RFC 4648 Base64 encoding (verified against Microsoft reference vectors & streaming equivalence)
-- [x] Microsoft Graph `/me/drive/root/delta` JSON pagination (`@odata.nextLink`, `@odata.deltaLink`, `deleted` tombstones, `file.hashes.quickXorHash`, `parentReference`, `eTag`, `cTag`) & 320 KiB-aligned resumable chunked upload state machine (`nextExpectedRanges` crash resume)
-- [x] Three-way sync planner (local FS × remote delta × crash-safe baseline journal): create, modify, rename (hash/inode/item-id), move across directories, case-only rename (`Readme.md` → `README.md`), delete
+- [x] Persistent SQLite WAL sync state database (`SyncDb`: `delta_link`, tracked items, `etag`/`ctag`/`quickxorhash`, `PlaceholderState`, resumable `pending_uploads`, crash-safe audit log)
+- [x] Real Microsoft Graph HTTP client (`HttpGraphClient` over `ureq` with zero `unsafe`) + stateful in-process HTTP mock Graph server (`LiveMockGraphServer`):
+  - `GET /me/drive/root/delta` multi-page `@odata.nextLink` -> `@odata.deltaLink` pagination & incremental tombstones
+  - `PUT /me/drive/root:/{path}:/content` simple upload <= 4 MiB with `If-Match` eTag optimistic concurrency & `412 Precondition Failed` conflict recovery
+  - `POST /me/drive/root:/{path}:/createUploadSession` + 320 KiB-aligned `PUT` (`Content-Range`) + `GET uploadUrl` (`nextExpectedRanges`) crash resume across process restarts
+  - `GET /me/drive/items/{id}/content` streaming download with QuickXorHash integrity check & atomic sibling temp-file rename
+  - `PATCH /me/drive/items/{id}` remote rename/move & `DELETE /me/drive/items/{id}` tombstones
+  - Automatic `429 Too Many Requests` / `503 Service Unavailable` exponential backoff honoring `Retry-After`
+- [x] Three-way sync planner & real on-disk two-client sync engine (`DiskSyncClient`): create, modify, rename (hash/inode/item-id), move across directories, case-only rename (`Readme.md` → `README.md`), delete, Unicode filenames, binary payloads
 - [x] Conflict resolution & OneDrive filename policy parity: edit-edit (`<stem>-<host>-conflict.<ext>` preserving both versions), edit-delete (never silently deletes modified work), cross-side & sibling case-insensitive collisions, forbidden chars (`" * : < > ? / \ |`), reserved Windows names (`CON`..`LPT9`), `_vti_`, `.lock`, `desktop.ini`, leading/trailing whitespace & trailing dots, 400 UTF-16 path limit, `.onedriveignore` / `.DS_Store` / `~$*` Office lock ignores
-- [x] Crash recovery & idempotency: atomic write-ahead sync journal (`SyncJournal`) + mid-sync crash recovery
-- [x] Fuzz/property gate: 1,000 randomized multi-client mutation & crash traces verified for eventual convergence and zero silent data loss
-- [ ] Live Microsoft Graph HTTP transport + OAuth2 device-code / PKCE authentication
-- [ ] Selective sync / Files On-Demand virtual placeholder state transitions (macOS FileProvider / Linux FUSE / Windows Cloud Filter abstraction)
+- [x] Files On-Demand placeholder state machine (`Hydrated` | `Dehydrated` | `Pinned`): dehydrated placeholders never trigger remote deletes, refresh metadata without re-downloading bytes, re-hydrate with QuickXorHash verification, and `Pinned` items refuse dehydration until unpinned
+- [x] Crash recovery & fuzz/property gate: `PROPTEST_CASES=1000` randomized multi-client mutation & crash traces + real on-disk crash mid-chunked-upload resume proving convergence and zero silent data loss
+- [ ] Interactive OAuth2 device-code / PKCE token acquisition & OS keychain storage
+- [ ] OS kernel-level virtual filesystem integration (macOS FileProvider / Linux FUSE / Windows Cloud Filter)
 
 See [PARITY.md](./PARITY.md) for the live auto-generated scoreboard.
 
@@ -73,7 +80,10 @@ onedrive-rs hash path/to/file.docx
 # Validate a directory tree against all OneDrive filename rules & case collisions
 onedrive-rs validate-tree ./my-onedrive-folder [--json]
 
-# Run deterministic three-way sync against a mock remote directory
+# Run deterministic three-way sync against a Microsoft Graph HTTP endpoint (backed by SQLite WAL)
+onedrive-rs sync --local ./my-onedrive-folder --graph-url https://graph.microsoft.com/v1.0 --token "$GRAPH_TOKEN" [--db ./state.db] [--dry-run] [--json]
+
+# Run deterministic three-way sync against a local mock remote directory
 onedrive-rs sync --local ./local-dir --mock-remote ./remote-dir [--dry-run] [--json]
 ```
 
@@ -82,24 +92,26 @@ onedrive-rs sync --local ./local-dir --mock-remote ./remote-dir [--dry-run] [--j
 ```text
 onedrive-rs/
 ├── crates/
-│   ├── onedrive_rs-core/     # Pure Rust engine (QuickXorHash, policy, 3-way sync, Graph delta, upload sessions, journal, simulator)
+│   ├── onedrive_rs-core/     # Pure Rust engine (QuickXorHash, policy, 3-way sync, SQLite WAL DB, Graph HTTP client, disk sync, placeholders, journal, simulator)
 │   ├── onedrive_rs-cli/      # CLI binary (`onedrive-rs hash | validate-tree | sync`)
-│   └── onedrive_rs-parity/   # Differential parity runner, benchmarks, PARITY.md generator
+│   └── onedrive_rs-parity/   # Stateful live HTTP mock Graph server, differential parity runner, 2-client disk sync suite, benchmarks, PARITY.md generator
 ├── parity/
-│   ├── manifest.json         # Fixture registry & categories (16 cases)
+│   ├── manifest.json         # Fixture registry & categories (28 cases)
 │   └── fixtures/             # Recorded inputs & golden oracle outputs
 ├── scripts/
 │   ├── verify-parity.sh      # Complete verification gate (used by CI & agents)
 │   └── bench.sh              # Reproducible performance & throughput benchmark
 ├── AGENTS.md                 # Rules & workflow for AI coding agents
 ├── PARITY.md                 # Auto-generated parity scoreboard
-└── .github/workflows/ci.yml  # Automated CI gate
+└── .github/workflows/
+    ├── ci.yml                # Automated CI & parity gate
+    └── release.yml           # Cross-platform release workflow (Linux, macOS, Windows)
 ```
 
 ## Quickstart
 
 ```bash
-cargo test --workspace
+PROPTEST_CASES=1000 cargo test --workspace
 ./scripts/verify-parity.sh
 ./scripts/bench.sh
 ```

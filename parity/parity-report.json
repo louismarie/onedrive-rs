@@ -1,8 +1,8 @@
 {
   "repo": "onedrive-rs",
   "upstream": "Microsoft OneDrive Desktop Sync Client",
-  "passed": 16,
-  "total": 16,
+  "passed": 28,
+  "total": 28,
   "pass_rate_pct": 100.0,
   "live_oracle": false,
   "cases": [
@@ -11,7 +11,7 @@
       "category": "sync-legacy",
       "description": "New local file uploaded, new remote file downloaded, unchanged skipped",
       "passed": true,
-      "elapsed_us": 84,
+      "elapsed_us": 142,
       "detail": "actions=[\"upload:local_new.txt\", \"download:remote_new.txt\"]"
     },
     {
@@ -27,7 +27,7 @@
       "category": "quickxorhash",
       "description": "Official Microsoft 160-bit QuickXorHash vectors (empty, hello world, fox, 160-byte cycle & multi-block wraparound)",
       "passed": true,
-      "elapsed_us": 81,
+      "elapsed_us": 94,
       "detail": "verified 5 QuickXorHash vectors (single-shot + streaming)"
     },
     {
@@ -35,7 +35,7 @@
       "category": "policy",
       "description": "Microsoft OneDrive forbidden characters, Windows reserved device names (CON..LPT9), _vti_, .lock, desktop.ini, leading/trailing spaces & trailing dots",
       "passed": true,
-      "elapsed_us": 270,
+      "elapsed_us": 374,
       "detail": "scanned=23 violations=22 collisions=0"
     },
     {
@@ -43,7 +43,7 @@
       "category": "policy",
       "description": "400 UTF-16 code unit decoded path limit and case-insensitive file & directory sibling collision detection",
       "passed": true,
-      "elapsed_us": 216,
+      "elapsed_us": 166,
       "detail": "scanned=6 violations=1 collisions=2"
     },
     {
@@ -51,7 +51,7 @@
       "category": "rename-move",
       "description": "Local rename detection via unique content hash and rename-with-edit via local filesystem inode",
       "passed": true,
-      "elapsed_us": 192,
+      "elapsed_us": 158,
       "detail": "actions=3 ignored=0"
     },
     {
@@ -67,7 +67,7 @@
       "category": "rename-move",
       "description": "Bidirectional case-only rename detection (Readme.md -> README.md, Guide.txt -> guide.txt)",
       "passed": true,
-      "elapsed_us": 132,
+      "elapsed_us": 165,
       "detail": "actions=2 ignored=0"
     },
     {
@@ -75,7 +75,7 @@
       "category": "conflicts",
       "description": "Edit-edit conflict copy preservation (<stem>-<host>-conflict.<ext>), collision suffixing (-2), and extensionless files",
       "passed": true,
-      "elapsed_us": 218,
+      "elapsed_us": 136,
       "detail": "actions=2 ignored=0"
     },
     {
@@ -83,7 +83,7 @@
       "category": "conflicts",
       "description": "Edit-delete conflict never silently deletes modified work on either side while cleanly propagating unedited deletes",
       "passed": true,
-      "elapsed_us": 132,
+      "elapsed_us": 127,
       "detail": "actions=4 ignored=0"
     },
     {
@@ -91,7 +91,7 @@
       "category": "ignore",
       "description": "Default ignores (.DS_Store, ~$* Office lock files) and .onedriveignore glob/directory/negation rules",
       "passed": true,
-      "elapsed_us": 125,
+      "elapsed_us": 132,
       "detail": "actions=2 ignored=4"
     },
     {
@@ -107,7 +107,7 @@
       "category": "graph-delta",
       "description": "Multi-page /me/drive/root/delta pagination (@odata.nextLink -> @odata.deltaLink), item rename/move, QuickXorHash, eTag/cTag, and deleted tombstones",
       "passed": true,
-      "elapsed_us": 78,
+      "elapsed_us": 101,
       "detail": "pages=3 nextLinks=2 active_files=2"
     },
     {
@@ -115,7 +115,7 @@
       "category": "upload-session",
       "description": "320 KiB-aligned resumable chunked upload session with simulated mid-upload crash, nextExpectedRanges resume, and QuickXorHash verification",
       "passed": true,
-      "elapsed_us": 121377,
+      "elapsed_us": 136998,
       "detail": "total_chunks=4 crashed_after=2 resumed_chunks=2 qxh_ok=true"
     },
     {
@@ -123,7 +123,7 @@
       "category": "crash-safety",
       "description": "Two independent clients + shared MockGraphServer with concurrent edit/delete/rename, Office locks, and mid-sync crashes proving convergence & zero data loss",
       "passed": true,
-      "elapsed_us": 2106,
+      "elapsed_us": 1997,
       "detail": "converged=true no_loss=true idempotent=true crashes=2 recoveries=2 files=4"
     },
     {
@@ -131,8 +131,104 @@
       "category": "benchmark",
       "description": "5,000-file three-way sync tree plan latency & determinism benchmark (modifies, renames, conflicts, ignored temp files)",
       "passed": true,
-      "elapsed_us": 209086,
-      "detail": "files=5000 actions=135 (up=50, dl=50, ren=25, conf=10, ign=15) plan_ms=178"
+      "elapsed_us": 230093,
+      "detail": "files=5000 actions=135 (up=50, dl=50, ren=25, conf=10, ign=15) plan_ms=202"
+    },
+    {
+      "id": "17_sqlite_wal_state_persistence",
+      "category": "sqlite-wal",
+      "description": "Persistent SQLite WAL sync DB atomic batch commit of delta_link, tracked items, placeholder states, and audit log across DB reopen",
+      "passed": true,
+      "elapsed_us": 122291,
+      "detail": "journal=wal items=3 delta_ok=true audit=1"
+    },
+    {
+      "id": "18_sqlite_upload_session_crash_recovery",
+      "category": "sqlite-wal",
+      "description": "SQLite WAL pending resumable upload session offset durability & clean recovery across process restarts",
+      "passed": true,
+      "elapsed_us": 139949,
+      "detail": "resumed_offset=983040 removed=true empty_after=true"
+    },
+    {
+      "id": "19_http_graph_delta_live_pagination",
+      "category": "http-graph",
+      "description": "Live HTTP GET /me/drive/root/delta multi-page @odata.nextLink -> @odata.deltaLink cursor pagination & incremental tombstones",
+      "passed": true,
+      "elapsed_us": 3716,
+      "detail": "init_pages=4 inc_pages=1 tombstones=1 active_files=3"
+    },
+    {
+      "id": "20_http_graph_simple_upload_etag_412",
+      "category": "http-graph",
+      "description": "Live HTTP PUT /me/drive/root:/{path}:/content with If-Match eTag optimistic concurrency rejecting stale writes with HTTP 412",
+      "passed": true,
+      "elapsed_us": 1578,
+      "detail": "etag_changed=true rejected_412=true v2_intact=true"
+    },
+    {
+      "id": "21_http_graph_chunked_upload_live_resume",
+      "category": "http-graph",
+      "description": "Live HTTP 320 KiB chunked upload (>1 MiB) with forced mid-upload crash, SQLite reopen, GET uploadUrl resume, and QuickXorHash verification",
+      "passed": true,
+      "elapsed_us": 352800,
+      "detail": "pre_crash_chunks=2 offset=655360 resumed_chunks=3 srv_chunks=5 qxh_ok=true"
+    },
+    {
+      "id": "22_http_graph_rate_limit_429_503_backoff",
+      "category": "http-graph",
+      "description": "Live HTTP 429 Too Many Requests (Retry-After) & 503 Service Unavailable automatic exponential backoff recovery",
+      "passed": true,
+      "elapsed_us": 16516,
+      "detail": "retries=3 (429=2, 503=1) retry_after_ok=true"
+    },
+    {
+      "id": "23_http_graph_rename_move_delete",
+      "category": "http-graph",
+      "description": "Live HTTP PATCH /me/drive/items/{id} rename/move preserving item_id & DELETE tombstone propagation across delta feeds",
+      "passed": true,
+      "elapsed_us": 4572,
+      "detail": "id_preserved=true moved_ok=true tombstones=1"
+    },
+    {
+      "id": "24_http_graph_download_qxh_atomic",
+      "category": "http-graph",
+      "description": "Live HTTP GET /me/drive/items/{id}/content streaming download with QuickXorHash corruption rejection & atomic temp-file rename",
+      "passed": true,
+      "elapsed_us": 17243,
+      "detail": "rejected_corrupt=true intact_on_err=true v2_ok=true"
+    },
+    {
+      "id": "25_two_client_disk_unicode_binary_sync",
+      "category": "live-disk-sync",
+      "description": "Two real on-disk SQLite WAL clients syncing nested dirs, binary blobs, Unicode filenames, and >1 MiB multi-chunk uploads over live HTTP",
+      "passed": true,
+      "elapsed_us": 1030188,
+      "detail": "files=6 chunks=4 delta_pages_b=5 qxh_ok=true idempotent=true"
+    },
+    {
+      "id": "26_two_client_disk_edit_edit_conflict",
+      "category": "live-disk-sync",
+      "description": "Two real on-disk clients with concurrent edit-edit conflict over live HTTP converging with conflict copy preserved & zero data loss",
+      "passed": true,
+      "elapsed_us": 515125,
+      "detail": "converged=true conflict_copy=true zero_loss=true idempotent=true"
+    },
+    {
+      "id": "27_files_on_demand_placeholder_lifecycle",
+      "category": "placeholders",
+      "description": "Files On-Demand Hydrated/Dehydrated/Pinned placeholder transitions proving dehydrated files are never deleted remotely and pinned refuses dehydration",
+      "passed": true,
+      "elapsed_us": 315853,
+      "detail": "no_delete=true meta_refresh=true hydrate_v2=true pin_guard=true"
+    },
+    {
+      "id": "28_onedriveignore_disk_live_sync",
+      "category": "live-disk-sync",
+      "description": "Real on-disk .onedriveignore (globs, directories, negation), Office ~$* locks, .DS_Store, and SQLite WAL internal file exclusion over live HTTP",
+      "passed": true,
+      "elapsed_us": 372568,
+      "detail": "synced=2 filtered=4"
     }
   ]
 }

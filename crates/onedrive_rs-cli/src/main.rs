@@ -3,7 +3,7 @@
 use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
     load_ignore_rules, quickxorhash_file, sync_local_with_mock_remote, validate_directory_tree,
-    IgnoreRules, SyncAction, SyncConfig,
+    DiskSyncClient, DiskSyncConfig, IgnoreRules, SyncAction, SyncConfig, SyncRunOptions,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -46,15 +46,27 @@ enum Command {
         json: bool,
     },
 
-    /// Run three-way sync between a local directory and a mock remote directory
+    /// Run three-way sync between a local directory and either a Microsoft Graph HTTP endpoint or a mock remote directory
     Sync {
         /// Local sync root directory
         #[arg(long)]
         local: PathBuf,
 
-        /// Mock remote directory (simulating OneDrive cloud store)
+        /// Mock remote directory (simulating OneDrive cloud store on local disk)
+        #[arg(long, conflicts_with = "graph_url")]
+        mock_remote: Option<PathBuf>,
+
+        /// Microsoft Graph API base URL (e.g. https://graph.microsoft.com/v1.0 or local mock server)
+        #[arg(long, conflicts_with = "mock_remote")]
+        graph_url: Option<String>,
+
+        /// Optional OAuth2 Bearer access token for Microsoft Graph HTTP requests
         #[arg(long)]
-        mock_remote: PathBuf,
+        token: Option<String>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
 
         /// Host label used for deterministic conflict copy filenames
         #[arg(long, default_value = "local")]
@@ -140,32 +152,71 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         Some(Command::Sync {
             local,
             mock_remote,
+            graph_url,
+            token,
+            db,
             host,
             dry_run,
             json,
         }) => {
-            let cfg = SyncConfig {
-                host_name: host,
-                ..SyncConfig::default()
-            };
-            let report = sync_local_with_mock_remote(&local, &mock_remote, &cfg, dry_run)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                let mode = if dry_run { "DRY-RUN" } else { "SYNCED" };
-                println!(
-                    "[{mode}] local='{}' <-> mock-remote='{}' | actions={} applied={} ignored={}",
-                    report.local_root,
-                    report.remote_root,
-                    report.plan.actions.len(),
-                    report.applied_actions,
-                    report.plan.ignored.len()
-                );
-                for action in &report.plan.actions {
-                    println!("  - {}", format_action(action));
+            if let Some(remote_dir) = mock_remote {
+                let cfg = SyncConfig {
+                    host_name: host,
+                    ..SyncConfig::default()
+                };
+                let report = sync_local_with_mock_remote(&local, &remote_dir, &cfg, dry_run)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    let mode = if dry_run { "DRY-RUN" } else { "SYNCED" };
+                    println!(
+                        "[{mode}] local='{}' <-> mock-remote='{}' | actions={} applied={} ignored={}",
+                        report.local_root,
+                        report.remote_root,
+                        report.plan.actions.len(),
+                        report.applied_actions,
+                        report.plan.ignored.len()
+                    );
+                    for action in &report.plan.actions {
+                        println!("  - {}", format_action(action));
+                    }
                 }
+                return Ok(ExitCode::SUCCESS);
             }
-            Ok(ExitCode::SUCCESS)
+
+            if let Some(url) = graph_url {
+                let mut cfg = DiskSyncConfig::new(&local, host, url);
+                cfg.graph_config.access_token = token;
+                if let Some(db_path) = db {
+                    cfg.db_path = db_path;
+                }
+                let mut client = DiskSyncClient::open(cfg)?;
+                let report = client.sync_once_with_options(SyncRunOptions {
+                    dry_run,
+                    ..SyncRunOptions::default()
+                })?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    let mode = if dry_run { "DRY-RUN" } else { "SYNCED" };
+                    println!(
+                        "[{mode}] local='{}' <-> graph | delta_pages={} actions={} applied={} chunks={} resumed={} ignored={}",
+                        report.root_dir,
+                        report.delta_pages_fetched,
+                        report.plan.actions.len(),
+                        report.applied_actions,
+                        report.chunks_uploaded,
+                        report.uploads_resumed,
+                        report.plan.ignored.len()
+                    );
+                    for action in &report.plan.actions {
+                        println!("  - {}", format_action(action));
+                    }
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            Err("either --mock-remote <DIR> or --graph-url <URL> is required".into())
         }
         None => {
             println!(
