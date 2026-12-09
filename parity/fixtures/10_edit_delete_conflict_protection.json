@@ -1,0 +1,88 @@
+{
+  "kind": "three_way_sync",
+  "config": {
+    "host_name": "desktop",
+    "validate_paths": true
+  },
+  "baseline": {
+    "local_edited_remote_deleted.md": {
+      "path": "local_edited_remote_deleted.md",
+      "kind": "file",
+      "hash": "qxh_v1",
+      "size": 50
+    },
+    "remote_edited_local_deleted.md": {
+      "path": "remote_edited_local_deleted.md",
+      "kind": "file",
+      "hash": "qxh_v1",
+      "size": 50
+    },
+    "clean_local_delete.txt": {
+      "path": "clean_local_delete.txt",
+      "kind": "file",
+      "hash": "qxh_old",
+      "size": 10,
+      "item_id": "id-del-remote"
+    },
+    "clean_remote_delete.txt": {
+      "path": "clean_remote_delete.txt",
+      "kind": "file",
+      "hash": "qxh_old2",
+      "size": 12
+    }
+  },
+  "local": {
+    "local_edited_remote_deleted.md": {
+      "path": "local_edited_remote_deleted.md",
+      "kind": "file",
+      "hash": "qxh_v2_local_work",
+      "size": 95
+    },
+    "clean_remote_delete.txt": {
+      "path": "clean_remote_delete.txt",
+      "kind": "file",
+      "hash": "qxh_old2",
+      "size": 12
+    }
+  },
+  "remote": {
+    "remote_edited_local_deleted.md": {
+      "path": "remote_edited_local_deleted.md",
+      "kind": "file",
+      "hash": "qxh_v2_remote_work",
+      "size": 88
+    },
+    "clean_local_delete.txt": {
+      "path": "clean_local_delete.txt",
+      "kind": "file",
+      "hash": "qxh_old",
+      "size": 10,
+      "item_id": "id-del-remote"
+    }
+  },
+  "expected_actions": [
+    {
+      "action": "resolve_edit_delete_conflict",
+      "path": "local_edited_remote_deleted.md",
+      "surviving_side": "local",
+      "hash": "qxh_v2_local_work"
+    },
+    {
+      "action": "resolve_edit_delete_conflict",
+      "path": "remote_edited_local_deleted.md",
+      "surviving_side": "remote",
+      "hash": "qxh_v2_remote_work"
+    },
+    {
+      "action": "delete_remote",
+      "path": "clean_local_delete.txt",
+      "kind": "file",
+      "item_id": "id-del-remote"
+    },
+    {
+      "action": "delete_local",
+      "path": "clean_remote_delete.txt",
+      "kind": "file"
+    }
+  ]
+}

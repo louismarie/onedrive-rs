@@ -1,0 +1,29 @@
+{
+  "kind": "multi_client_crash_sim",
+  "steps": [
+    { "op": "write", "client": "client-a", "path": "docs/plan.md", "content": "plan-v1" },
+    { "op": "write", "client": "client-a", "path": "docs/budget.xlsx", "content": "budget-v1" },
+    { "op": "write", "client": "client-a", "path": "docs/keep.txt", "content": "keep-v1" },
+    { "op": "sync", "client": "client-a", "page_size": 2 },
+    { "op": "sync", "client": "client-b", "page_size": 2 },
+    { "op": "write", "client": "client-a", "path": "docs/plan.md", "content": "plan-v2-from-a" },
+    { "op": "write", "client": "client-a", "path": "docs/~$plan.md", "content": "office-temp-lock" },
+    { "op": "write", "client": "client-b", "path": "docs/plan.md", "content": "plan-v2-from-b" },
+    { "op": "delete", "client": "client-a", "path": "docs/budget.xlsx" },
+    { "op": "write", "client": "client-b", "path": "docs/budget.xlsx", "content": "budget-v2-edited-on-b" },
+    { "op": "rename", "client": "client-b", "from": "docs/keep.txt", "to": "archive/kept.txt" },
+    { "op": "sync", "client": "client-a", "page_size": 1, "crash_after": 1 },
+    { "op": "sync", "client": "client-b", "page_size": 1, "crash_after": 2 },
+    { "op": "sync", "client": "client-a", "page_size": 2 },
+    { "op": "sync", "client": "client-b", "page_size": 2 }
+  ],
+  "required_contents": [
+    "plan-v2-from-a",
+    "plan-v2-from-b",
+    "budget-v2-edited-on-b",
+    "keep-v1"
+  ],
+  "forbidden_server_paths": [
+    "docs/~$plan.md"
+  ]
+}

@@ -1,6 +1,13 @@
 #![forbid(unsafe_code)]
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use onedrive_rs_core::{
+    load_ignore_rules, quickxorhash_file, sync_local_with_mock_remote, validate_directory_tree,
+    IgnoreRules, SyncAction, SyncConfig,
+};
+use serde::Serialize;
+use std::path::PathBuf;
+use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -12,13 +19,213 @@ struct Cli {
     /// Print target upstream compatibility info
     #[arg(long)]
     info: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
 }
 
-fn main() {
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Compute the official Microsoft OneDrive Base64 QuickXorHash of a file
+    Hash {
+        /// Path to the file to hash
+        file: PathBuf,
+
+        /// Output JSON object with path and quickXorHash
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Validate a directory tree against Microsoft OneDrive filename, path, and case-collision rules
+    ValidateTree {
+        /// Directory tree root to validate
+        dir: PathBuf,
+
+        /// Output full validation report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Run three-way sync between a local directory and a mock remote directory
+    Sync {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Mock remote directory (simulating OneDrive cloud store)
+        #[arg(long)]
+        mock_remote: PathBuf,
+
+        /// Host label used for deterministic conflict copy filenames
+        #[arg(long, default_value = "local")]
+        host: String,
+
+        /// Compute and display sync plan without mutating disk
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Output structured JSON report
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct HashOutput {
+    path: String,
+    #[serde(rename = "quickXorHash")]
+    quick_xor_hash: String,
+}
+
+fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+
     if cli.info {
-        println!("onedrive-rs targeting compatibility with Microsoft OneDrive Desktop Sync Client");
-    } else {
-        println!("onedrive-rs v0.1.0 — run `cargo run -p onedrive_rs-parity -- verify` for the differential parity harness.");
+        println!(
+            "onedrive-rs v{} targeting compatibility with Microsoft OneDrive Desktop Sync Client",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    match cli.command {
+        Some(Command::Hash { file, json }) => {
+            let hash = quickxorhash_file(&file)?;
+            if json {
+                let out = HashOutput {
+                    path: file.display().to_string(),
+                    quick_xor_hash: hash,
+                };
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("{hash}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::ValidateTree { dir, json }) => {
+            let rules = load_ignore_rules(&dir, &IgnoreRules::default())?;
+            let report = validate_directory_tree(&dir, &rules)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if report.is_clean() {
+                println!(
+                    "OK: scanned {} paths in '{}' — 0 OneDrive policy violations, 0 case collisions.",
+                    report.scanned_paths,
+                    dir.display()
+                );
+            } else {
+                println!(
+                    "ISSUES FOUND in '{}' (scanned {} paths): {} path violation(s), {} case collision(s)",
+                    dir.display(),
+                    report.scanned_paths,
+                    report.violations.len(),
+                    report.case_collisions.len()
+                );
+                for v in &report.violations {
+                    println!("  [VIOLATION] {}: {:?}", v.path, v.violation);
+                }
+                for c in &report.case_collisions {
+                    println!(
+                        "  [COLLISION] '{}' <= {:?}",
+                        c.folded_path, c.colliding_paths
+                    );
+                }
+            }
+            if report.is_clean() {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
+        Some(Command::Sync {
+            local,
+            mock_remote,
+            host,
+            dry_run,
+            json,
+        }) => {
+            let cfg = SyncConfig {
+                host_name: host,
+                ..SyncConfig::default()
+            };
+            let report = sync_local_with_mock_remote(&local, &mock_remote, &cfg, dry_run)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let mode = if dry_run { "DRY-RUN" } else { "SYNCED" };
+                println!(
+                    "[{mode}] local='{}' <-> mock-remote='{}' | actions={} applied={} ignored={}",
+                    report.local_root,
+                    report.remote_root,
+                    report.plan.actions.len(),
+                    report.applied_actions,
+                    report.plan.ignored.len()
+                );
+                for action in &report.plan.actions {
+                    println!("  - {}", format_action(action));
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            println!(
+                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync` (use `--help` for details).",
+                env!("CARGO_PKG_VERSION")
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn format_action(action: &SyncAction) -> String {
+    match action {
+        SyncAction::CreateLocalDir { path } => format!("create-local-dir {path}"),
+        SyncAction::CreateRemoteDir { path } => format!("create-remote-dir {path}"),
+        SyncAction::Upload { path, size, .. } => format!("upload {path} ({size} bytes)"),
+        SyncAction::Download { path, size, .. } => format!("download {path} ({size} bytes)"),
+        SyncAction::RenameLocal {
+            from,
+            to,
+            case_only,
+        } => {
+            let tag = if *case_only { " [case-only]" } else { "" };
+            format!("rename-local {from} -> {to}{tag}")
+        }
+        SyncAction::RenameRemote {
+            from,
+            to,
+            case_only,
+            ..
+        } => {
+            let tag = if *case_only { " [case-only]" } else { "" };
+            format!("rename-remote {from} -> {to}{tag}")
+        }
+        SyncAction::MoveLocal { from, to } => format!("move-local {from} -> {to}"),
+        SyncAction::MoveRemote { from, to, .. } => format!("move-remote {from} -> {to}"),
+        SyncAction::DeleteLocal { path, .. } => format!("delete-local {path}"),
+        SyncAction::DeleteRemote { path, .. } => format!("delete-remote {path}"),
+        SyncAction::ResolveEditEditConflict {
+            path,
+            conflict_copy_path,
+            ..
+        } => format!("conflict-edit-edit {path} (local preserved as {conflict_copy_path})"),
+        SyncAction::ResolveEditDeleteConflict {
+            path,
+            surviving_side,
+            ..
+        } => format!("conflict-edit-delete {path} (preserved {surviving_side:?} edit)"),
+        SyncAction::RejectInvalidPath { path, reason } => {
+            format!("reject-invalid-path {path}: {reason}")
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(2)
+        }
     }
 }

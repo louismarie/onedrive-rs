@@ -1,0 +1,83 @@
+{
+  "kind": "three_way_sync",
+  "config": {
+    "host_name": "laptop-01",
+    "validate_paths": true
+  },
+  "baseline": {
+    "finance/budget.xlsx": {
+      "path": "finance/budget.xlsx",
+      "kind": "file",
+      "hash": "qxh_v1",
+      "size": 100
+    },
+    "finance/budget-laptop-01-conflict.xlsx": {
+      "path": "finance/budget-laptop-01-conflict.xlsx",
+      "kind": "file",
+      "hash": "qxh_prior_conflict",
+      "size": 100
+    },
+    "Makefile": {
+      "path": "Makefile",
+      "kind": "file",
+      "hash": "qxh_mk_v1",
+      "size": 40
+    }
+  },
+  "local": {
+    "finance/budget.xlsx": {
+      "path": "finance/budget.xlsx",
+      "kind": "file",
+      "hash": "qxh_v2_local",
+      "size": 120
+    },
+    "finance/budget-laptop-01-conflict.xlsx": {
+      "path": "finance/budget-laptop-01-conflict.xlsx",
+      "kind": "file",
+      "hash": "qxh_prior_conflict",
+      "size": 100
+    },
+    "Makefile": {
+      "path": "Makefile",
+      "kind": "file",
+      "hash": "qxh_mk_local",
+      "size": 45
+    }
+  },
+  "remote": {
+    "finance/budget.xlsx": {
+      "path": "finance/budget.xlsx",
+      "kind": "file",
+      "hash": "qxh_v2_remote",
+      "size": 130
+    },
+    "finance/budget-laptop-01-conflict.xlsx": {
+      "path": "finance/budget-laptop-01-conflict.xlsx",
+      "kind": "file",
+      "hash": "qxh_prior_conflict",
+      "size": 100
+    },
+    "Makefile": {
+      "path": "Makefile",
+      "kind": "file",
+      "hash": "qxh_mk_remote",
+      "size": 50
+    }
+  },
+  "expected_actions": [
+    {
+      "action": "resolve_edit_edit_conflict",
+      "path": "Makefile",
+      "conflict_copy_path": "Makefile-laptop-01-conflict",
+      "local_hash": "qxh_mk_local",
+      "remote_hash": "qxh_mk_remote"
+    },
+    {
+      "action": "resolve_edit_edit_conflict",
+      "path": "finance/budget.xlsx",
+      "conflict_copy_path": "finance/budget-laptop-01-conflict-2.xlsx",
+      "local_hash": "qxh_v2_local",
+      "remote_hash": "qxh_v2_remote"
+    }
+  ]
+}

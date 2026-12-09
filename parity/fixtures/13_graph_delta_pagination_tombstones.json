@@ -1,0 +1,84 @@
+{
+  "kind": "delta_pagination",
+  "pages": [
+    {
+      "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(driveItem)",
+      "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/drive/root/delta?$skiptoken=page2",
+      "value": [
+        {
+          "id": "root",
+          "name": "root",
+          "folder": { "childCount": 3 }
+        },
+        {
+          "id": "item-001",
+          "name": "report.pdf",
+          "eTag": "\"etag-1-v1\"",
+          "cTag": "\"ctag-1-v1\"",
+          "size": 2048,
+          "parentReference": { "driveId": "d1", "id": "p1", "path": "/drive/root:/Reports" },
+          "file": {
+            "mimeType": "application/pdf",
+            "hashes": { "quickXorHash": "aCgDG9jwBhDc4Q1yawMZAAAAAAA=" }
+          }
+        },
+        {
+          "id": "item-002",
+          "name": "obsolete.tmp",
+          "eTag": "\"etag-2-v1\"",
+          "cTag": "\"ctag-2-v1\"",
+          "size": 64,
+          "parentReference": { "driveId": "d1", "id": "root", "path": "/drive/root:" },
+          "file": {
+            "hashes": { "quickXorHash": "qxh_obsolete" }
+          }
+        }
+      ]
+    },
+    {
+      "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(driveItem)",
+      "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/drive/root/delta?$skiptoken=page3",
+      "value": [
+        {
+          "id": "item-002",
+          "name": "obsolete.tmp",
+          "deleted": { "state": "deleted" }
+        },
+        {
+          "id": "item-003",
+          "name": "roadmap.md",
+          "eTag": "\"etag-3-v1\"",
+          "cTag": "\"ctag-3-v1\"",
+          "size": 512,
+          "parentReference": { "driveId": "d1", "id": "root", "path": "/drive/root:" },
+          "file": {
+            "hashes": { "quickXorHash": "bMSlbysmxJL6S75XwfMcQZOpcr4=" }
+          }
+        }
+      ]
+    },
+    {
+      "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Collection(driveItem)",
+      "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=delta_99",
+      "value": [
+        {
+          "id": "item-001",
+          "name": "report_v2.pdf",
+          "eTag": "\"etag-1-v2\"",
+          "cTag": "\"ctag-1-v2\"",
+          "size": 2100,
+          "parentReference": { "driveId": "d1", "id": "p1", "path": "/drive/root:/Reports/2026" },
+          "file": {
+            "mimeType": "application/pdf",
+            "hashes": { "quickXorHash": "eAAAAAAAAAAAAAAAQQEAAAAAAAA=" }
+          }
+        }
+      ]
+    }
+  ],
+  "expected_delta_link": "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=delta_99",
+  "expected_files": {
+    "Reports/2026/report_v2.pdf": "eAAAAAAAAAAAAAAAQQEAAAAAAAA=",
+    "roadmap.md": "bMSlbysmxJL6S75XwfMcQZOpcr4="
+  }
+}

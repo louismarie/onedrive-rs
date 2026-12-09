@@ -1,0 +1,69 @@
+{
+  "kind": "three_way_sync",
+  "config": {
+    "host_name": "macbook",
+    "validate_paths": true
+  },
+  "baseline": {
+    "Readme.md": {
+      "path": "Readme.md",
+      "kind": "file",
+      "hash": "qxh_readme",
+      "size": 120,
+      "item_id": "item-readme"
+    },
+    "docs/Guide.txt": {
+      "path": "docs/Guide.txt",
+      "kind": "file",
+      "hash": "qxh_guide",
+      "size": 250,
+      "item_id": "item-guide"
+    }
+  },
+  "local": {
+    "README.md": {
+      "path": "README.md",
+      "kind": "file",
+      "hash": "qxh_readme",
+      "size": 120
+    },
+    "docs/Guide.txt": {
+      "path": "docs/Guide.txt",
+      "kind": "file",
+      "hash": "qxh_guide",
+      "size": 250,
+      "item_id": "item-guide"
+    }
+  },
+  "remote": {
+    "Readme.md": {
+      "path": "Readme.md",
+      "kind": "file",
+      "hash": "qxh_readme",
+      "size": 120,
+      "item_id": "item-readme"
+    },
+    "docs/guide.txt": {
+      "path": "docs/guide.txt",
+      "kind": "file",
+      "hash": "qxh_guide",
+      "size": 250,
+      "item_id": "item-guide"
+    }
+  },
+  "expected_actions": [
+    {
+      "action": "rename_local",
+      "from": "docs/Guide.txt",
+      "to": "docs/guide.txt",
+      "case_only": true
+    },
+    {
+      "action": "rename_remote",
+      "from": "Readme.md",
+      "to": "README.md",
+      "item_id": "item-readme",
+      "case_only": true
+    }
+  ]
+}

@@ -1,0 +1,68 @@
+{
+  "kind": "three_way_sync",
+  "config": {
+    "host_name": "office-pc",
+    "validate_paths": true
+  },
+  "onedriveignore": "# Ignore build artifacts and logs\nbuild/\n*.log\n!release.log\n",
+  "baseline": {},
+  "local": {
+    ".DS_Store": {
+      "path": ".DS_Store",
+      "kind": "file",
+      "hash": "qxh_ds",
+      "size": 6148
+    },
+    "finance/~$Q1_Budget.xlsx": {
+      "path": "finance/~$Q1_Budget.xlsx",
+      "kind": "file",
+      "hash": "qxh_lock",
+      "size": 165
+    },
+    "build/output.bin": {
+      "path": "build/output.bin",
+      "kind": "file",
+      "hash": "qxh_bin",
+      "size": 4096
+    },
+    "debug.log": {
+      "path": "debug.log",
+      "kind": "file",
+      "hash": "qxh_dbg",
+      "size": 500
+    },
+    "release.log": {
+      "path": "release.log",
+      "kind": "file",
+      "hash": "qxh_rel",
+      "size": 120
+    },
+    "finance/Q1_Budget.xlsx": {
+      "path": "finance/Q1_Budget.xlsx",
+      "kind": "file",
+      "hash": "qxh_budget",
+      "size": 24000
+    }
+  },
+  "remote": {},
+  "expected_ignored": [
+    ".DS_Store",
+    "build/output.bin",
+    "debug.log",
+    "finance/~$Q1_Budget.xlsx"
+  ],
+  "expected_actions": [
+    {
+      "action": "upload",
+      "path": "finance/Q1_Budget.xlsx",
+      "hash": "qxh_budget",
+      "size": 24000
+    },
+    {
+      "action": "upload",
+      "path": "release.log",
+      "hash": "qxh_rel",
+      "size": 120
+    }
+  ]
+}

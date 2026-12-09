@@ -1,0 +1,74 @@
+{
+  "kind": "three_way_sync",
+  "config": {
+    "host_name": "workstation",
+    "validate_paths": true
+  },
+  "baseline": {
+    "inbox/local_move.pdf": {
+      "path": "inbox/local_move.pdf",
+      "kind": "file",
+      "hash": "qxh_pdf_1",
+      "size": 500,
+      "item_id": "id-local-move"
+    },
+    "inbox/remote_move.docx": {
+      "path": "inbox/remote_move.docx",
+      "kind": "file",
+      "hash": "qxh_docx_1",
+      "size": 800,
+      "item_id": "id-remote-move"
+    }
+  },
+  "local": {
+    "archive/2026/local_move.pdf": {
+      "path": "archive/2026/local_move.pdf",
+      "kind": "file",
+      "hash": "qxh_pdf_1",
+      "size": 500
+    },
+    "inbox/remote_move.docx": {
+      "path": "inbox/remote_move.docx",
+      "kind": "file",
+      "hash": "qxh_docx_1",
+      "size": 800,
+      "item_id": "id-remote-move"
+    }
+  },
+  "remote": {
+    "inbox/local_move.pdf": {
+      "path": "inbox/local_move.pdf",
+      "kind": "file",
+      "hash": "qxh_pdf_1",
+      "size": 500,
+      "item_id": "id-local-move"
+    },
+    "shared/final/remote_move.docx": {
+      "path": "shared/final/remote_move.docx",
+      "kind": "file",
+      "hash": "qxh_docx_2",
+      "size": 920,
+      "item_id": "id-remote-move"
+    }
+  },
+  "expected_actions": [
+    {
+      "action": "move_local",
+      "from": "inbox/remote_move.docx",
+      "to": "shared/final/remote_move.docx"
+    },
+    {
+      "action": "move_remote",
+      "from": "inbox/local_move.pdf",
+      "to": "archive/2026/local_move.pdf",
+      "item_id": "id-local-move"
+    },
+    {
+      "action": "download",
+      "path": "shared/final/remote_move.docx",
+      "item_id": "id-remote-move",
+      "hash": "qxh_docx_2",
+      "size": 920
+    }
+  ]
+}

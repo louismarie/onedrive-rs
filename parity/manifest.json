@@ -5,13 +5,99 @@
   "cases": [
     {
       "id": "01_clean_bidirectional_sync",
+      "category": "sync-legacy",
       "description": "New local file uploaded, new remote file downloaded, unchanged skipped",
       "fixture": "fixtures/01_clean_bidirectional_sync.json"
     },
     {
       "id": "02_edit_edit_conflict",
+      "category": "sync-legacy",
       "description": "Divergent local and remote edits produce conflict copy without data loss",
       "fixture": "fixtures/02_edit_edit_conflict.json"
+    },
+    {
+      "id": "03_quickxorhash_vectors",
+      "category": "quickxorhash",
+      "description": "Official Microsoft 160-bit QuickXorHash vectors (empty, hello world, fox, 160-byte cycle & multi-block wraparound)",
+      "fixture": "fixtures/03_quickxorhash_vectors.json"
+    },
+    {
+      "id": "04_invalid_filename_chars_and_reserved",
+      "category": "policy",
+      "description": "Microsoft OneDrive forbidden characters, Windows reserved device names (CON..LPT9), _vti_, .lock, desktop.ini, leading/trailing spaces & trailing dots",
+      "fixture": "fixtures/04_invalid_filename_chars_and_reserved.json"
+    },
+    {
+      "id": "05_utf16_path_limit_and_case_collisions",
+      "category": "policy",
+      "description": "400 UTF-16 code unit decoded path limit and case-insensitive file & directory sibling collision detection",
+      "fixture": "fixtures/05_utf16_path_limit_and_case_collisions.json"
+    },
+    {
+      "id": "06_rename_detection_hash_and_inode",
+      "category": "rename-move",
+      "description": "Local rename detection via unique content hash and rename-with-edit via local filesystem inode",
+      "fixture": "fixtures/06_rename_detection_hash_and_inode.json"
+    },
+    {
+      "id": "07_move_across_directories",
+      "category": "rename-move",
+      "description": "Cross-directory move detection locally (hash) and remotely (Graph item_id + content update)",
+      "fixture": "fixtures/07_move_across_directories.json"
+    },
+    {
+      "id": "08_case_only_rename",
+      "category": "rename-move",
+      "description": "Bidirectional case-only rename detection (Readme.md -> README.md, Guide.txt -> guide.txt)",
+      "fixture": "fixtures/08_case_only_rename.json"
+    },
+    {
+      "id": "09_edit_edit_conflict_preservation",
+      "category": "conflicts",
+      "description": "Edit-edit conflict copy preservation (<stem>-<host>-conflict.<ext>), collision suffixing (-2), and extensionless files",
+      "fixture": "fixtures/09_edit_edit_conflict_preservation.json"
+    },
+    {
+      "id": "10_edit_delete_conflict_protection",
+      "category": "conflicts",
+      "description": "Edit-delete conflict never silently deletes modified work on either side while cleanly propagating unedited deletes",
+      "fixture": "fixtures/10_edit_delete_conflict_protection.json"
+    },
+    {
+      "id": "11_ignore_rules_office_locks",
+      "category": "ignore",
+      "description": "Default ignores (.DS_Store, ~$* Office lock files) and .onedriveignore glob/directory/negation rules",
+      "fixture": "fixtures/11_ignore_rules_office_locks.json"
+    },
+    {
+      "id": "12_cross_side_case_collision",
+      "category": "conflicts",
+      "description": "Cross-side case-insensitive collision (Notes.txt vs notes.txt) preserves both divergent versions cleanly",
+      "fixture": "fixtures/12_cross_side_case_collision.json"
+    },
+    {
+      "id": "13_graph_delta_pagination_tombstones",
+      "category": "graph-delta",
+      "description": "Multi-page /me/drive/root/delta pagination (@odata.nextLink -> @odata.deltaLink), item rename/move, QuickXorHash, eTag/cTag, and deleted tombstones",
+      "fixture": "fixtures/13_graph_delta_pagination_tombstones.json"
+    },
+    {
+      "id": "14_chunked_upload_crash_resume",
+      "category": "upload-session",
+      "description": "320 KiB-aligned resumable chunked upload session with simulated mid-upload crash, nextExpectedRanges resume, and QuickXorHash verification",
+      "fixture": "fixtures/14_chunked_upload_crash_resume.json"
+    },
+    {
+      "id": "15_multi_client_crash_convergence",
+      "category": "crash-safety",
+      "description": "Two independent clients + shared MockGraphServer with concurrent edit/delete/rename, Office locks, and mid-sync crashes proving convergence & zero data loss",
+      "fixture": "fixtures/15_multi_client_crash_convergence.json"
+    },
+    {
+      "id": "16_scale_5000_file_tree_plan",
+      "category": "benchmark",
+      "description": "5,000-file three-way sync tree plan latency & determinism benchmark (modifies, renames, conflicts, ignored temp files)",
+      "fixture": "fixtures/16_scale_5000_file_tree_plan.json"
     }
   ]
 }

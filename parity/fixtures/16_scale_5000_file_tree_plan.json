@@ -1,0 +1,10 @@
+{
+  "kind": "scale_5000_tree",
+  "file_count": 5000,
+  "local_modifies": 50,
+  "remote_modifies": 50,
+  "local_renames": 25,
+  "conflicts": 10,
+  "ignored_temp_files": 15,
+  "max_plan_ms": 2000
+}

@@ -1,0 +1,571 @@
+use crate::policy::normalize_rel_path;
+use crate::sync_engine::{EntryKind, SyncEntry, TreeSnapshot};
+use crate::CoreError;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Microsoft Graph requires chunked upload fragment sizes to be multiples of 320 KiB (327,680 bytes),
+/// except for the final fragment reaching the end of the file.
+pub const UPLOAD_CHUNK_ALIGNMENT: u64 = 320 * 1024;
+
+/// Default chunk size (3.2 MiB = 10 × 320 KiB).
+pub const DEFAULT_UPLOAD_CHUNK_SIZE: u64 = 10 * UPLOAD_CHUNK_ALIGNMENT;
+
+/// Microsoft Graph `/me/drive/root/delta` JSON page response.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeltaPage {
+    #[serde(
+        rename = "@odata.context",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub odata_context: Option<String>,
+    #[serde(
+        rename = "@odata.nextLink",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub odata_next_link: Option<String>,
+    #[serde(
+        rename = "@odata.deltaLink",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub odata_delta_link: Option<String>,
+    #[serde(default)]
+    pub value: Vec<DriveItem>,
+}
+
+/// Microsoft Graph `driveItem` resource.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DriveItem {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "eTag", default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(rename = "cTag", default, skip_serializing_if = "Option::is_none")]
+    pub ctag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileFacet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<FolderFacet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<DeletedFacet>,
+    #[serde(
+        rename = "parentReference",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_reference: Option<ItemReference>,
+    #[serde(
+        rename = "lastModifiedDateTime",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_modified_date_time: Option<String>,
+}
+
+/// Microsoft Graph `file` facet containing MIME type and content hashes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct FileFacet {
+    #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hashes: Option<HashesFacet>,
+}
+
+/// Microsoft Graph `hashes` facet.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct HashesFacet {
+    #[serde(
+        rename = "quickXorHash",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quick_xor_hash: Option<String>,
+    #[serde(rename = "sha1Hash", default, skip_serializing_if = "Option::is_none")]
+    pub sha1_hash: Option<String>,
+    #[serde(
+        rename = "sha256Hash",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sha256_hash: Option<String>,
+}
+
+/// Microsoft Graph `folder` facet.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct FolderFacet {
+    #[serde(
+        rename = "childCount",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub child_count: Option<u64>,
+}
+
+/// Microsoft Graph `deleted` facet (present on tombstones in delta feeds).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct DeletedFacet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
+/// Microsoft Graph `parentReference` facet.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ItemReference {
+    #[serde(rename = "driveId", default, skip_serializing_if = "Option::is_none")]
+    pub drive_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl DriveItem {
+    /// Returns `true` if this item represents the drive root container itself.
+    #[must_use]
+    pub fn is_root(&self) -> bool {
+        self.id == "root"
+            || (self.parent_reference.is_none()
+                && self.folder.is_some()
+                && (self.name.eq_ignore_ascii_case("root") || self.name.is_empty()))
+    }
+
+    /// Returns `true` if this item is a deletion tombstone.
+    #[must_use]
+    pub fn is_deleted(&self) -> bool {
+        self.deleted.is_some()
+    }
+
+    /// Returns the item's QuickXorHash if present.
+    #[must_use]
+    pub fn quick_xor_hash(&self) -> Option<&str> {
+        self.file
+            .as_ref()
+            .and_then(|f| f.hashes.as_ref())
+            .and_then(|h| h.quick_xor_hash.as_deref())
+    }
+
+    /// Computes the normalized drive-relative path (e.g. `docs/report.docx`) from `parentReference.path` and `name`.
+    #[must_use]
+    pub fn relative_path(&self) -> Option<String> {
+        if self.is_root() || self.name.is_empty() {
+            return None;
+        }
+        let parent_raw = self
+            .parent_reference
+            .as_ref()
+            .and_then(|p| p.path.as_deref())
+            .unwrap_or("");
+        let stripped = strip_graph_root_prefix(parent_raw);
+        let combined = if stripped.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{stripped}/{}", self.name)
+        };
+        let norm = normalize_rel_path(&combined);
+        if norm.is_empty() {
+            None
+        } else {
+            Some(norm)
+        }
+    }
+}
+
+fn strip_graph_root_prefix(parent_path: &str) -> &str {
+    // Handles `/drive/root:`, `/drive/root:/folder`, `/drives/{id}/root:/folder`.
+    if let Some((_, after)) = parent_path.split_once("root:") {
+        after.trim_matches('/')
+    } else {
+        parent_path.trim_matches('/')
+    }
+}
+
+/// Outcome of applying a single `DeltaPage`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DeltaPageStatus {
+    MorePages { next_link: String },
+    Complete { delta_link: String },
+}
+
+/// Stateful accumulator for paginated `/me/drive/root/delta` feeds.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct DeltaAccumulator {
+    pub items_by_id: BTreeMap<String, DriveItem>,
+    pub delta_link: Option<String>,
+    pub next_link: Option<String>,
+    pub pages_consumed: usize,
+}
+
+impl DeltaAccumulator {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Consumes a single `/delta` page, updating the materialized remote item map.
+    pub fn apply_page(&mut self, page: DeltaPage) -> Result<DeltaPageStatus, CoreError> {
+        if page.odata_next_link.is_some() && page.odata_delta_link.is_some() {
+            return Err(CoreError::DeltaProtocol(
+                "delta page cannot contain both @odata.nextLink and @odata.deltaLink".into(),
+            ));
+        }
+
+        for item in page.value {
+            if item.is_root() {
+                continue;
+            }
+            if item.is_deleted() {
+                self.items_by_id.remove(&item.id);
+            } else {
+                self.items_by_id.insert(item.id.clone(), item);
+            }
+        }
+
+        self.pages_consumed += 1;
+
+        if let Some(next) = page.odata_next_link {
+            self.next_link = Some(next.clone());
+            Ok(DeltaPageStatus::MorePages { next_link: next })
+        } else if let Some(delta) = page.odata_delta_link {
+            self.next_link = None;
+            self.delta_link = Some(delta.clone());
+            Ok(DeltaPageStatus::Complete { delta_link: delta })
+        } else {
+            Err(CoreError::DeltaProtocol(
+                "delta page missing both @odata.nextLink and @odata.deltaLink".into(),
+            ))
+        }
+    }
+
+    /// Applies an entire sequence of pages and returns the final `@odata.deltaLink`.
+    pub fn apply_all_pages<I>(&mut self, pages: I) -> Result<String, CoreError>
+    where
+        I: IntoIterator<Item = DeltaPage>,
+    {
+        let mut final_token = None;
+        for page in pages {
+            match self.apply_page(page)? {
+                DeltaPageStatus::MorePages { .. } => {}
+                DeltaPageStatus::Complete { delta_link } => {
+                    final_token = Some(delta_link);
+                }
+            }
+        }
+        final_token.ok_or_else(|| {
+            CoreError::DeltaProtocol("delta stream ended before reaching @odata.deltaLink".into())
+        })
+    }
+
+    /// Materializes the current active items into a deterministic `TreeSnapshot`.
+    #[must_use]
+    pub fn to_tree_snapshot(&self) -> TreeSnapshot {
+        let mut snap = TreeSnapshot::new();
+        for item in self.items_by_id.values() {
+            if item.is_deleted() || item.is_root() {
+                continue;
+            }
+            let Some(path) = item.relative_path() else {
+                continue;
+            };
+            let kind = if item.folder.is_some() && item.file.is_none() {
+                EntryKind::Folder
+            } else {
+                EntryKind::File
+            };
+            let entry = SyncEntry {
+                path: path.clone(),
+                kind,
+                hash: item.quick_xor_hash().map(String::from),
+                size: item.size.unwrap_or(0),
+                item_id: Some(item.id.clone()),
+                inode: None,
+                etag: item.etag.clone(),
+                ctag: item.ctag.clone(),
+                mtime_secs: None,
+            };
+            snap.insert(path, entry);
+        }
+        snap
+    }
+}
+
+/// Microsoft Graph resumable upload session payload returned by `createUploadSession` or `GET uploadUrl`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UploadSession {
+    #[serde(rename = "uploadUrl")]
+    pub upload_url: String,
+    #[serde(rename = "expirationDateTime")]
+    pub expiration_date_time: String,
+    #[serde(rename = "nextExpectedRanges", default)]
+    pub next_expected_ranges: Vec<String>,
+}
+
+/// Inclusive byte range `[start, end_inclusive]` for HTTP `Content-Range` upload fragments.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ByteRange {
+    pub start: u64,
+    pub end_inclusive: u64,
+}
+
+impl ByteRange {
+    /// Creates a validated inclusive byte range.
+    pub fn new(start: u64, end_inclusive: u64) -> Result<Self, CoreError> {
+        if start > end_inclusive {
+            return Err(CoreError::InvalidRange(format!(
+                "start ({start}) > end_inclusive ({end_inclusive})"
+            )));
+        }
+        Ok(Self {
+            start,
+            end_inclusive,
+        })
+    }
+
+    /// Number of bytes covered by this inclusive range.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.end_inclusive - self.start + 1
+    }
+
+    /// Always returns `false` because valid inclusive ranges contain at least 1 byte.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Formats the HTTP `Content-Range` header expected by Microsoft Graph.
+    #[must_use]
+    pub fn content_range_header(&self, total_size: u64) -> String {
+        format!("bytes {}-{}/{total_size}", self.start, self.end_inclusive)
+    }
+
+    /// Parses a Graph `nextExpectedRanges` entry (`"start-"` or `"start-end"`).
+    pub fn parse_expected_range(spec: &str, total_size: u64) -> Result<Self, CoreError> {
+        if total_size == 0 {
+            return Err(CoreError::InvalidRange(
+                "cannot parse byte range for 0-byte upload".into(),
+            ));
+        }
+        let Some((start_str, end_str)) = spec.split_once('-') else {
+            return Err(CoreError::InvalidRange(format!(
+                "expected 'start-end' or 'start-' format, got '{spec}'"
+            )));
+        };
+        let start: u64 = start_str
+            .parse()
+            .map_err(|_| CoreError::InvalidRange(format!("invalid start offset in '{spec}'")))?;
+        let end_inclusive = if end_str.is_empty() {
+            total_size - 1
+        } else {
+            end_str
+                .parse()
+                .map_err(|_| CoreError::InvalidRange(format!("invalid end offset in '{spec}'")))?
+        };
+        if end_inclusive >= total_size {
+            return Err(CoreError::InvalidRange(format!(
+                "range end {end_inclusive} exceeds total size {total_size}"
+            )));
+        }
+        Self::new(start, end_inclusive)
+    }
+}
+
+/// Planner for 320 KiB-aligned Microsoft Graph resumable chunked uploads.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UploadSessionPlanner {
+    pub total_size: u64,
+    pub chunk_size: u64,
+}
+
+impl UploadSessionPlanner {
+    /// Creates a new planner. `chunk_size` must be a non-zero multiple of 320 KiB (`327_680` bytes).
+    pub fn new(total_size: u64, chunk_size: u64) -> Result<Self, CoreError> {
+        if chunk_size == 0 || !chunk_size.is_multiple_of(UPLOAD_CHUNK_ALIGNMENT) {
+            return Err(CoreError::UploadSession(format!(
+                "chunk_size ({chunk_size}) must be a non-zero multiple of 320 KiB ({UPLOAD_CHUNK_ALIGNMENT})"
+            )));
+        }
+        Ok(Self {
+            total_size,
+            chunk_size,
+        })
+    }
+
+    /// Plans all fragments for a fresh upload from byte 0.
+    #[must_use]
+    pub fn plan_all_chunks(&self) -> Vec<ByteRange> {
+        if self.total_size == 0 {
+            return Vec::new();
+        }
+        self.split_range(ByteRange {
+            start: 0,
+            end_inclusive: self.total_size - 1,
+        })
+    }
+
+    /// Plans the exact remaining fragments to upload based on Graph's `nextExpectedRanges`
+    /// after an interrupted/crashed upload session.
+    pub fn plan_remaining_from_server(
+        &self,
+        next_expected_ranges: &[String],
+    ) -> Result<Vec<ByteRange>, CoreError> {
+        if self.total_size == 0 || next_expected_ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut parsed = Vec::with_capacity(next_expected_ranges.len());
+        for spec in next_expected_ranges {
+            parsed.push(ByteRange::parse_expected_range(spec, self.total_size)?);
+        }
+        parsed.sort();
+
+        // Merge overlapping/adjacent ranges deterministically, then slice into aligned chunks.
+        let mut merged: Vec<ByteRange> = Vec::new();
+        for range in parsed {
+            if let Some(last) = merged.last_mut() {
+                if range.start <= last.end_inclusive.saturating_add(1) {
+                    if range.end_inclusive > last.end_inclusive {
+                        last.end_inclusive = range.end_inclusive;
+                    }
+                    continue;
+                }
+            }
+            merged.push(range);
+        }
+
+        let mut chunks = Vec::new();
+        for r in merged {
+            chunks.extend(self.split_range(r));
+        }
+        Ok(chunks)
+    }
+
+    fn split_range(&self, range: ByteRange) -> Vec<ByteRange> {
+        let mut chunks = Vec::new();
+        let mut cursor = range.start;
+        while cursor <= range.end_inclusive {
+            let max_end = cursor.saturating_add(self.chunk_size - 1);
+            let end = max_end.min(range.end_inclusive);
+            chunks.push(ByteRange {
+                start: cursor,
+                end_inclusive: end,
+            });
+            if end == u64::MAX {
+                break;
+            }
+            cursor = end + 1;
+        }
+        chunks
+    }
+}
+
+/// Response returned by a Graph upload session PUT fragment call.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UploadChunkResponse {
+    /// HTTP 202 Accepted: more fragments expected.
+    Accepted { next_expected_ranges: Vec<String> },
+    /// HTTP 200/201 Created: upload complete, returning finalized `DriveItem`.
+    Completed { item: Box<DriveItem> },
+}
+
+/// Persistent resumable upload state machine stored in the crash-safe sync journal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UploadSessionState {
+    pub target_path: String,
+    pub upload_url: String,
+    pub expiration_date_time: String,
+    pub total_size: u64,
+    pub chunk_size: u64,
+    pub expected_quick_xor_hash: String,
+    pub pending_chunks: Vec<ByteRange>,
+    pub bytes_acknowledged: u64,
+    pub completed_item_id: Option<String>,
+}
+
+impl UploadSessionState {
+    /// Initializes a new upload session state machine from a `createUploadSession` response.
+    pub fn start(
+        target_path: String,
+        session: &UploadSession,
+        total_size: u64,
+        chunk_size: u64,
+        expected_quick_xor_hash: String,
+    ) -> Result<Self, CoreError> {
+        let planner = UploadSessionPlanner::new(total_size, chunk_size)?;
+        let pending_chunks = if session.next_expected_ranges.is_empty() && total_size > 0 {
+            planner.plan_all_chunks()
+        } else {
+            planner.plan_remaining_from_server(&session.next_expected_ranges)?
+        };
+        let remaining_bytes: u64 = pending_chunks.iter().map(ByteRange::len).sum();
+        Ok(Self {
+            target_path,
+            upload_url: session.upload_url.clone(),
+            expiration_date_time: session.expiration_date_time.clone(),
+            total_size,
+            chunk_size,
+            expected_quick_xor_hash,
+            pending_chunks,
+            bytes_acknowledged: total_size.saturating_sub(remaining_bytes),
+            completed_item_id: None,
+        })
+    }
+
+    /// Returns the next fragment to send, or `None` if all fragments are acknowledged.
+    #[must_use]
+    pub fn next_chunk(&self) -> Option<ByteRange> {
+        self.pending_chunks.first().copied()
+    }
+
+    /// Returns `true` when the upload session has completed and produced a remote `DriveItem`.
+    #[must_use]
+    pub fn is_completed(&self) -> bool {
+        self.completed_item_id.is_some()
+    }
+
+    /// Reconciles local state with a `GET uploadUrl` status response after a crash/restart.
+    pub fn resume_from_status(&mut self, status: &UploadSession) -> Result<(), CoreError> {
+        let planner = UploadSessionPlanner::new(self.total_size, self.chunk_size)?;
+        self.expiration_date_time = status.expiration_date_time.clone();
+        self.pending_chunks = planner.plan_remaining_from_server(&status.next_expected_ranges)?;
+        let remaining_bytes: u64 = self.pending_chunks.iter().map(ByteRange::len).sum();
+        self.bytes_acknowledged = self.total_size.saturating_sub(remaining_bytes);
+        Ok(())
+    }
+
+    /// Applies a fragment PUT response (`202 Accepted` or `200/201 Completed`), verifying hash integrity on completion.
+    pub fn apply_response(&mut self, response: UploadChunkResponse) -> Result<(), CoreError> {
+        match response {
+            UploadChunkResponse::Accepted {
+                next_expected_ranges,
+            } => {
+                let planner = UploadSessionPlanner::new(self.total_size, self.chunk_size)?;
+                self.pending_chunks = planner.plan_remaining_from_server(&next_expected_ranges)?;
+                let remaining_bytes: u64 = self.pending_chunks.iter().map(ByteRange::len).sum();
+                self.bytes_acknowledged = self.total_size.saturating_sub(remaining_bytes);
+                Ok(())
+            }
+            UploadChunkResponse::Completed { item } => {
+                if let Some(remote_hash) = item.quick_xor_hash() {
+                    if remote_hash != self.expected_quick_xor_hash {
+                        return Err(CoreError::UploadSession(format!(
+                            "QuickXorHash mismatch on completed upload for '{}': expected {}, remote {}",
+                            self.target_path, self.expected_quick_xor_hash, remote_hash
+                        )));
+                    }
+                }
+                self.pending_chunks.clear();
+                self.bytes_acknowledged = self.total_size;
+                self.completed_item_id = Some(item.id);
+                Ok(())
+            }
+        }
+    }
+}

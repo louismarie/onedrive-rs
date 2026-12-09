@@ -1,71 +1,44 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
+)]
 
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+pub mod error;
+pub mod graph;
+pub mod journal;
+pub mod local_sync;
+pub mod policy;
+pub mod quickxorhash;
+pub mod simulator;
+pub mod sync_engine;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SyncState {
-    pub baseline: BTreeMap<String, String>,
-    pub local: BTreeMap<String, String>,
-    pub remote: BTreeMap<String, String>,
-}
-
-pub fn plan_sync(state: &SyncState) -> Vec<String> {
-    let mut paths: BTreeSet<&String> = BTreeSet::new();
-    paths.extend(state.baseline.keys());
-    paths.extend(state.local.keys());
-    paths.extend(state.remote.keys());
-
-    let mut actions = Vec::new();
-    for p in paths {
-        let b = state.baseline.get(p);
-        let l = state.local.get(p);
-        let r = state.remote.get(p);
-        if l == r {
-            continue;
-        }
-        match (b, l, r) {
-            (None, Some(_), None) => actions.push(format!("upload:{p}")),
-            (None, None, Some(_)) => actions.push(format!("download:{p}")),
-            (Some(bv), Some(lv), Some(rv)) if lv == bv && rv != bv => {
-                actions.push(format!("download:{p}"))
-            }
-            (Some(bv), Some(lv), Some(rv)) if rv == bv && lv != bv => {
-                actions.push(format!("upload:{p}"))
-            }
-            (Some(_), Some(_), Some(_)) | (None, Some(_), Some(_)) => {
-                actions.push(format!("conflict:{p}"))
-            }
-            (Some(bv), None, Some(rv)) if rv == bv => actions.push(format!("delete_remote:{p}")),
-            (Some(bv), Some(lv), None) if lv == bv => actions.push(format!("delete_local:{p}")),
-            (Some(_), None, Some(_)) | (Some(_), Some(_), None) => {
-                actions.push(format!("conflict:{p}"))
-            }
-            (Some(_), None, None) | (None, None, None) => {}
-        }
-    }
-    actions
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    proptest! {
-        #[test]
-        fn divergent_edits_never_delete_silently(
-            b in "[a-z]{1,4}",
-            l in "[a-z]{1,4}",
-            r in "[a-z]{1,4}"
-        ) {
-            prop_assume!(l != b && r != b && l != r);
-            let mut st = SyncState { baseline: BTreeMap::new(), local: BTreeMap::new(), remote: BTreeMap::new() };
-            st.baseline.insert("f.txt".into(), b);
-            st.local.insert("f.txt".into(), l);
-            st.remote.insert("f.txt".into(), r);
-            let acts = plan_sync(&st);
-            prop_assert_eq!(acts, vec!["conflict:f.txt"]);
-        }
-    }
-}
+pub use error::CoreError;
+pub use graph::{
+    ByteRange, DeletedFacet, DeltaAccumulator, DeltaPage, DeltaPageStatus, DriveItem, FileFacet,
+    FolderFacet, HashesFacet, ItemReference, UploadChunkResponse, UploadSession,
+    UploadSessionPlanner, UploadSessionState, DEFAULT_UPLOAD_CHUNK_SIZE, UPLOAD_CHUNK_ALIGNMENT,
+};
+pub use journal::{
+    JournalStep, JournalStepStatus, RecoveryReport, SyncJournal, JOURNAL_SCHEMA_VERSION,
+};
+pub use local_sync::{
+    load_ignore_rules, scan_directory_tree, sync_local_with_mock_remote, LocalSyncReport,
+    STATE_JOURNAL_FILENAME,
+};
+pub use policy::{
+    glob_match, normalize_rel_path, validate_directory_tree, validate_path, validate_paths,
+    validate_segment, CaseCollision, IgnorePattern, IgnoreRules, PathViolation, PathViolationKind,
+    ValidationReport, FORBIDDEN_CHARS, ONEDRIVE_MAX_PATH_UTF16, ONEDRIVE_MAX_SEGMENT_UTF16,
+    RESERVED_EXACT_NAMES, RESERVED_WINDOWS_NAMES,
+};
+pub use quickxorhash::{
+    base64_encode, hex_encode, quickxorhash_base64, quickxorhash_bytes, quickxorhash_file,
+    quickxorhash_hex, quickxorhash_reader, QuickXorHash, QUICKXOR_DIGEST_BYTES, QUICKXOR_SHIFT,
+    QUICKXOR_WIDTH_BITS,
+};
+pub use simulator::{MockClient, MockGraphServer, MockLocalEntry, SyncRunOutcome};
+pub use sync_engine::{
+    make_conflict_copy_path, plan_sync, plan_three_way_sync, ConflictSide, EntryKind, SyncAction,
+    SyncConfig, SyncEntry, SyncPlan, SyncState, TreeSnapshot,
+};

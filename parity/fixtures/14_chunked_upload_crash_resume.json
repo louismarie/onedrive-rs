@@ -1,0 +1,11 @@
+{
+  "kind": "chunked_upload_resume",
+  "target_path": "archives/2026_backup.tar.zst",
+  "total_size": 1048576,
+  "chunk_size": 327680,
+  "crash_after_chunks": 2,
+  "expected_total_chunks": 4,
+  "expected_resume_ranges": [
+    "655360-"
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "kind": "three_way_sync",
+  "config": {
+    "host_name": "linux-box",
+    "validate_paths": true
+  },
+  "baseline": {},
+  "local": {
+    "Notes.txt": {
+      "path": "Notes.txt",
+      "kind": "file",
+      "hash": "qxh_local_notes",
+      "size": 15
+    }
+  },
+  "remote": {
+    "notes.txt": {
+      "path": "notes.txt",
+      "kind": "file",
+      "hash": "qxh_remote_notes",
+      "size": 18
+    }
+  },
+  "expected_actions": [
+    {
+      "action": "resolve_edit_edit_conflict",
+      "path": "notes.txt",
+      "local_source_path": "Notes.txt",
+      "conflict_copy_path": "notes-linux-box-conflict.txt",
+      "local_hash": "qxh_local_notes",
+      "remote_hash": "qxh_remote_notes"
+    }
+  ]
+}

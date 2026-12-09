@@ -1,0 +1,78 @@
+{
+  "kind": "three_way_sync",
+  "config": {
+    "host_name": "workstation",
+    "validate_paths": true
+  },
+  "baseline": {
+    "draft.md": {
+      "path": "draft.md",
+      "kind": "file",
+      "hash": "aCgDG9jwBhDc4Q1yawMZAAAAAAA=",
+      "size": 11,
+      "item_id": "item-001",
+      "inode": 100
+    },
+    "notes.txt": {
+      "path": "notes.txt",
+      "kind": "file",
+      "hash": "qxh_notes_v1",
+      "size": 20,
+      "item_id": "item-002",
+      "inode": 200
+    }
+  },
+  "local": {
+    "published.md": {
+      "path": "published.md",
+      "kind": "file",
+      "hash": "aCgDG9jwBhDc4Q1yawMZAAAAAAA=",
+      "size": 11
+    },
+    "notes_v2.txt": {
+      "path": "notes_v2.txt",
+      "kind": "file",
+      "hash": "qxh_notes_v2_edited",
+      "size": 34,
+      "inode": 200
+    }
+  },
+  "remote": {
+    "draft.md": {
+      "path": "draft.md",
+      "kind": "file",
+      "hash": "aCgDG9jwBhDc4Q1yawMZAAAAAAA=",
+      "size": 11,
+      "item_id": "item-001"
+    },
+    "notes.txt": {
+      "path": "notes.txt",
+      "kind": "file",
+      "hash": "qxh_notes_v1",
+      "size": 20,
+      "item_id": "item-002"
+    }
+  },
+  "expected_actions": [
+    {
+      "action": "rename_remote",
+      "from": "draft.md",
+      "to": "published.md",
+      "item_id": "item-001",
+      "case_only": false
+    },
+    {
+      "action": "rename_remote",
+      "from": "notes.txt",
+      "to": "notes_v2.txt",
+      "item_id": "item-002",
+      "case_only": false
+    },
+    {
+      "action": "upload",
+      "path": "notes_v2.txt",
+      "hash": "qxh_notes_v2_edited",
+      "size": 34
+    }
+  ]
+}
