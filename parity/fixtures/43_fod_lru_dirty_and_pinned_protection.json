@@ -1,0 +1,20 @@
+{
+  "kind": "fod_lru_safety_invariants",
+  "files": [
+    { "path": "work/dirty_oldest.txt", "content": "synced-v1", "accessed_ns": 100, "make_dirty_content": "unsynced-local-work-MUST-NEVER-BE-LOST", "pin": false },
+    { "path": "work/pinned_always_keep.txt", "content": "mission-critical-handbook", "accessed_ns": 200, "pin": true },
+    { "path": "work/clean_evict_1.txt", "content": "clean-file-one-payload-data", "accessed_ns": 300, "pin": false },
+    { "path": "work/clean_evict_2.txt", "content": "clean-file-two-payload-data", "accessed_ns": 400, "pin": false }
+  ],
+  "max_cache_bytes": 0,
+  "expected_evicted": [
+    "work/clean_evict_1.txt",
+    "work/clean_evict_2.txt"
+  ],
+  "expected_skipped_dirty": [
+    "work/dirty_oldest.txt"
+  ],
+  "expected_skipped_pinned": [
+    "work/pinned_always_keep.txt"
+  ]
+}

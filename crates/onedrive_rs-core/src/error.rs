@@ -58,6 +58,19 @@ pub enum CoreError {
     #[error("filesystem watcher error: {0}")]
     Watch(String),
 
+    #[error("OAuth2 authentication error: {reason}")]
+    Auth { reason: String },
+
+    #[error("unknown drive '{drive_id}' in sync database")]
+    DriveNotFound { drive_id: String },
+
+    #[error("download interrupted for '{path}' at byte offset {offset}: {reason}")]
+    DownloadInterrupted {
+        path: String,
+        offset: u64,
+        reason: String,
+    },
+
     #[error("simulation error: {0}")]
     Simulation(String),
 }

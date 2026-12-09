@@ -1,0 +1,9 @@
+{
+  "kind": "fod_cloud_only_hydrate",
+  "files": {
+    "reports/q1.bin": "quarter-one-financial-report-payload-001",
+    "reports/q2.bin": "quarter-two-financial-report-payload-002",
+    "media/hero.dat": "large-binary-media-placeholder-content-003"
+  },
+  "hydrate_path": "reports/q1.bin"
+}

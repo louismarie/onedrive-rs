@@ -1,0 +1,5 @@
+{
+  "kind": "fod_hydrate_corruption_guard",
+  "path": "vault/verified.bin",
+  "payload_size": 16384
+}

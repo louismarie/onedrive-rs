@@ -8,5 +8,6 @@ repository.workspace = true
 [dependencies]
 onedrive_rs-core = { path = "../onedrive_rs-core" }
 clap.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

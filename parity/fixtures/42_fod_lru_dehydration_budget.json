@@ -1,0 +1,20 @@
+{
+  "kind": "fod_lru_budget",
+  "files": [
+    { "path": "cache/a_oldest.bin", "size": 4096, "accessed_ns": 1000 },
+    { "path": "cache/b_middle.bin", "size": 4096, "accessed_ns": 2000 },
+    { "path": "cache/c_newest.bin", "size": 4096, "accessed_ns": 3000 },
+    { "path": "cache/d_tie_a.bin", "size": 2048, "accessed_ns": 2500 },
+    { "path": "cache/e_tie_b.bin", "size": 2048, "accessed_ns": 2500 }
+  ],
+  "max_cache_bytes": 6144,
+  "expected_evicted": [
+    "cache/a_oldest.bin",
+    "cache/b_middle.bin",
+    "cache/d_tie_a.bin"
+  ],
+  "expected_hydrated": [
+    "cache/c_newest.bin",
+    "cache/e_tie_b.bin"
+  ]
+}

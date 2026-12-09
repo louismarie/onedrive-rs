@@ -242,6 +242,102 @@
       "category": "benchmark",
       "description": "10,000-file real-disk directory scan + SQLite WAL atomic persistence + three-way sync planning benchmark verifying exact counts and latency",
       "fixture": "fixtures/40_scale_10000_file_disk_sqlite_benchmark.json"
+    },
+    {
+      "id": "41_fod_cloud_only_sync_and_hydrate",
+      "category": "files-on-demand",
+      "description": "Files On-Demand cloud-only initial sync materializing CloudOnly metadata placeholders (0 bytes on disk, zero remote deletes) and atomic QuickXorHash-verified hydrate <path>",
+      "fixture": "fixtures/41_fod_cloud_only_sync_and_hydrate.json"
+    },
+    {
+      "id": "42_fod_lru_dehydration_budget",
+      "category": "files-on-demand",
+      "description": "Files On-Demand safe LRU dehydration (--max-cache-bytes) evicting clean Hydrated files in deterministic LRU order (last_accessed_ns ASC, path ASC) down to budget",
+      "fixture": "fixtures/42_fod_lru_dehydration_budget.json"
+    },
+    {
+      "id": "43_fod_lru_dirty_and_pinned_protection",
+      "category": "files-on-demand",
+      "description": "Files On-Demand zero-data-loss invariant proving dehydrate --max-cache-bytes 0 NEVER dehydrates locally dirty/unsynced or AlwaysKeep pinned files",
+      "fixture": "fixtures/43_fod_lru_dirty_and_pinned_protection.json"
+    },
+    {
+      "id": "44_fod_hydrate_corrupted_stream_rejection",
+      "category": "files-on-demand",
+      "description": "Files On-Demand hydrate <path> rejecting corrupted HTTP stream via QuickXorHash mismatch, cleaning temp file, preserving CloudOnly state, and succeeding on clean retry",
+      "fixture": "fixtures/44_fod_hydrate_corrupted_stream_rejection.json"
+    },
+    {
+      "id": "45_multi_drive_personal_and_sharepoint_isolation",
+      "category": "multi-drive",
+      "description": "Single SQLite WAL DB isolating personal OneDrive (/me/drive) and two SharePoint document libraries (/sites/{site}/drives/{id}) with colliding relative paths, independent deltaLinks, and independent local roots",
+      "fixture": "fixtures/45_multi_drive_personal_and_sharepoint_isolation.json"
+    },
+    {
+      "id": "46_multi_drive_sharepoint_discovery_and_sync_list",
+      "category": "multi-drive",
+      "description": "SharePoint document library discovery (GET /sites/{site}/drives) with independent per-drive sync_list selective sync rules and zero cross-drive leakage",
+      "fixture": "fixtures/46_multi_drive_sharepoint_discovery_and_sync_list.json"
+    },
+    {
+      "id": "47_multi_drive_sqlite_v2_to_v3_migration",
+      "category": "multi-drive",
+      "description": "Non-destructive SQLite WAL schema v2 -> v3 migration preserving existing tracked items & deltaLink under drive 'me' while adding SharePoint drives into the same DB",
+      "fixture": "fixtures/47_multi_drive_sqlite_v2_to_v3_migration.json"
+    },
+    {
+      "id": "48_range_download_crash_resume",
+      "category": "transfer-engine",
+      "description": "Resumable .part download interrupted mid-stream resuming cleanly via HTTP Range (206 Partial Content) + If-Match eTag, verifying QuickXorHash, and atomically swapping to target",
+      "fixture": "fixtures/48_range_download_crash_resume.json"
+    },
+    {
+      "id": "49_range_download_etag_mutation_restart",
+      "category": "transfer-engine",
+      "description": "Mid-download remote eTag mutation rejecting stale Range resume with HTTP 412 Precondition Failed, discarding .part, restarting cleanly from byte 0, and verifying v2 QuickXorHash",
+      "fixture": "fixtures/49_range_download_etag_mutation_restart.json"
+    },
+    {
+      "id": "50_bandwidth_token_bucket_pacing",
+      "category": "transfer-engine",
+      "description": "Deterministic integer token-bucket rate limiter (--max-upload-bps, --max-download-bps) enforcing exact burst & steady-state pacing on both virtual clock and live HTTP transfers",
+      "fixture": "fixtures/50_bandwidth_token_bucket_pacing.json"
+    },
+    {
+      "id": "51_oauth2_401_single_flight_refresh",
+      "category": "oauth2",
+      "description": "Concurrent HTTP 401 Unauthorized coalescing into a single-flight OAuth2 POST /oauth2/v2.0/token refresh, retrying all workers seamlessly, and persisting rotated credentials with 0600 permissions",
+      "fixture": "fixtures/51_oauth2_401_single_flight_refresh.json"
+    },
+    {
+      "id": "52_oauth2_zero_token_leak_redaction",
+      "category": "oauth2",
+      "description": "Zero-token-leak redaction invariant proving access tokens, refresh tokens, client secrets, and Bearer headers never leak into Debug output, typed errors, or SQLite sync_audit_log",
+      "fixture": "fixtures/52_oauth2_zero_token_leak_redaction.json"
+    },
+    {
+      "id": "53_oauth2_credential_store_0600_permissions",
+      "category": "oauth2",
+      "description": "Atomic OAuth2 credential persistence enforcing strict Unix 0600 file mode and rejecting overly permissive (0644) credential files on load",
+      "fixture": "fixtures/53_oauth2_credential_store_0600_permissions.json"
+    },
+    {
+      "id": "54_concurrent_transfer_pool_multi_file_sync",
+      "category": "transfer-engine",
+      "description": "Bounded concurrent transfer worker pool syncing 24 files bidirectionally over live HTTP with deterministic SQLite WAL persistence, QuickXorHash integrity, and bandwidth shaping",
+      "fixture": "fixtures/54_concurrent_transfer_pool_multi_file_sync.json"
+    },
+    {
+      "id": "55_cli_hydrate_dehydrate_multi_drive_live",
+      "category": "cli",
+      "description": "End-to-end CLI binary workflow (sync --files-on-demand --site-id --drive-id, hydrate, pin, dehydrate --max-cache-bytes, --max-download-bps) against live HTTP Graph server",
+      "fixture": "fixtures/55_cli_hydrate_dehydrate_multi_drive_live.json"
+    },
+    {
+      "id": "56_adversarial_crash_race_2000_invariants",
+      "category": "crash-safety",
+      "description": "Multi-round interleaved stress harness combining multi-drive SharePoint sync, Files On-Demand LRU dehydration during dirty edits, Range download crash + eTag mutation, and OAuth2 rotation",
+      "fixture": "fixtures/56_adversarial_crash_race_2000_invariants.json"
     }
   ]
 }

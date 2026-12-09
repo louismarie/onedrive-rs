@@ -1,0 +1,9 @@
+{
+  "kind": "multi_drive_sqlite_v2_migration",
+  "legacy_items": [
+    { "item_id": "legacy-1", "path": "docs/existing.txt", "size": 128, "is_executable": false },
+    { "item_id": "legacy-2", "path": "bin/run.sh", "size": 64, "is_executable": true }
+  ],
+  "legacy_delta_link": "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=v2-tok",
+  "new_sharepoint_drive_id": "b!sp-migrated-lib"
+}

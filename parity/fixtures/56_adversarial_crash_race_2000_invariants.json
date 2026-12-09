@@ -1,0 +1,5 @@
+{
+  "kind": "adversarial_crash_race_stress",
+  "rounds": 8,
+  "files_per_drive": 6
+}

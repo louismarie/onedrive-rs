@@ -1,0 +1,6 @@
+{
+  "kind": "range_download_crash_resume",
+  "path": "releases/archive.bin",
+  "total_bytes": 196608,
+  "crash_after_bytes": 73728
+}

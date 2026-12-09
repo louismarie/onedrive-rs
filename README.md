@@ -3,7 +3,7 @@
 > **Independent clean-room Rust reimplementation targeting compatibility with Microsoft OneDrive Desktop Sync Client.**
 > Not affiliated with or endorsed by the upstream project or trademark holders.
 
-Low-RAM native Rust OneDrive sync engine and continuous watch daemon featuring Microsoft's 160-bit QuickXorHash, OneDrive filename & case-collision validation, a verified three-way sync & conflict resolution state machine, a persistent **SQLite WAL sync state database**, a **live Microsoft Graph HTTP client** (`/me/drive/root/delta` pagination, `410 Gone` / `resyncRequired` full recovery, `If-Match` eTag optimistic concurrency, 320 KiB resumable chunked uploads, `429`/`503` `Retry-After` exponential backoff, atomic QuickXorHash-verified streaming downloads), a **continuous OS watch daemon** (`notify` + burst debouncing + atomic editor-save coalescing), **selective sync** (`sync_list` + `.onedriveignore` with non-destructive local eviction), **adversarial path-confinement & OS edge-case hardening**, **Files On-Demand** placeholder state transitions (`Hydrated` | `Dehydrated` | `Pinned`), and a 1,000-case `proptest` fuzz & crash-convergence suite.
+Low-RAM native Rust OneDrive & SharePoint sync engine and continuous watch daemon featuring Microsoft's 160-bit QuickXorHash, OneDrive filename & case-collision validation, a verified three-way sync & conflict resolution state machine, a persistent **multi-drive SQLite WAL v3 sync state database** (supporting personal OneDrive + SharePoint document libraries in a single WAL DB), **Files On-Demand** (`CloudOnly` | `Hydrated` | `AlwaysKeep` with `hydrate <path>` and safe LRU `dehydrate --max-cache-bytes <N>`), a **hardened Microsoft Graph HTTP transfer engine** (`/delta` pagination, `410 Gone` / `resyncRequired` recovery, `If-Match` eTag optimistic concurrency, 320 KiB resumable chunked uploads, HTTP `Range` + `If-Match` `.part` download crash-resume with mid-download eTag mutation restart, deterministic token-bucket bandwidth shaping, bounded concurrent transfer worker pool, `429`/`503` `Retry-After` backoff, and OAuth2 `401` single-flight token refresh with `0600` credential storage & strict zero-token-leak redaction), a **continuous OS watch daemon** (`notify` + burst debouncing + atomic editor-save coalescing), **selective sync** (`sync_list` + `.onedriveignore`), **adversarial path-confinement & OS edge-case hardening**, and a 2,000-case `proptest` fuzz & crash-convergence suite.
 
 **Why:** OneDrive's official desktop client frequently spikes CPU/RAM during indexing, stalls on large trees, and breaks silently on sync conflicts.
 
@@ -32,22 +32,22 @@ Clone and work on https://github.com/louismarie/onedrive-rs.
 
 Every feature in this repository is gated by a **differential parity harness** (`crates/onedrive_rs-parity`) and **property-based stability tests** (`proptest`):
 
-- **Recorded Parity Score:** **40/40 (100.0%)** — see [PARITY.md](./PARITY.md) and [parity/parity-report.json](./parity/parity-report.json).
-- **Test & Fuzz Suite:** 73 total test cases (33 core unit tests + 6 SQLite/HTTP unit & property tests + 6 crash-convergence fuzz/regression tests + 10 watch/selective-sync/security/410-recovery unit & `proptest` fuzz tests + 13 live TCP/HTTP on-disk sync, watch daemon, selective sync, 410 recovery & security integration tests + 5 CLI integration tests), verified with `PROPTEST_CASES=1000` proving eventual convergence, zero silent data loss, zero path escapes, and idempotency.
-- **Safety Guarantees:** `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]` in `onedrive_rs-core`, ACID SQLite WAL persistence, strict root path confinement, cycle-free `parentReference.id` validation, safe non-blocking local scans (skipping escaping symlinks, FIFOs, sockets, devices), and deterministic `BTreeMap`/`BTreeSet` outputs.
+- **Recorded Parity Score:** **56/56 (100.0%)** — see [PARITY.md](./PARITY.md) and [parity/parity-report.json](./parity/parity-report.json).
+- **Test & Fuzz Suite:** **87 total test cases** (33 core unit tests + 6 SQLite/HTTP unit & property tests + 6 crash-convergence fuzz/regression tests + 10 watch/selective-sync/security/410-recovery unit & `proptest` fuzz tests + 9 Files On-Demand/multi-drive/token-bucket/OAuth2/adversarial crash-race unit & `proptest` fuzz tests + 17 live TCP/HTTP on-disk sync, watch daemon, selective sync, 410 recovery, security, Files On-Demand LRU, multi-drive SharePoint, HTTP `Range` resume & OAuth2 single-flight integration tests + 6 CLI integration tests), verified with `PROPTEST_CASES=2000` proving eventual convergence, zero silent data loss, zero path escapes, zero token leaks, and idempotency.
+- **Safety Guarantees:** `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]` in `onedrive_rs-core`, ACID SQLite WAL v3 persistence, strict root path confinement, cycle-free `parentReference.id` validation, safe non-blocking local scans (skipping escaping symlinks, FIFOs, sockets, devices), zero-token-leak secret redaction across logs/errors/SQLite audit table, `0600` credential store enforcement, and deterministic `BTreeMap`/`BTreeSet` outputs.
 
 ### Benchmarks (`./scripts/bench.sh`, release build)
 
 | Workload | Result |
 |---|---:|
-| QuickXorHash streaming throughput (32 MiB buffer) | **492.0 MiB/s** (`65.04 ms`) |
-| 5,000-file three-way sync plan (modifies, renames, conflicts, validation, ignores) | **57.13 ms** avg (10 runs) |
-| 10,000-file real-disk + SQLite WAL sync (`scan` 179 ms + `sqlite_write` 249 ms + `sqlite_read` 25 ms + `plan` 126 ms) | **579 ms** total |
-| Full 40-fixture parity corpus (incl. live `watch` daemon, SQLite WAL fsyncs, live TCP/HTTP mock server, >1 MiB chunked crash-resume, 2-client disk sync, 410 recovery, security & 10,000-file real-disk scale) | **11,020.16 ms/iter** |
+| QuickXorHash streaming throughput (32 MiB buffer) | **515.5 MiB/s** (`62.08 ms`) |
+| 5,000-file three-way sync plan (modifies, renames, conflicts, validation, ignores) | **40.81 ms** avg (10 runs) |
+| 10,000-file real-disk + SQLite WAL sync (`scan` 129 ms + `sqlite_write` 474 ms + `sqlite_read` 59 ms + `plan` 245 ms) | **907 ms** total (`700 ms` in parity corpus) |
+| Full 56-fixture parity corpus (incl. Files On-Demand LRU, SharePoint multi-drive, HTTP `Range` crash-resume + eTag mutation, OAuth2 `401` single-flight refresh, 24-file concurrent pool, live `watch` daemon, CLI end-to-end, SQLite WAL fsyncs, >1 MiB chunked crash-resume, 410 recovery, security & 10k real-disk scale) | **15,085.31 ms/iter** |
 
 ### Modes
 
-- `cargo run -p onedrive_rs-parity -- verify` — runs the Rust engine against all 40 recorded fixtures & live HTTP invariants, regenerates `PARITY.md` and `parity/parity-report.json`.
+- `cargo run -p onedrive_rs-parity -- verify` — runs the Rust engine against all 56 recorded fixtures & live HTTP invariants, regenerates `PARITY.md` and `parity/parity-report.json`.
 - `cargo run -p onedrive_rs-parity -- verify --live-oracle` — runs differential verification with live oracle flag.
 - `./scripts/verify-parity.sh` — full local & CI quality gate (`fmt`, `clippy -D warnings`, workspace tests, differential parity harness, release build).
 - `./scripts/bench.sh` — reproducible latency, 10,000-file real-disk/SQLite scale, and QuickXorHash throughput benchmark.
@@ -55,23 +55,20 @@ Every feature in this repository is gated by a **differential parity harness** (
 ### Parity Matrix
 
 - [x] Official Microsoft 160-bit QuickXorHash + RFC 4648 Base64 encoding (verified against Microsoft reference vectors & streaming equivalence)
-- [x] Persistent SQLite WAL sync state database (`SyncDb` v2 with automatic v1 migration: `delta_link`, tracked items, `etag`/`ctag`/`quickxorhash`, `PlaceholderState`, Unix `is_executable`, resumable `pending_uploads`, crash-safe audit log)
+- [x] Persistent SQLite WAL v3 sync state database (`SyncDb` with automatic non-destructive v1/v2 → v3 migration: per-drive isolation, SharePoint site drives, `delta_link`, tracked items, `etag`/`ctag`/`quickxorhash`, `PlaceholderState`, LRU `last_accessed_ns`, Unix `is_executable`, resumable `pending_uploads` & `pending_downloads`, secret-redacted crash-safe audit log)
+- [x] Files On-Demand (`CloudOnly` | `Hydrated` | `AlwaysKeep`): cloud-only metadata sync (`--files-on-demand`), `onedrive-rs hydrate <path>` with QuickXorHash verification & atomic temp-file swap, `onedrive-rs pin` / `unpin`, and safe LRU eviction `onedrive-rs dehydrate --max-cache-bytes <N>` guaranteeing locally dirty/unsynced and `AlwaysKeep` pinned files are **never** dehydrated
+- [x] Multi-Drive & SharePoint Document Libraries (`MultiDriveManager`, `DriveTarget`): personal OneDrive (`/me/drive`), explicit drives (`/drives/{drive-id}`), and SharePoint site libraries (`/sites/{site-id}/drives/{drive-id}` + `GET /sites/{site-id}/drives` discovery) sharing a single SQLite WAL DB with per-drive `deltaLink`, independent local roots, and independent `sync_list` rules
+- [x] Hardened Transfer Engine (`HttpGraphClient` + `TokenBucket` + `TransferPool` + `TokenManager`):
+  - Resumable `.part` downloads via HTTP `Range: bytes=<offset>-` (`206 Partial Content`) with `If-Match` eTag verification (automatic clean byte-0 restart on mid-download eTag mutation / `412` + full-file QuickXorHash check)
+  - Deterministic integer token-bucket bandwidth shaping (`--max-upload-bps`, `--max-download-bps`) and bounded concurrent transfer worker pool (`--max-concurrent`)
+  - OAuth2 token refresh lifecycle (`401 Unauthorized` → single-flight refresh across concurrent workers → retry) with atomic `0600` credential persistence and strict zero-token-leak redaction in `Debug`, errors, and SQLite `sync_audit_log`
+  - `GET .../root/delta` multi-page `@odata.nextLink` → `@odata.deltaLink` pagination, `410 Gone` & `resyncRequired` recovery, `If-Match` `412` conflict resolution, 320 KiB resumable chunked uploads, `PATCH` rename/move, `DELETE` tombstones, and `429`/`503` `Retry-After` exponential backoff
 - [x] Continuous Watch Daemon (`onedrive-rs watch` + `EventCoalescer`): native OS notifications (`notify` with automatic `PollWatcher` fallback), burst debouncing, atomic editor-save coalescing (`write .tmp -> rename .tmp -> doc.md` produces 1 clean upload with zero `.tmp` uploads), periodic remote delta polling, and cooperative graceful shutdown (`WatchShutdownToken`)
-- [x] Selective Sync & Ignore Engine (`sync_list` + `.onedriveignore`): nested folder inclusion (`/Projects/Active/*`), negation (`!*.pdf`), Office lock files (`~$*`), `.DS_Store`, `desktop.ini`, partial downloads (`.part`, `.crdownload`), and non-destructive deselection (toggling a folder out of `sync_list` removes local copies cleanly with **zero remote DELETEs** and re-downloads cleanly if re-enabled)
-- [x] Real Microsoft Graph HTTP client (`HttpGraphClient` over `ureq` with zero `unsafe`) + stateful in-process HTTP mock Graph server (`LiveMockGraphServer`):
-  - `GET /me/drive/root/delta` multi-page `@odata.nextLink` -> `@odata.deltaLink` pagination & incremental tombstones
-  - `HTTP 410 Gone` & Graph `error.code == "resyncRequired"` full delta re-enumeration detecting silent remote deletions while preserving local dirty edits with zero silent data loss
-  - `PUT /me/drive/root:/{path}:/content` simple upload <= 4 MiB with `If-Match` eTag optimistic concurrency & `412 Precondition Failed` conflict recovery
-  - `POST /me/drive/root:/{path}:/createUploadSession` + 320 KiB-aligned `PUT` (`Content-Range`) + `GET uploadUrl` (`nextExpectedRanges`) crash resume across process restarts
-  - `GET /me/drive/items/{id}/content` streaming download with QuickXorHash integrity check & atomic sibling temp-file rename
-  - `PATCH /me/drive/items/{id}` remote rename/move & `DELETE /me/drive/items/{id}` tombstones
-  - Automatic `429 Too Many Requests` / `503 Service Unavailable` exponential backoff honoring `Retry-After`
+- [x] Selective Sync & Ignore Engine (`sync_list` + `.onedriveignore`): nested folder inclusion (`/Projects/Active/*`), negation (`!*.pdf`), Office lock files (`~$*`), `.DS_Store`, `desktop.ini`, partial downloads (`.part`, `.crdownload`), and non-destructive deselection (zero remote DELETEs)
 - [x] Adversarial Security & OS Hardening: strict root path-confinement rejecting malicious Graph payloads (`../../etc/passwd`, absolute paths, backslashes, NUL/control bytes, Windows drive prefixes, cyclic `parentReference.id` chains), safe non-blocking local scans skipping escaping symlinks/FIFOs/sockets/devices, and Unix executable bit (`+x`) preservation across atomic updates & dehydrate/hydrate cycles
-- [x] Three-way sync planner & real on-disk two-client sync engine (`DiskSyncClient`): create, modify, rename (hash/inode/item-id), move across directories, case-only rename (`Readme.md` → `README.md`), delete, Unicode filenames, binary payloads
-- [x] Conflict resolution & OneDrive filename policy parity: edit-edit (`<stem>-<host>-conflict.<ext>` preserving both versions), edit-delete (never silently deletes modified work), cross-side & sibling case-insensitive collisions, forbidden chars (`" * : < > ? / \ |`), reserved Windows names (`CON`..`LPT9`), `_vti_`, `.lock`, `desktop.ini`, leading/trailing whitespace & trailing dots, 400 UTF-16 path limit
-- [x] Files On-Demand placeholder state machine (`Hydrated` | `Dehydrated` | `Pinned`): dehydrated placeholders never trigger remote deletes, refresh metadata without re-downloading bytes, re-hydrate with QuickXorHash verification, and `Pinned` items refuse dehydration until unpinned
-- [x] Crash recovery & fuzz/property gate: `PROPTEST_CASES=1000` randomized multi-client mutation, `410 Gone` recovery, adversarial Graph JSON/cycle, selective-sync/coalescer event-stream & crash traces proving convergence and zero silent data loss
-- [ ] Interactive OAuth2 device-code / PKCE token acquisition & OS keychain storage
+- [x] Three-way sync planner & real on-disk two-client sync engine (`DiskSyncClient`): create, modify, rename (hash/inode/item-id), move across directories, case-only rename (`Readme.md` → `README.md`), delete, Unicode filenames, binary payloads, edit-edit & edit-delete conflict preservation, and full OneDrive filename/path policy parity
+- [x] Crash recovery & fuzz/property gate: `PROPTEST_CASES=2000` randomized multi-client crash/race, Files On-Demand LRU safety, multi-drive SQLite isolation, token-bucket rate-limit, zero-leak redaction, `410 Gone` recovery, adversarial Graph JSON/cycle, and coalescer traces proving convergence and zero silent data loss
+- [ ] Interactive OAuth2 device-code / PKCE login prompt & OS keychain integration
 - [ ] OS kernel-level virtual filesystem integration (macOS FileProvider / Linux FUSE / Windows Cloud Filter)
 
 See [PARITY.md](./PARITY.md) for the live auto-generated scoreboard.
@@ -85,11 +82,27 @@ onedrive-rs hash path/to/file.docx
 # Validate a directory tree against all OneDrive filename rules & case collisions
 onedrive-rs validate-tree ./my-onedrive-folder [--json]
 
-# Run deterministic three-way sync against a Microsoft Graph HTTP endpoint (backed by SQLite WAL)
-onedrive-rs sync --local ./my-onedrive-folder --graph-url https://graph.microsoft.com/v1.0 --token "$GRAPH_TOKEN" [--db ./state.db] [--sync-list ./sync_list] [--dry-run] [--json]
+# Sync personal OneDrive or a SharePoint document library with bandwidth shaping & Files On-Demand
+onedrive-rs sync --local ./my-onedrive-folder --graph-url https://graph.microsoft.com/v1.0 \
+  [--token "$GRAPH_TOKEN" | --credentials ~/.config/onedrive-rs/creds.json] \
+  [--db ./state.db] [--site-id "$SITE_ID" --drive-id "$DRIVE_ID"] \
+  [--files-on-demand] [--max-upload-bps 1048576] [--max-download-bps 5242880] \
+  [--max-concurrent 4] [--sync-list ./sync_list] [--dry-run] [--json]
+
+# Hydrate a Files On-Demand CloudOnly placeholder with QuickXorHash verification & Range resume
+onedrive-rs hydrate docs/report.pdf --local ./my-onedrive-folder \
+  --graph-url https://graph.microsoft.com/v1.0 [--credentials ./creds.json] [--drive-id "$DRIVE_ID"] [--json]
+
+# Safe LRU dehydration down to a cache budget (NEVER evicts dirty/unsynced or AlwaysKeep pinned files)
+onedrive-rs dehydrate --local ./my-onedrive-folder --max-cache-bytes 104857600 [--drive-id "$DRIVE_ID"] [--json]
+
+# Pin / unpin Files On-Demand items (AlwaysKeep vs Hydrated)
+onedrive-rs pin docs/handbook.pdf --local ./my-onedrive-folder --graph-url https://graph.microsoft.com/v1.0
+onedrive-rs unpin docs/handbook.pdf --local ./my-onedrive-folder
 
 # Run continuous OS watch daemon with burst debouncing & atomic editor-save coalescing
-onedrive-rs watch --local ./my-onedrive-folder --graph-url https://graph.microsoft.com/v1.0 --token "$GRAPH_TOKEN" [--sync-list ./sync_list] [--debounce-ms 250] [--poll-interval-ms 2000] [--poll-fallback] [--max-cycles 10] [--json]
+onedrive-rs watch --local ./my-onedrive-folder --graph-url https://graph.microsoft.com/v1.0 \
+  [--credentials ./creds.json] [--sync-list ./sync_list] [--debounce-ms 250] [--poll-interval-ms 2000] [--json]
 
 # Run deterministic three-way sync against a local mock remote directory
 onedrive-rs sync --local ./local-dir --mock-remote ./remote-dir [--sync-list ./sync_list] [--dry-run] [--json]
@@ -100,11 +113,11 @@ onedrive-rs sync --local ./local-dir --mock-remote ./remote-dir [--sync-list ./s
 ```text
 onedrive-rs/
 ├── crates/
-│   ├── onedrive_rs-core/     # Pure Rust engine (QuickXorHash, policy & sync_list, security confinement, watch daemon & coalescer, 3-way sync, SQLite WAL DB, Graph HTTP client, disk sync, placeholders, journal, simulator)
-│   ├── onedrive_rs-cli/      # CLI binary (`onedrive-rs hash | validate-tree | sync | watch`)
-│   └── onedrive_rs-parity/   # Stateful live HTTP mock Graph server, differential parity runner, live disk/watch sync suite, 10k-file benchmarks, PARITY.md generator
+│   ├── onedrive_rs-core/     # Pure Rust engine (QuickXorHash, policy & sync_list, security confinement, auth & zero-leak redaction, token-bucket & TransferPool, watch daemon & coalescer, 3-way sync, SQLite WAL v3 multi-drive DB, Graph HTTP client with Range resume, Files On-Demand LRU, MultiDriveManager, journal, simulator)
+│   ├── onedrive_rs-cli/      # CLI binary (`onedrive-rs hash | validate-tree | sync | hydrate | dehydrate | pin | unpin | watch`)
+│   └── onedrive_rs-parity/   # Multi-drive/Range/OAuth2 live HTTP mock Graph server, 56-case differential parity runner, live enterprise sync suite, 10k-file benchmarks, PARITY.md generator
 ├── parity/
-│   ├── manifest.json         # Fixture registry & categories (40 cases)
+│   ├── manifest.json         # Fixture registry & categories (56 cases)
 │   └── fixtures/             # Recorded inputs & golden oracle outputs
 ├── scripts/
 │   ├── verify-parity.sh      # Complete verification gate (used by CI & agents)
@@ -119,7 +132,7 @@ onedrive-rs/
 ## Quickstart
 
 ```bash
-PROPTEST_CASES=1000 cargo test --workspace
+PROPTEST_CASES=2000 cargo test --workspace
 ./scripts/verify-parity.sh
 ./scripts/bench.sh
 ```

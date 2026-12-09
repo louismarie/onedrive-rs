@@ -1,0 +1,8 @@
+{
+  "kind": "multi_drive_discovery_sync_list",
+  "site_id": "contoso.sharepoint.com,site-ops",
+  "drive_a_id": "b!ops-docs",
+  "drive_b_id": "b!ops-media",
+  "drive_a_sync_list": "/Active/*\n!*.tmp\n",
+  "drive_b_sync_list": "/Published/*\n"
+}

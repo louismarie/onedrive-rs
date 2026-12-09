@@ -4,6 +4,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
 )]
 
+pub mod auth;
 pub mod db;
 pub mod disk_sync;
 pub mod error;
@@ -16,13 +17,21 @@ pub mod quickxorhash;
 pub mod security;
 pub mod simulator;
 pub mod sync_engine;
+pub mod transfer;
 pub mod watch;
 
-pub use db::{
-    current_time_ns, AuditLogEntry, PendingUpload, PlaceholderState, SyncDb, TrackedItem,
-    DB_SCHEMA_VERSION, STATE_DB_FILENAME,
+pub use auth::{
+    redact_secrets, redact_with_known, CredentialStore, OAuth2RefreshConfig, OAuth2Token,
+    TokenManager, TokenManagerStats, DEFAULT_OAUTH2_TOKEN_ENDPOINT, REDACTED_MARKER,
 };
-pub use disk_sync::{DiskSyncClient, DiskSyncConfig, DiskSyncReport, SyncRunOptions};
+pub use db::{
+    current_time_ns, AuditLogEntry, DriveRecord, PendingDownload, PendingUpload, PlaceholderState,
+    SyncDb, TrackedItem, DB_SCHEMA_VERSION, DEFAULT_DRIVE_ID, STATE_DB_FILENAME,
+};
+pub use disk_sync::{
+    DehydrationReport, DiskSyncClient, DiskSyncConfig, DiskSyncReport, MultiDriveManager,
+    SyncRunOptions,
+};
 pub use error::CoreError;
 pub use graph::{
     ByteRange, DeletedFacet, DeltaAccumulator, DeltaPage, DeltaPageStatus, DriveItem, FileFacet,
@@ -30,8 +39,9 @@ pub use graph::{
     UploadSessionPlanner, UploadSessionState, DEFAULT_UPLOAD_CHUNK_SIZE, UPLOAD_CHUNK_ALIGNMENT,
 };
 pub use http_graph::{
-    compute_retry_delay, encode_graph_path_segments, percent_decode, percent_encode_segment,
-    DeltaFetchSummary, DownloadResult, HttpGraphClient, HttpGraphConfig, RetryStats,
+    compute_retry_delay, download_part_path, encode_graph_path_segments, percent_decode,
+    percent_encode_segment, BandwidthStats, DeltaFetchSummary, DownloadResult, DriveMetadata,
+    DriveTarget, HttpGraphClient, HttpGraphConfig, ResumableDownloadResult, RetryStats,
     DEFAULT_GRAPH_BASE_URL, SIMPLE_UPLOAD_MAX_BYTES,
 };
 pub use journal::{
@@ -62,6 +72,10 @@ pub use simulator::{MockClient, MockGraphServer, MockLocalEntry, SyncRunOutcome}
 pub use sync_engine::{
     make_conflict_copy_path, plan_sync, plan_three_way_sync, ConflictSide, EntryKind, SyncAction,
     SyncConfig, SyncEntry, SyncPlan, SyncState, TreeSnapshot,
+};
+pub use transfer::{
+    RateLimiter, RateLimiterStats, TokenBucket, TransferPool, DEFAULT_MAX_CONCURRENT_TRANSFERS,
+    MAX_CONCURRENT_TRANSFERS_LIMIT,
 };
 pub use watch::{
     is_editor_temp_path, run_watch_loop, CoalescedEvent, CoalescedEventKind, EventCoalescer,

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod pass4_eval;
+
 use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
     compute_retry_delay, is_file_executable, plan_sync, plan_three_way_sync, quickxorhash_base64,
@@ -87,9 +89,10 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
     let kind = fixture
         .get("kind")
         .and_then(serde_json::Value::as_str)
-        .unwrap_or("legacy_sync");
+        .unwrap_or("legacy_sync")
+        .to_string();
 
-    match kind {
+    match kind.as_str() {
         "legacy_sync" => eval_legacy_sync(fixture),
         "quickxorhash" => eval_quickxorhash(fixture),
         "path_validation" => eval_path_validation(fixture),
@@ -121,7 +124,10 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
         "security_local_specials_live" => eval_security_local_specials_live(fixture),
         "security_exec_bit_live" => eval_security_exec_bit_live(fixture),
         "scale_10000_disk_sqlite" => eval_scale_10000_disk_sqlite(fixture),
-        other => Err(format!("unknown parity fixture kind '{other}'").into()),
+        other => match pass4_eval::eval_pass4_fixture(other, fixture) {
+            Some(res) => res,
+            None => Err(format!("unknown parity fixture kind '{other}'").into()),
+        },
     }
 }
 
@@ -2150,6 +2156,7 @@ fn run_scale_10000_disk_sqlite(
             placeholder_state: PlaceholderState::Hydrated,
             local_inode: e.inode,
             is_executable: e.is_executable,
+            last_accessed_ns: e.mtime_secs.map(|s| s * 1_000_000_000),
         })
         .collect();
 

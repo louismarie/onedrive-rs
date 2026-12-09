@@ -1,0 +1,12 @@
+{
+  "kind": "cli_fod_multi_drive_live",
+  "site_id": "contoso.sharepoint.com,cli-site",
+  "drive_id": "b!cli-library",
+  "files": {
+    "docs/alpha.txt": "alpha-file-payload-1111111111111111",
+    "docs/beta.txt": "beta-file-payload-2222222222222222",
+    "docs/gamma.txt": "gamma-file-payload-3333333333333333"
+  },
+  "hydrate_path": "docs/alpha.txt",
+  "max_cache_bytes": 0
+}

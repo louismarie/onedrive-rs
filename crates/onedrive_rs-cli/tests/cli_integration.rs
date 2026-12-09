@@ -185,3 +185,43 @@ fn cli_watch_help_and_sync_list_filtering() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_exposes_hydrate_dehydrate_bandwidth_and_multi_drive_flags() {
+    let sync_help = Command::new(bin())
+        .args(["sync", "--help"])
+        .output()
+        .expect("sync help");
+    assert!(sync_help.status.success());
+    let s_txt = String::from_utf8(sync_help.stdout).expect("utf8");
+    for flag in [
+        "--drive-id",
+        "--site-id",
+        "--files-on-demand",
+        "--max-upload-bps",
+        "--max-download-bps",
+        "--max-concurrent",
+        "--credentials",
+    ] {
+        assert!(s_txt.contains(flag), "missing sync flag {flag}");
+    }
+
+    let hyd_help = Command::new(bin())
+        .args(["hydrate", "--help"])
+        .output()
+        .expect("hydrate help");
+    assert!(hyd_help.status.success());
+    let h_txt = String::from_utf8(hyd_help.stdout).expect("utf8");
+    assert!(h_txt.contains("--local"));
+    assert!(h_txt.contains("--graph-url"));
+    assert!(h_txt.contains("--drive-id"));
+
+    let deh_help = Command::new(bin())
+        .args(["dehydrate", "--help"])
+        .output()
+        .expect("dehydrate help");
+    assert!(deh_help.status.success());
+    let d_txt = String::from_utf8(deh_help.stdout).expect("utf8");
+    assert!(d_txt.contains("--max-cache-bytes"));
+    assert!(d_txt.contains("--drive-id"));
+}

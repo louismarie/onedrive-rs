@@ -679,6 +679,7 @@ version = "0.2.0"
 dependencies = [
  "clap",
  "onedrive_rs-core",
+ "rusqlite",
  "serde",
  "serde_json",
 ]

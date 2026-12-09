@@ -2,9 +2,10 @@
 
 use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
-    load_ignore_rules, quickxorhash_file, run_watch_loop, sync_local_with_mock_remote,
-    validate_directory_tree, DiskSyncClient, DiskSyncConfig, IgnoreRules, SyncAction, SyncConfig,
-    SyncList, SyncRunOptions, WatchConfig, WatchShutdownToken,
+    load_ignore_rules, quickxorhash_file, redact_secrets, run_watch_loop,
+    sync_local_with_mock_remote, validate_directory_tree, CredentialStore, DiskSyncClient,
+    DiskSyncConfig, DriveTarget, IgnoreRules, SyncAction, SyncConfig, SyncList, SyncRunOptions,
+    WatchConfig, WatchShutdownToken, DEFAULT_GRAPH_BASE_URL, DEFAULT_MAX_CONCURRENT_TRANSFERS,
 };
 use serde::Serialize;
 use std::fs;
@@ -66,9 +67,37 @@ enum Command {
         #[arg(long)]
         token: Option<String>,
 
+        /// Optional path to a 0600 OAuth2 credential JSON file
+        #[arg(long)]
+        credentials: Option<PathBuf>,
+
         /// Optional custom path for the persistent SQLite WAL sync database
         #[arg(long)]
         db: Option<PathBuf>,
+
+        /// Optional target drive ID (personal drive or SharePoint document library)
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id (/sites/{site-id}/drives/{drive-id})
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Materialize new remote files as Files On-Demand CloudOnly placeholders (0 bytes on disk until hydrated)
+        #[arg(long)]
+        files_on_demand: bool,
+
+        /// Optional upload bandwidth limit in bytes/sec
+        #[arg(long)]
+        max_upload_bps: Option<u64>,
+
+        /// Optional download bandwidth limit in bytes/sec
+        #[arg(long)]
+        max_download_bps: Option<u64>,
+
+        /// Maximum concurrent transfer worker threads
+        #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_TRANSFERS)]
+        max_concurrent: usize,
 
         /// Optional selective-sync `sync_list` file (defaults to `<local>/sync_list` if present)
         #[arg(long)]
@@ -87,6 +116,139 @@ enum Command {
         json: bool,
     },
 
+    /// Hydrate a Files On-Demand placeholder file from Microsoft Graph with QuickXorHash verification
+    Hydrate {
+        /// Drive-relative path to hydrate (e.g. docs/report.pdf)
+        path: String,
+
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Microsoft Graph API base URL
+        #[arg(long, default_value = DEFAULT_GRAPH_BASE_URL)]
+        graph_url: String,
+
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Optional path to a 0600 OAuth2 credential JSON file
+        #[arg(long)]
+        credentials: Option<PathBuf>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Optional download bandwidth limit in bytes/sec
+        #[arg(long)]
+        max_download_bps: Option<u64>,
+
+        /// Output structured JSON result
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Dehydrate a specific clean file or run safe LRU dehydration down to --max-cache-bytes
+    Dehydrate {
+        /// Optional drive-relative path to dehydrate (omit when using --max-cache-bytes)
+        path: Option<String>,
+
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Maximum local cache footprint in bytes; evicts clean Hydrated files in LRU order
+        /// while guaranteeing locally dirty/unsynced and AlwaysKeep pinned files are never evicted
+        #[arg(long)]
+        max_cache_bytes: Option<u64>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Output structured JSON result
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Pin a tracked file as AlwaysKeep on this device (hydrating first if needed)
+    Pin {
+        /// Drive-relative path to pin
+        path: String,
+
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Microsoft Graph API base URL (used if the file must be hydrated first)
+        #[arg(long, default_value = DEFAULT_GRAPH_BASE_URL)]
+        graph_url: String,
+
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Output structured JSON result
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Unpin an AlwaysKeep file back to Hydrated so it may be dehydrated in the future
+    Unpin {
+        /// Drive-relative path to unpin
+        path: String,
+
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Output structured JSON result
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Continuously watch a local directory and sync bidirectionally with Microsoft Graph
     Watch {
         /// Local sync root directory
@@ -101,9 +263,37 @@ enum Command {
         #[arg(long)]
         token: Option<String>,
 
+        /// Optional path to a 0600 OAuth2 credential JSON file
+        #[arg(long)]
+        credentials: Option<PathBuf>,
+
         /// Optional custom path for the persistent SQLite WAL sync database
         #[arg(long)]
         db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Materialize new remote files as Files On-Demand CloudOnly placeholders
+        #[arg(long)]
+        files_on_demand: bool,
+
+        /// Optional upload bandwidth limit in bytes/sec
+        #[arg(long)]
+        max_upload_bps: Option<u64>,
+
+        /// Optional download bandwidth limit in bytes/sec
+        #[arg(long)]
+        max_download_bps: Option<u64>,
+
+        /// Maximum concurrent transfer worker threads
+        #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_TRANSFERS)]
+        max_concurrent: usize,
 
         /// Optional selective-sync `sync_list` file (defaults to `<local>/sync_list` if present)
         #[arg(long)]
@@ -140,6 +330,45 @@ struct HashOutput {
     path: String,
     #[serde(rename = "quickXorHash")]
     quick_xor_hash: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PlaceholderActionOutput {
+    action: String,
+    path: String,
+    drive_id: String,
+    state: String,
+}
+
+fn build_drive_target(
+    site_id: Option<String>,
+    drive_id: Option<String>,
+) -> Result<DriveTarget, Box<dyn std::error::Error>> {
+    match (site_id, drive_id) {
+        (Some(site), Some(drive)) => Ok(DriveTarget::SharePointDrive {
+            site_id: site,
+            drive_id: drive,
+        }),
+        (Some(_), None) => Err("--site-id requires --drive-id".into()),
+        (None, Some(drive)) => Ok(DriveTarget::Drive { drive_id: drive }),
+        (None, None) => Ok(DriveTarget::Me),
+    }
+}
+
+fn apply_credentials(
+    cfg: &mut DiskSyncConfig,
+    token: Option<String>,
+    credentials: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(cred_path) = credentials {
+        let loaded = CredentialStore::load_token(&cred_path, true)?;
+        cfg.graph_config.access_token = Some(loaded.access_token);
+        cfg.graph_config.refresh_token = loaded.refresh_token;
+    }
+    if let Some(tok) = token {
+        cfg.graph_config.access_token = Some(tok);
+    }
+    Ok(())
 }
 
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
@@ -207,7 +436,14 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             mock_remote,
             graph_url,
             token,
+            credentials,
             db,
+            drive_id,
+            site_id,
+            files_on_demand,
+            max_upload_bps,
+            max_download_bps,
+            max_concurrent,
             sync_list,
             host,
             dry_run,
@@ -246,8 +482,13 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
             if let Some(url) = graph_url {
                 let mut cfg = DiskSyncConfig::new(&local, host, url);
-                cfg.graph_config.access_token = token;
+                cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
+                cfg.graph_config.max_upload_bps = max_upload_bps;
+                cfg.graph_config.max_download_bps = max_download_bps;
+                cfg.graph_config.max_concurrent_transfers = max_concurrent;
+                cfg.files_on_demand = files_on_demand;
                 cfg.sync_config.sync_list = explicit_sync_list;
+                apply_credentials(&mut cfg, token, credentials)?;
                 if let Some(db_path) = db {
                     cfg.db_path = db_path;
                 }
@@ -261,13 +502,17 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 } else {
                     let mode = if dry_run { "DRY-RUN" } else { "SYNCED" };
                     println!(
-                        "[{mode}] local='{}' <-> graph | delta_pages={} actions={} applied={} chunks={} resumed={} resync_410={} evicted={} ignored={}",
+                        "[{mode}] drive='{}' local='{}' <-> graph | delta_pages={} actions={} applied={} chunks={} uploads_resumed={} downloads_resumed={} concurrent={} cloud_only={} resync_410={} evicted={} ignored={}",
+                        report.drive_id,
                         report.root_dir,
                         report.delta_pages_fetched,
                         report.plan.actions.len(),
                         report.applied_actions,
                         report.chunks_uploaded,
                         report.uploads_resumed,
+                        report.downloads_resumed,
+                        report.concurrent_transfers,
+                        report.cloud_only_placeholders_created,
                         report.resync_410_recovered,
                         report.selective_sync_evicted,
                         report.plan.ignored.len()
@@ -281,11 +526,175 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
             Err("either --mock-remote <DIR> or --graph-url <URL> is required".into())
         }
-        Some(Command::Watch {
+        Some(Command::Hydrate {
+            path,
+            local,
+            graph_url,
+            token,
+            credentials,
+            db,
+            drive_id,
+            site_id,
+            max_download_bps,
+            json,
+        }) => {
+            let mut cfg = DiskSyncConfig::new(&local, "local", graph_url);
+            cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
+            cfg.graph_config.max_download_bps = max_download_bps;
+            apply_credentials(&mut cfg, token, credentials)?;
+            if let Some(db_path) = db {
+                cfg.db_path = db_path;
+            }
+            let mut client = DiskSyncClient::open(cfg)?;
+            let res = client.hydrate_file_resumable(&path, None)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "[HYDRATED] drive='{}' path='{}' bytes={} qxh={} resumed_offset={}",
+                    client.drive_id(),
+                    path,
+                    res.bytes_written,
+                    res.quickxorhash,
+                    res.resumed_from_offset
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Dehydrate {
+            path,
+            local,
+            max_cache_bytes,
+            db,
+            drive_id,
+            site_id,
+            json,
+        }) => {
+            let mut cfg = DiskSyncConfig::new(&local, "local", DEFAULT_GRAPH_BASE_URL);
+            cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
+            if let Some(db_path) = db {
+                cfg.db_path = db_path;
+            }
+            let mut client = DiskSyncClient::open(cfg)?;
+            if let Some(budget) = max_cache_bytes {
+                let report = client.dehydrate_lru(budget)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "[DEHYDRATE-LRU] drive='{}' budget={} before={} after={} freed={} evicted={} skipped_dirty={} skipped_pinned={}",
+                        client.drive_id(),
+                        report.max_cache_bytes,
+                        report.bytes_before,
+                        report.bytes_after,
+                        report.bytes_freed,
+                        report.evicted_paths.len(),
+                        report.skipped_dirty_paths.len(),
+                        report.skipped_pinned_paths.len()
+                    );
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            if let Some(rel_path) = path {
+                client.dehydrate_file(&rel_path)?;
+                if json {
+                    let out = PlaceholderActionOutput {
+                        action: "dehydrate".into(),
+                        path: rel_path,
+                        drive_id: client.drive_id().to_string(),
+                        state: "CloudOnly".into(),
+                    };
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    println!(
+                        "[DEHYDRATED] drive='{}' path='{}' state=CloudOnly",
+                        client.drive_id(),
+                        rel_path
+                    );
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            Err("either <PATH> or --max-cache-bytes <N> is required".into())
+        }
+        Some(Command::Pin {
+            path,
             local,
             graph_url,
             token,
             db,
+            drive_id,
+            site_id,
+            json,
+        }) => {
+            let mut cfg = DiskSyncConfig::new(&local, "local", graph_url);
+            cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
+            cfg.graph_config.access_token = token;
+            if let Some(db_path) = db {
+                cfg.db_path = db_path;
+            }
+            let mut client = DiskSyncClient::open(cfg)?;
+            client.pin_file(&path)?;
+            if json {
+                let out = PlaceholderActionOutput {
+                    action: "pin".into(),
+                    path,
+                    drive_id: client.drive_id().to_string(),
+                    state: "AlwaysKeep".into(),
+                };
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "[PINNED] drive='{}' path='{}' state=AlwaysKeep",
+                    client.drive_id(),
+                    path
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Unpin {
+            path,
+            local,
+            db,
+            drive_id,
+            site_id,
+            json,
+        }) => {
+            let mut cfg = DiskSyncConfig::new(&local, "local", DEFAULT_GRAPH_BASE_URL);
+            cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
+            if let Some(db_path) = db {
+                cfg.db_path = db_path;
+            }
+            let mut client = DiskSyncClient::open(cfg)?;
+            client.unpin_file(&path)?;
+            if json {
+                let out = PlaceholderActionOutput {
+                    action: "unpin".into(),
+                    path,
+                    drive_id: client.drive_id().to_string(),
+                    state: "Hydrated".into(),
+                };
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "[UNPINNED] drive='{}' path='{}' state=Hydrated",
+                    client.drive_id(),
+                    path
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Watch {
+            local,
+            graph_url,
+            token,
+            credentials,
+            db,
+            drive_id,
+            site_id,
+            files_on_demand,
+            max_upload_bps,
+            max_download_bps,
+            max_concurrent,
             sync_list,
             host,
             debounce_ms,
@@ -295,7 +704,12 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             json,
         }) => {
             let mut cfg = DiskSyncConfig::new(&local, host, graph_url);
-            cfg.graph_config.access_token = token;
+            cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
+            cfg.graph_config.max_upload_bps = max_upload_bps;
+            cfg.graph_config.max_download_bps = max_download_bps;
+            cfg.graph_config.max_concurrent_transfers = max_concurrent;
+            cfg.files_on_demand = files_on_demand;
+            apply_credentials(&mut cfg, token, credentials)?;
             if let Some(db_path) = db {
                 cfg.db_path = db_path;
             }
@@ -330,7 +744,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         None => {
             println!(
-                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync`, `watch` (use `--help` for details).",
+                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync`, `hydrate`, `dehydrate`, `pin`, `unpin`, `watch` (use `--help` for details).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(ExitCode::SUCCESS)
@@ -385,7 +799,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", redact_secrets(&err.to_string()));
             ExitCode::from(2)
         }
     }

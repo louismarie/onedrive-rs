@@ -1,0 +1,6 @@
+{
+  "kind": "oauth2_zero_token_leak",
+  "access_token": "super-secret-access-token-XYZ987",
+  "refresh_token": "super-secret-refresh-token-ABC654",
+  "client_secret": "super-secret-client-secret-DEF321"
+}

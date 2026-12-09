@@ -1,0 +1,7 @@
+{
+  "kind": "range_download_etag_mutation",
+  "path": "releases/mutable.bin",
+  "v1_bytes": 131072,
+  "v2_bytes": 147456,
+  "crash_after_bytes": 49152
+}

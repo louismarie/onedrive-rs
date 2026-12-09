@@ -1,15 +1,23 @@
+use crate::auth::{
+    redact_secrets, OAuth2RefreshConfig, OAuth2Token, TokenManager, TokenManagerStats,
+    REDACTED_MARKER,
+};
+use crate::db::DEFAULT_DRIVE_ID;
 use crate::graph::{
     ByteRange, DeltaAccumulator, DeltaPage, DeltaPageStatus, DriveItem, UploadChunkResponse,
     UploadSession, DEFAULT_UPLOAD_CHUNK_SIZE, UPLOAD_CHUNK_ALIGNMENT,
 };
-use crate::quickxorhash::QuickXorHash;
+use crate::quickxorhash::{quickxorhash_file, QuickXorHash};
 use crate::security::preserve_permissions_before_rename;
+use crate::transfer::{RateLimiter, RateLimiterStats, DEFAULT_MAX_CONCURRENT_TRANSFERS};
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -19,14 +27,95 @@ pub const DEFAULT_GRAPH_BASE_URL: &str = "https://graph.microsoft.com/v1.0";
 /// Microsoft Graph maximum payload size for simple single-PUT uploads (4 MiB).
 pub const SIMPLE_UPLOAD_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Configuration for `HttpGraphClient`.
+/// Target OneDrive or SharePoint document library addressed by `HttpGraphClient`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DriveTarget {
+    /// Personal OneDrive (`/me/drive/...`).
+    #[default]
+    Me,
+    /// Explicit drive ID (`/drives/{drive_id}/...`) — works for both personal and SharePoint drives.
+    Drive { drive_id: String },
+    /// SharePoint site document library (`/sites/{site_id}/drives/{drive_id}/...`).
+    SharePointDrive { site_id: String, drive_id: String },
+}
+
+impl DriveTarget {
+    /// Returns the Graph URL path prefix for this drive (without leading `graph_base_url`).
+    #[must_use]
+    pub fn graph_prefix(&self) -> String {
+        match self {
+            Self::Me => "/me/drive".to_string(),
+            Self::Drive { drive_id } => format!("/drives/{}", percent_encode_segment(drive_id)),
+            Self::SharePointDrive { site_id, drive_id } => format!(
+                "/sites/{}/drives/{}",
+                percent_encode_segment(site_id),
+                percent_encode_segment(drive_id)
+            ),
+        }
+    }
+
+    /// Returns the canonical SQLite `drive_id` namespace key isolating this drive's local state.
+    #[must_use]
+    pub fn db_drive_id(&self) -> String {
+        match self {
+            Self::Me => DEFAULT_DRIVE_ID.to_string(),
+            Self::Drive { drive_id } => drive_id.clone(),
+            Self::SharePointDrive { site_id, drive_id } => {
+                format!("site:{site_id}:drive:{drive_id}")
+            }
+        }
+    }
+
+    /// Returns the SharePoint `site_id` if this target is a SharePoint site document library.
+    #[must_use]
+    pub fn site_id(&self) -> Option<&str> {
+        match self {
+            Self::SharePointDrive { site_id, .. } => Some(site_id.as_str()),
+            Self::Me | Self::Drive { .. } => None,
+        }
+    }
+}
+
+/// Metadata for a Microsoft Graph `drive` returned by `GET /sites/{site-id}/drives`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DriveMetadata {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "driveType", default, skip_serializing_if = "Option::is_none")]
+    pub drive_type: Option<String>,
+    #[serde(rename = "webUrl", default, skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DriveListResponse {
+    #[serde(default)]
+    value: Vec<DriveMetadata>,
+}
+
+fn default_max_concurrent_transfers() -> usize {
+    DEFAULT_MAX_CONCURRENT_TRANSFERS
+}
+
+/// Configuration for `HttpGraphClient` (custom `Debug` strictly redacts tokens & secrets).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HttpGraphConfig {
     /// Base URL for Microsoft Graph (e.g. `https://graph.microsoft.com/v1.0` or local mock server).
     pub graph_base_url: String,
+    /// Target drive (personal `/me/drive`, `/drives/{id}`, or SharePoint `/sites/{site}/drives/{id}`).
+    #[serde(default)]
+    pub drive_target: DriveTarget,
     /// Optional OAuth2 Bearer access token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
+    /// Optional OAuth2 refresh token paired with `oauth2_refresh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    /// Optional OAuth2 single-flight refresh configuration triggered automatically on HTTP 401.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth2_refresh: Option<OAuth2RefreshConfig>,
     /// Maximum retry attempts on HTTP `429 Too Many Requests` or `503 Service Unavailable`.
     pub max_retries: u32,
     /// Initial exponential backoff in milliseconds when `Retry-After` is absent.
@@ -42,13 +131,53 @@ pub struct HttpGraphConfig {
     pub simple_upload_max_bytes: u64,
     /// Chunk size for resumable upload sessions (must be a multiple of 320 KiB).
     pub upload_chunk_size: u64,
+    /// Optional upload bandwidth cap in bytes/sec (token-bucket rate limiter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_upload_bps: Option<u64>,
+    /// Optional download bandwidth cap in bytes/sec (token-bucket rate limiter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_download_bps: Option<u64>,
+    /// Bounded concurrent transfer worker pool size for multi-file sync.
+    #[serde(default = "default_max_concurrent_transfers")]
+    pub max_concurrent_transfers: usize,
+}
+
+impl fmt::Debug for HttpGraphConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpGraphConfig")
+            .field("graph_base_url", &self.graph_base_url)
+            .field("drive_target", &self.drive_target)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| REDACTED_MARKER),
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| REDACTED_MARKER),
+            )
+            .field("oauth2_refresh", &self.oauth2_refresh)
+            .field("max_retries", &self.max_retries)
+            .field("initial_backoff_ms", &self.initial_backoff_ms)
+            .field("max_backoff_ms", &self.max_backoff_ms)
+            .field("retry_after_cap_ms", &self.retry_after_cap_ms)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("simple_upload_max_bytes", &self.simple_upload_max_bytes)
+            .field("upload_chunk_size", &self.upload_chunk_size)
+            .field("max_upload_bps", &self.max_upload_bps)
+            .field("max_download_bps", &self.max_download_bps)
+            .field("max_concurrent_transfers", &self.max_concurrent_transfers)
+            .finish()
+    }
 }
 
 impl Default for HttpGraphConfig {
     fn default() -> Self {
         Self {
             graph_base_url: DEFAULT_GRAPH_BASE_URL.to_string(),
+            drive_target: DriveTarget::Me,
             access_token: None,
+            refresh_token: None,
+            oauth2_refresh: None,
             max_retries: 5,
             initial_backoff_ms: 200,
             max_backoff_ms: 30_000,
@@ -56,6 +185,9 @@ impl Default for HttpGraphConfig {
             timeout_secs: 60,
             simple_upload_max_bytes: SIMPLE_UPLOAD_MAX_BYTES,
             upload_chunk_size: DEFAULT_UPLOAD_CHUNK_SIZE,
+            max_upload_bps: None,
+            max_download_bps: None,
+            max_concurrent_transfers: DEFAULT_MAX_CONCURRENT_TRANSFERS,
         }
     }
 }
@@ -71,7 +203,7 @@ impl HttpGraphConfig {
     }
 }
 
-/// Summary of a paginated `/me/drive/root/delta` sync traversal.
+/// Summary of a paginated `/delta` sync traversal.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeltaFetchSummary {
     pub pages_fetched: usize,
@@ -87,27 +219,99 @@ pub struct DownloadResult {
     pub quickxorhash: String,
 }
 
+/// Extended summary returned by a resumable HTTP `Range` download with `If-Match` eTag validation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumableDownloadResult {
+    pub bytes_written: u64,
+    pub quickxorhash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    pub resumed_from_offset: u64,
+    pub restarted_due_to_etag_change: bool,
+}
+
 /// Retry observability counters tracked by `HttpGraphClient`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct RetryStats {
     pub total_retries: u64,
     pub status_429_count: u64,
     pub status_503_count: u64,
+    pub status_401_refreshes: u64,
+}
+
+/// Combined upload & download token-bucket rate limiter statistics.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct BandwidthStats {
+    pub upload: RateLimiterStats,
+    pub download: RateLimiterStats,
+}
+
+/// Computes the deterministic sibling `.part` path for a resumable download target.
+#[must_use]
+pub fn download_part_path(dest_path: &Path) -> PathBuf {
+    let file_name = dest_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_string());
+    dest_path.with_file_name(format!(".onedrive-rs-dl-{file_name}.part"))
 }
 
 /// Pure-Rust synchronous Microsoft Graph HTTP client built on `ureq` (zero `unsafe`).
-#[derive(Debug)]
+///
+/// Thread-safe (`Send + Sync`) with single-flight OAuth2 `401` token refresh, deterministic
+/// token-bucket bandwidth shaping, multi-drive / SharePoint addressing, and HTTP `Range` resume.
 pub struct HttpGraphClient {
     config: HttpGraphConfig,
     agent: ureq::Agent,
+    token_manager: Arc<TokenManager>,
+    upload_limiter: Option<Arc<RateLimiter>>,
+    download_limiter: Option<Arc<RateLimiter>>,
     retries_total: AtomicU64,
     retries_429: AtomicU64,
     retries_503: AtomicU64,
+    retries_401: AtomicU64,
+}
+
+impl fmt::Debug for HttpGraphClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpGraphClient")
+            .field("config", &self.config)
+            .field("token_manager", &self.token_manager)
+            .field("retry_stats", &self.retry_stats())
+            .finish()
+    }
 }
 
 impl HttpGraphClient {
     /// Constructs a new `HttpGraphClient` with validated chunk alignment.
-    pub fn new(mut config: HttpGraphConfig) -> Result<Self, CoreError> {
+    pub fn new(config: HttpGraphConfig) -> Result<Self, CoreError> {
+        let initial_token = config
+            .access_token
+            .as_ref()
+            .map(|at| OAuth2Token::new(at.clone(), config.refresh_token.clone()));
+        let token_manager = Arc::new(TokenManager::new(
+            initial_token,
+            config.oauth2_refresh.clone(),
+        ));
+        let upload_limiter = config
+            .max_upload_bps
+            .filter(|&bps| bps > 0)
+            .map(|bps| Arc::new(RateLimiter::new(bps, None)));
+        let download_limiter = config
+            .max_download_bps
+            .filter(|&bps| bps > 0)
+            .map(|bps| Arc::new(RateLimiter::new(bps, None)));
+        Self::with_shared_state(config, token_manager, upload_limiter, download_limiter)
+    }
+
+    /// Constructs an `HttpGraphClient` sharing a `TokenManager` and optional bandwidth limiters
+    /// (ideal for `MultiDriveManager` sharing credentials & bandwidth caps across drives).
+    pub fn with_shared_state(
+        mut config: HttpGraphConfig,
+        token_manager: Arc<TokenManager>,
+        upload_limiter: Option<Arc<RateLimiter>>,
+        download_limiter: Option<Arc<RateLimiter>>,
+    ) -> Result<Self, CoreError> {
         if config.upload_chunk_size == 0
             || !config
                 .upload_chunk_size
@@ -125,9 +329,13 @@ impl HttpGraphClient {
         Ok(Self {
             config,
             agent,
+            token_manager,
+            upload_limiter,
+            download_limiter,
             retries_total: AtomicU64::new(0),
             retries_429: AtomicU64::new(0),
             retries_503: AtomicU64::new(0),
+            retries_401: AtomicU64::new(0),
         })
     }
 
@@ -137,6 +345,18 @@ impl HttpGraphClient {
         &self.config
     }
 
+    /// Returns the shared OAuth2 `TokenManager`.
+    #[must_use]
+    pub fn token_manager(&self) -> &Arc<TokenManager> {
+        &self.token_manager
+    }
+
+    /// Returns the OAuth2 lifecycle statistics (zero secrets).
+    #[must_use]
+    pub fn token_stats(&self) -> TokenManagerStats {
+        self.token_manager.stats()
+    }
+
     /// Returns cumulative retry counters observed by this client instance.
     #[must_use]
     pub fn retry_stats(&self) -> RetryStats {
@@ -144,10 +364,64 @@ impl HttpGraphClient {
             total_retries: self.retries_total.load(Ordering::Relaxed),
             status_429_count: self.retries_429.load(Ordering::Relaxed),
             status_503_count: self.retries_503.load(Ordering::Relaxed),
+            status_401_refreshes: self.retries_401.load(Ordering::Relaxed),
         }
     }
 
-    /// Fetches a single Microsoft Graph `/me/drive/root/delta` page (initial, `nextLink`, or `deltaLink`).
+    /// Returns cumulative upload and download bandwidth rate-limiter metrics.
+    #[must_use]
+    pub fn bandwidth_stats(&self) -> BandwidthStats {
+        BandwidthStats {
+            upload: self
+                .upload_limiter
+                .as_ref()
+                .map(|l| l.stats())
+                .unwrap_or_default(),
+            download: self
+                .download_limiter
+                .as_ref()
+                .map(|l| l.stats())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn drive_base_url(&self) -> String {
+        format!(
+            "{}{}",
+            self.config.graph_base_url,
+            self.config.drive_target.graph_prefix()
+        )
+    }
+
+    fn pace_upload(&self, bytes: u64) {
+        if let Some(ref limiter) = self.upload_limiter {
+            let _ = limiter.acquire(bytes);
+        }
+    }
+
+    fn pace_download(&self, bytes: u64) {
+        if let Some(ref limiter) = self.download_limiter {
+            let _ = limiter.acquire(bytes);
+        }
+    }
+
+    /// Lists SharePoint document library drives for `site_id` (`GET /sites/{site-id}/drives`).
+    pub fn list_site_drives(&self, site_id: &str) -> Result<Vec<DriveMetadata>, CoreError> {
+        let encoded = percent_encode_segment(site_id);
+        let url = format!("{}/sites/{encoded}/drives", self.config.graph_base_url);
+        let resp = self.execute_with_retry(&format!("sites/{site_id}/drives"), |token| {
+            self.auth_request("GET", &url, token)
+                .call()
+                .map_err(Box::new)
+        })?;
+        let body = resp.into_string()?;
+        let parsed: DriveListResponse = serde_json::from_str(&body)?;
+        let mut drives = parsed.value;
+        drives.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(drives)
+    }
+
+    /// Fetches a single Microsoft Graph `{drive}/root/delta` page (initial, `nextLink`, or `deltaLink`).
     pub fn fetch_delta_page(&self, cursor_url: Option<&str>) -> Result<DeltaPage, CoreError> {
         let url = match cursor_url {
             Some(link) if link.starts_with("http://") || link.starts_with("https://") => {
@@ -158,19 +432,20 @@ impl HttpGraphClient {
                 self.config.graph_base_url,
                 rel.trim_start_matches('/')
             ),
-            None => format!("{}/me/drive/root/delta", self.config.graph_base_url),
+            None => format!("{}/root/delta", self.drive_base_url()),
         };
 
-        let resp = self.execute_with_retry("delta", || {
-            let req = self.auth_request("GET", &url);
-            req.call().map_err(Box::new)
+        let resp = self.execute_with_retry("delta", |token| {
+            self.auth_request("GET", &url, token)
+                .call()
+                .map_err(Box::new)
         })?;
         let body = resp.into_string()?;
         let page: DeltaPage = serde_json::from_str(&body)?;
         Ok(page)
     }
 
-    /// Walks all pages of `/me/drive/root/delta` starting from `cursor_url`, updating `accumulator`
+    /// Walks all pages of `{drive}/root/delta` starting from `cursor_url`, updating `accumulator`
     /// and returning the final `@odata.deltaLink`.
     pub fn fetch_delta_into(
         &self,
@@ -223,15 +498,30 @@ impl HttpGraphClient {
     /// Looks up a remote `DriveItem` by drive-relative path.
     pub fn get_item_by_path(&self, rel_path: &str) -> Result<DriveItem, CoreError> {
         let encoded = encode_graph_path_segments(rel_path);
-        let url = format!("{}/me/drive/root:/{encoded}", self.config.graph_base_url);
-        let resp = self.execute_with_retry(rel_path, || {
-            self.auth_request("GET", &url).call().map_err(Box::new)
+        let url = format!("{}/root:/{encoded}", self.drive_base_url());
+        let resp = self.execute_with_retry(rel_path, |token| {
+            self.auth_request("GET", &url, token)
+                .call()
+                .map_err(Box::new)
         })?;
         let body = resp.into_string()?;
         Ok(serde_json::from_str(&body)?)
     }
 
-    /// Creates a remote folder at `rel_path` (creating any missing parent folders first).
+    /// Looks up a remote `DriveItem` by `item_id` (`GET {drive}/items/{id}`).
+    pub fn get_item_by_id(&self, item_id: &str) -> Result<DriveItem, CoreError> {
+        let encoded = percent_encode_segment(item_id);
+        let url = format!("{}/items/{encoded}", self.drive_base_url());
+        let resp = self.execute_with_retry(item_id, |token| {
+            self.auth_request("GET", &url, token)
+                .call()
+                .map_err(Box::new)
+        })?;
+        let body = resp.into_string()?;
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    /// Creates a remote folder at `rel_path`.
     pub fn create_folder(&self, rel_path: &str) -> Result<DriveItem, CoreError> {
         let clean = rel_path.trim_matches('/');
         if clean.is_empty() {
@@ -246,11 +536,11 @@ impl HttpGraphClient {
         };
         let url = match parent {
             Some(p) => format!(
-                "{}/me/drive/root:/{}:/children",
-                self.config.graph_base_url,
+                "{}/root:/{}:/children",
+                self.drive_base_url(),
                 encode_graph_path_segments(p)
             ),
-            None => format!("{}/me/drive/root/children", self.config.graph_base_url),
+            None => format!("{}/root/children", self.drive_base_url()),
         };
         let payload = serde_json::json!({
             "name": name,
@@ -259,8 +549,8 @@ impl HttpGraphClient {
         });
         let payload_bytes = serde_json::to_vec(&payload)?;
 
-        match self.execute_with_retry(clean, || {
-            self.auth_request("POST", &url)
+        match self.execute_with_retry(clean, |token| {
+            self.auth_request("POST", &url, token)
                 .set("Content-Type", "application/json")
                 .send_bytes(&payload_bytes)
                 .map_err(Box::new)
@@ -269,16 +559,13 @@ impl HttpGraphClient {
                 let body = resp.into_string()?;
                 Ok(serde_json::from_str(&body)?)
             }
-            Err(CoreError::GraphApi { status: 409, .. }) => {
-                // Idempotent folder creation: fetch existing folder on 409 Conflict.
-                self.get_item_by_path(clean)
-            }
+            Err(CoreError::GraphApi { status: 409, .. }) => self.get_item_by_path(clean),
             Err(e) => Err(e),
         }
     }
 
-    /// Simple upload (`PUT /me/drive/root:/{path}:/content`) for files <= `simple_upload_max_bytes`,
-    /// supporting optimistic concurrency via `If-Match` eTag.
+    /// Simple upload (`PUT {drive}/root:/{path}:/content`) for files <= `simple_upload_max_bytes`,
+    /// supporting optimistic concurrency via `If-Match` eTag and upload bandwidth shaping.
     pub fn simple_upload_bytes(
         &self,
         rel_path: &str,
@@ -293,14 +580,13 @@ impl HttpGraphClient {
             )));
         }
         let encoded = encode_graph_path_segments(rel_path);
-        let url = format!(
-            "{}/me/drive/root:/{encoded}:/content",
-            self.config.graph_base_url
-        );
+        let url = format!("{}/root:/{encoded}:/content", self.drive_base_url());
 
-        let resp = self.execute_with_retry(rel_path, || {
+        self.pace_upload(bytes.len() as u64);
+
+        let resp = self.execute_with_retry(rel_path, |token| {
             let mut req = self
-                .auth_request("PUT", &url)
+                .auth_request("PUT", &url, token)
                 .set("Content-Type", "application/octet-stream");
             if let Some(etag) = if_match_etag {
                 req = req.set("If-Match", etag);
@@ -311,7 +597,7 @@ impl HttpGraphClient {
         Ok(serde_json::from_str(&body)?)
     }
 
-    /// Creates a Microsoft Graph resumable upload session (`POST /me/drive/root:/{path}:/createUploadSession`).
+    /// Creates a Microsoft Graph resumable upload session (`POST {drive}/root:/{path}:/createUploadSession`).
     pub fn create_upload_session(
         &self,
         rel_path: &str,
@@ -319,8 +605,8 @@ impl HttpGraphClient {
     ) -> Result<UploadSession, CoreError> {
         let encoded = encode_graph_path_segments(rel_path);
         let url = format!(
-            "{}/me/drive/root:/{encoded}:/createUploadSession",
-            self.config.graph_base_url
+            "{}/root:/{encoded}:/createUploadSession",
+            self.drive_base_url()
         );
         let payload = serde_json::json!({
             "item": {
@@ -329,9 +615,9 @@ impl HttpGraphClient {
         });
         let payload_bytes = serde_json::to_vec(&payload)?;
 
-        let resp = self.execute_with_retry(rel_path, || {
+        let resp = self.execute_with_retry(rel_path, |token| {
             let mut req = self
-                .auth_request("POST", &url)
+                .auth_request("POST", &url, token)
                 .set("Content-Type", "application/json");
             if let Some(etag) = if_match_etag {
                 req = req.set("If-Match", etag);
@@ -342,7 +628,8 @@ impl HttpGraphClient {
         Ok(serde_json::from_str(&body)?)
     }
 
-    /// Uploads a single 320 KiB-aligned fragment (`PUT uploadUrl` with `Content-Range`).
+    /// Uploads a single 320 KiB-aligned fragment (`PUT uploadUrl` with `Content-Range`),
+    /// pacing bytes through the upload token-bucket rate limiter when configured.
     pub fn upload_chunk(
         &self,
         upload_url: &str,
@@ -366,8 +653,10 @@ impl HttpGraphClient {
             )));
         }
 
+        self.pace_upload(chunk_bytes.len() as u64);
+
         let content_range = range.content_range_header(total_size);
-        let resp = self.execute_with_retry(upload_url, || {
+        let resp = self.execute_with_retry(upload_url, |_token| {
             // Upload session URLs are pre-authenticated in Microsoft Graph (no Authorization header).
             self.agent
                 .request("PUT", upload_url)
@@ -392,14 +681,14 @@ impl HttpGraphClient {
         } else {
             Err(CoreError::GraphApi {
                 status,
-                message: body,
+                message: self.redact(&body),
             })
         }
     }
 
     /// Queries an active upload session (`GET uploadUrl`) to obtain `nextExpectedRanges` for crash resume.
     pub fn get_upload_session_status(&self, upload_url: &str) -> Result<UploadSession, CoreError> {
-        let resp = self.execute_with_retry(upload_url, || {
+        let resp = self.execute_with_retry(upload_url, |_token| {
             self.agent
                 .request("GET", upload_url)
                 .call()
@@ -411,7 +700,7 @@ impl HttpGraphClient {
 
     /// Cancels an active upload session (`DELETE uploadUrl`).
     pub fn cancel_upload_session(&self, upload_url: &str) -> Result<(), CoreError> {
-        let _ = self.execute_with_retry(upload_url, || {
+        let _ = self.execute_with_retry(upload_url, |_token| {
             self.agent
                 .request("DELETE", upload_url)
                 .call()
@@ -420,7 +709,7 @@ impl HttpGraphClient {
         Ok(())
     }
 
-    /// Streams `GET /me/drive/items/{id}/content` directly to a sibling temp file,
+    /// Streams `GET {drive}/items/{id}/content` directly to a sibling temp file,
     /// verifies `QuickXorHash` on the fly, fsyncs, and atomically renames to `dest_path`.
     pub fn download_item_to_file(
         &self,
@@ -428,6 +717,33 @@ impl HttpGraphClient {
         dest_path: &Path,
         expected_quickxorhash: Option<&str>,
     ) -> Result<DownloadResult, CoreError> {
+        let res =
+            self.download_item_resumable(item_id, dest_path, expected_quickxorhash, None, None)?;
+        Ok(DownloadResult {
+            bytes_written: res.bytes_written,
+            quickxorhash: res.quickxorhash,
+        })
+    }
+
+    /// Resumable streaming download (`GET {drive}/items/{id}/content`) into a sibling `.part` file
+    /// using HTTP `Range: bytes=<offset>-` and `If-Match: <etag>`!
+    ///
+    /// Guarantees:
+    /// - If a `.part` file already exists, resumes cleanly from `offset` with `If-Match: <etag>`.
+    /// - If the remote eTag changed mid-download (`412 Precondition Failed` or `416`), discards
+    ///   the stale `.part` file, fetches fresh item metadata, and restarts cleanly from byte 0
+    ///   (never concatenating bytes from two different versions!).
+    /// - Always verifies full-file `QuickXorHash` over the assembled `.part` before atomic rename.
+    /// - When `crash_after_bytes` is `Some(n)`, stops after writing `n` bytes in this attempt,
+    ///   fsyncs `.part` on disk, and returns `CoreError::DownloadInterrupted` for deterministic resume testing.
+    pub fn download_item_resumable(
+        &self,
+        item_id: &str,
+        dest_path: &Path,
+        expected_quickxorhash: Option<&str>,
+        expected_etag: Option<&str>,
+        crash_after_bytes: Option<u64>,
+    ) -> Result<ResumableDownloadResult, CoreError> {
         if let Some(parent) = dest_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -435,86 +751,229 @@ impl HttpGraphClient {
         }
 
         let encoded_id = percent_encode_segment(item_id);
-        let url = format!(
-            "{}/me/drive/items/{encoded_id}/content",
-            self.config.graph_base_url
-        );
+        let url = format!("{}/items/{encoded_id}/content", self.drive_base_url());
         let path_label = dest_path.display().to_string();
+        let part_path = download_part_path(dest_path);
 
-        let resp = self.execute_with_retry(&path_label, || {
-            self.auth_request("GET", &url).call().map_err(Box::new)
-        })?;
+        let mut existing_offset = fs::symlink_metadata(&part_path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let mut active_expected_qxh: Option<String> = expected_quickxorhash
+            .filter(|h| !h.is_empty())
+            .map(String::from);
+        let mut active_etag: Option<String> = expected_etag.map(String::from);
+        let mut resumed_from_offset = 0u64;
+        let mut restarted_due_to_etag_change = false;
+
+        let resp = if existing_offset > 0 {
+            let range_hdr = format!("bytes={existing_offset}-");
+            let attempt = self.execute_with_retry(&path_label, |token| {
+                let mut req = self
+                    .auth_request("GET", &url, token)
+                    .set("Range", &range_hdr);
+                if let Some(ref etag) = active_etag {
+                    req = req.set("If-Match", etag);
+                }
+                req.call().map_err(Box::new)
+            });
+
+            match attempt {
+                Ok(r) => {
+                    let resp_etag = r.header("ETag").map(String::from);
+                    let status = r.status();
+                    if status == 206 {
+                        if let (Some(exp), Some(got)) = (&active_etag, &resp_etag) {
+                            if exp != got {
+                                // Defensive: server returned 206 with mismatched ETag — restart cleanly!
+                                let _ = fs::remove_file(&part_path);
+                                existing_offset = 0;
+                                restarted_due_to_etag_change = true;
+                                self.refresh_expected_meta_after_etag_change(
+                                    item_id,
+                                    &mut active_etag,
+                                    &mut active_expected_qxh,
+                                );
+                                self.execute_with_retry(&path_label, |token| {
+                                    self.auth_request("GET", &url, token)
+                                        .call()
+                                        .map_err(Box::new)
+                                })?
+                            } else {
+                                resumed_from_offset = existing_offset;
+                                r
+                            }
+                        } else {
+                            if resp_etag.is_some() {
+                                active_etag = resp_etag;
+                            }
+                            resumed_from_offset = existing_offset;
+                            r
+                        }
+                    } else {
+                        // Server returned 200 OK (ignored Range) — overwrite from byte 0 cleanly.
+                        if let Some(got) = resp_etag {
+                            if active_etag.as_deref().is_some_and(|e| e != got) {
+                                restarted_due_to_etag_change = true;
+                                self.refresh_expected_meta_after_etag_change(
+                                    item_id,
+                                    &mut active_etag,
+                                    &mut active_expected_qxh,
+                                );
+                            } else {
+                                active_etag = Some(got);
+                            }
+                        }
+                        existing_offset = 0;
+                        r
+                    }
+                }
+                Err(CoreError::PreconditionFailed { .. })
+                | Err(CoreError::GraphApi { status: 416, .. }) => {
+                    // Remote eTag mutated or file shrank mid-download: discard stale `.part` and
+                    // restart cleanly from byte 0 against fresh remote metadata!
+                    let _ = fs::remove_file(&part_path);
+                    existing_offset = 0;
+                    restarted_due_to_etag_change = true;
+                    self.refresh_expected_meta_after_etag_change(
+                        item_id,
+                        &mut active_etag,
+                        &mut active_expected_qxh,
+                    );
+                    self.execute_with_retry(&path_label, |token| {
+                        self.auth_request("GET", &url, token)
+                            .call()
+                            .map_err(Box::new)
+                    })?
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            self.execute_with_retry(&path_label, |token| {
+                self.auth_request("GET", &url, token)
+                    .call()
+                    .map_err(Box::new)
+            })?
+        };
+
+        let response_etag = resp.header("ETag").map(String::from).or(active_etag);
         let mut reader = resp.into_reader();
 
-        let file_name = dest_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "download".to_string());
-        let tmp_path = dest_path.with_file_name(format!(".onedrive-rs-tmp-{file_name}"));
+        let write_result: Result<(u64, String), CoreError> = (|| {
+            let mut file = if existing_offset > 0 {
+                OpenOptions::new().append(true).open(&part_path)?
+            } else {
+                File::create(&part_path)?
+            };
 
-        let write_result: Result<DownloadResult, CoreError> = (|| {
-            let mut file = File::create(&tmp_path)?;
-            let mut hasher = QuickXorHash::new();
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut total_written = 0u64;
+            let read_chunk_size = self
+                .config
+                .max_download_bps
+                .map(|bps| usize::try_from((bps / 4).clamp(1024, 64 * 1024)).unwrap_or(16 * 1024))
+                .unwrap_or(64 * 1024);
+            let mut buf = vec![0u8; read_chunk_size];
+            let mut written_this_call = 0u64;
 
             loop {
-                let n = reader.read(&mut buf)?;
+                let cap = match crash_after_bytes {
+                    Some(limit) => {
+                        let rem = limit.saturating_sub(written_this_call);
+                        if rem == 0 {
+                            file.sync_all()?;
+                            return Err(CoreError::DownloadInterrupted {
+                                path: path_label.clone(),
+                                offset: existing_offset.saturating_add(written_this_call),
+                                reason: "simulated mid-download interruption".into(),
+                            });
+                        }
+                        usize::try_from(rem).unwrap_or(buf.len()).min(buf.len())
+                    }
+                    None => buf.len(),
+                };
+
+                let target_buf = buf
+                    .get_mut(..cap)
+                    .ok_or_else(|| CoreError::Io(std::io::Error::other("buffer cap exceeded")))?;
+                let n = reader.read(target_buf)?;
                 if n == 0 {
                     break;
                 }
-                let slice = buf.get(..n).ok_or_else(|| {
+                self.pace_download(n as u64);
+                let slice = target_buf.get(..n).ok_or_else(|| {
                     CoreError::Io(std::io::Error::other("read length exceeded buffer"))
                 })?;
-                hasher.update(slice);
                 file.write_all(slice)?;
-                total_written = total_written.saturating_add(n as u64);
+                written_this_call = written_this_call.saturating_add(n as u64);
             }
             file.sync_all()?;
 
-            let actual_hash = hasher.finalize_base64();
-            if let Some(expected) = expected_quickxorhash {
-                if !expected.is_empty() && expected != actual_hash {
+            let total_size = existing_offset.saturating_add(written_this_call);
+            let actual_hash = quickxorhash_file(&part_path)?;
+            if let Some(ref expected) = active_expected_qxh {
+                if !expected.is_empty() && expected != &actual_hash {
                     return Err(CoreError::HashMismatch {
                         path: path_label.clone(),
-                        expected: expected.to_string(),
+                        expected: expected.clone(),
                         actual: actual_hash,
                     });
                 }
             }
-
-            Ok(DownloadResult {
-                bytes_written: total_written,
-                quickxorhash: actual_hash,
-            })
+            Ok((total_size, actual_hash))
         })();
 
         match write_result {
-            Ok(result) => {
-                preserve_permissions_before_rename(dest_path, &tmp_path, false)?;
-                fs::rename(&tmp_path, dest_path)?;
-                Ok(result)
+            Ok((total_size, actual_hash)) => {
+                preserve_permissions_before_rename(dest_path, &part_path, false)?;
+                fs::rename(&part_path, dest_path)?;
+                Ok(ResumableDownloadResult {
+                    bytes_written: total_size,
+                    quickxorhash: actual_hash,
+                    etag: response_etag,
+                    resumed_from_offset,
+                    restarted_due_to_etag_change,
+                })
+            }
+            Err(err @ CoreError::DownloadInterrupted { .. }) => {
+                // Keep `.part` intact on disk so the next attempt resumes via HTTP Range!
+                Err(err)
             }
             Err(err) => {
-                let _ = fs::remove_file(&tmp_path);
+                // Hash mismatch or fatal I/O error: discard corrupted `.part` cleanly!
+                let _ = fs::remove_file(&part_path);
                 Err(err)
             }
         }
     }
 
-    /// Streams `GET /me/drive/items/{id}/content` into memory with optional QuickXorHash check.
+    fn refresh_expected_meta_after_etag_change(
+        &self,
+        item_id: &str,
+        active_etag: &mut Option<String>,
+        active_expected_qxh: &mut Option<String>,
+    ) {
+        if let Ok(fresh) = self.get_item_by_id(item_id) {
+            *active_etag = fresh.etag.clone();
+            *active_expected_qxh = fresh.quick_xor_hash().map(String::from);
+        } else {
+            *active_etag = None;
+            *active_expected_qxh = None;
+        }
+    }
+
+    /// Streams `GET {drive}/items/{id}/content` into memory with optional QuickXorHash check.
     pub fn download_item_bytes(
         &self,
         item_id: &str,
         expected_quickxorhash: Option<&str>,
     ) -> Result<Vec<u8>, CoreError> {
         let encoded_id = percent_encode_segment(item_id);
-        let url = format!(
-            "{}/me/drive/items/{encoded_id}/content",
-            self.config.graph_base_url
-        );
-        let resp = self.execute_with_retry(item_id, || {
-            self.auth_request("GET", &url).call().map_err(Box::new)
+        let url = format!("{}/items/{encoded_id}/content", self.drive_base_url());
+        let resp = self.execute_with_retry(item_id, |token| {
+            self.auth_request("GET", &url, token)
+                .call()
+                .map_err(Box::new)
         })?;
         let mut reader = resp.into_reader();
         let mut out = Vec::new();
@@ -526,6 +985,7 @@ impl HttpGraphClient {
             if n == 0 {
                 break;
             }
+            self.pace_download(n as u64);
             let slice = buf
                 .get(..n)
                 .ok_or_else(|| CoreError::Io(std::io::Error::other("read length exceeded")))?;
@@ -547,7 +1007,7 @@ impl HttpGraphClient {
         Ok(out)
     }
 
-    /// Renames and/or moves a remote item (`PATCH /me/drive/items/{id}`).
+    /// Renames and/or moves a remote item (`PATCH {drive}/items/{id}`).
     pub fn rename_or_move_item(
         &self,
         item_id: &str,
@@ -557,7 +1017,7 @@ impl HttpGraphClient {
         if_match_etag: Option<&str>,
     ) -> Result<DriveItem, CoreError> {
         let encoded_id = percent_encode_segment(item_id);
-        let url = format!("{}/me/drive/items/{encoded_id}", self.config.graph_base_url);
+        let url = format!("{}/items/{encoded_id}", self.drive_base_url());
 
         let mut body_map = serde_json::Map::new();
         if let Some(name) = new_name {
@@ -584,9 +1044,9 @@ impl HttpGraphClient {
         }
         let payload_bytes = serde_json::to_vec(&serde_json::Value::Object(body_map))?;
 
-        let resp = self.execute_with_retry(item_id, || {
+        let resp = self.execute_with_retry(item_id, |token| {
             let mut req = self
-                .auth_request("PATCH", &url)
+                .auth_request("PATCH", &url, token)
                 .set("Content-Type", "application/json");
             if let Some(etag) = if_match_etag {
                 req = req.set("If-Match", etag);
@@ -597,30 +1057,34 @@ impl HttpGraphClient {
         Ok(serde_json::from_str(&body)?)
     }
 
-    /// Deletes a remote item (`DELETE /me/drive/items/{id}`).
+    /// Deletes a remote item (`DELETE {drive}/items/{id}`).
     pub fn delete_item(&self, item_id: &str, if_match_etag: Option<&str>) -> Result<(), CoreError> {
         let encoded_id = percent_encode_segment(item_id);
-        let url = format!("{}/me/drive/items/{encoded_id}", self.config.graph_base_url);
+        let url = format!("{}/items/{encoded_id}", self.drive_base_url());
 
-        match self.execute_with_retry(item_id, || {
-            let mut req = self.auth_request("DELETE", &url);
+        match self.execute_with_retry(item_id, |token| {
+            let mut req = self.auth_request("DELETE", &url, token);
             if let Some(etag) = if_match_etag {
                 req = req.set("If-Match", etag);
             }
             req.call().map_err(Box::new)
         }) {
             Ok(_) => Ok(()),
-            Err(CoreError::GraphApi { status: 404, .. }) => Ok(()), // Already deleted remotely
+            Err(CoreError::GraphApi { status: 404, .. }) => Ok(()),
             Err(e) => Err(e),
         }
     }
 
-    fn auth_request(&self, method: &str, url: &str) -> ureq::Request {
+    fn auth_request(&self, method: &str, url: &str, access_token: Option<&str>) -> ureq::Request {
         let mut req = self.agent.request(method, url);
-        if let Some(tok) = &self.config.access_token {
+        if let Some(tok) = access_token {
             req = req.set("Authorization", &format!("Bearer {tok}"));
         }
         req
+    }
+
+    fn redact(&self, text: &str) -> String {
+        self.token_manager.redact(text)
     }
 
     fn execute_with_retry<F>(
@@ -629,14 +1093,40 @@ impl HttpGraphClient {
         mut make_call: F,
     ) -> Result<ureq::Response, CoreError>
     where
-        F: FnMut() -> Result<ureq::Response, Box<ureq::Error>>,
+        F: FnMut(Option<&str>) -> Result<ureq::Response, Box<ureq::Error>>,
     {
         let mut attempt: u32 = 0;
+        let mut auth_refreshed_once = false;
+
         loop {
-            match make_call() {
+            let token_snap = self.token_manager.current_access_token();
+            let token_str = token_snap.as_ref().map(|(t, _)| t.as_str());
+            let token_gen = token_snap.as_ref().map(|(_, g)| *g).unwrap_or(0);
+
+            match make_call(token_str) {
                 Ok(resp) => return Ok(resp),
                 Err(boxed_err) => match *boxed_err {
                     ureq::Error::Status(status, resp) => {
+                        if status == 401 {
+                            if !auth_refreshed_once && self.token_manager.can_refresh() {
+                                auth_refreshed_once = true;
+                                let _ = self
+                                    .token_manager
+                                    .refresh_if_stale(token_gen, &self.agent)?;
+                                self.retries_401.fetch_add(1, Ordering::Relaxed);
+                                self.retries_total.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            let raw_msg = resp.into_string().unwrap_or_default();
+                            return Err(CoreError::Auth {
+                                reason: format!(
+                                    "HTTP 401 Unauthorized on '{}': {}",
+                                    redact_secrets(resource_label),
+                                    self.redact(&raw_msg)
+                                ),
+                            });
+                        }
+
                         if status == 429 || status == 503 {
                             if status == 429 {
                                 self.retries_429.fetch_add(1, Ordering::Relaxed);
@@ -665,20 +1155,23 @@ impl HttpGraphClient {
                             continue;
                         }
 
-                        let message = resp.into_string().unwrap_or_default();
-                        if status == 410 || is_graph_resync_required(&message) {
+                        let raw_message = resp.into_string().unwrap_or_default();
+                        let message = self.redact(&raw_message);
+                        if status == 410 || is_graph_resync_required(&raw_message) {
                             return Err(CoreError::ResyncRequired { status, message });
                         }
                         if status == 412 {
                             return Err(CoreError::PreconditionFailed {
-                                path: resource_label.to_string(),
+                                path: redact_secrets(resource_label),
                                 message,
                             });
                         }
                         return Err(CoreError::GraphApi { status, message });
                     }
                     ureq::Error::Transport(transport) => {
-                        return Err(CoreError::HttpTransport(transport.to_string()));
+                        return Err(CoreError::HttpTransport(
+                            self.redact(&transport.to_string()),
+                        ));
                     }
                 },
             }
@@ -719,7 +1212,7 @@ fn exponential_backoff_ms(attempt: u32, initial_ms: u64, max_ms: u64) -> u64 {
     initial_ms.saturating_mul(factor).min(max_ms)
 }
 
-/// Percent-encodes each path segment for Microsoft Graph path addressing (`/me/drive/root:/{path}:/...`),
+/// Percent-encodes each path segment for Microsoft Graph path addressing (`/root:/{path}:/...`),
 /// preserving `/` separators and RFC 3986 unreserved characters.
 #[must_use]
 pub fn encode_graph_path_segments(rel_path: &str) -> String {

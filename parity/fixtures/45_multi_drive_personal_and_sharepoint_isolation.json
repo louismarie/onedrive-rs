@@ -1,0 +1,42 @@
+{
+  "kind": "multi_drive_sharepoint_isolation",
+  "site_id": "contoso.sharepoint.com,site-eng",
+  "drives": [
+    {
+      "kind": "me",
+      "drive_id": "me",
+      "display_name": "Personal OneDrive",
+      "remote_files": {
+        "docs/spec.md": "personal-spec-content",
+        "personal/notes.txt": "private-notes"
+      },
+      "local_files": {
+        "personal/local_upload.txt": "uploaded-to-personal"
+      }
+    },
+    {
+      "kind": "sharepoint",
+      "drive_id": "b!sp-engineering",
+      "display_name": "Engineering Library",
+      "remote_files": {
+        "docs/spec.md": "sharepoint-engineering-spec-v2",
+        "rfcs/rfc-001.md": "architecture-rfc"
+      },
+      "local_files": {
+        "rfcs/rfc-002.md": "local-rfc-upload"
+      }
+    },
+    {
+      "kind": "sharepoint",
+      "drive_id": "b!sp-finance",
+      "display_name": "Finance Library",
+      "remote_files": {
+        "docs/spec.md": "sharepoint-finance-spec-v9",
+        "budgets/2026.csv": "q1,100000"
+      },
+      "local_files": {
+        "budgets/forecast.csv": "q2,120000"
+      }
+    }
+  ]
+}

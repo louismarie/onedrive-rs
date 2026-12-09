@@ -1,0 +1,9 @@
+{
+  "kind": "oauth2_single_flight_refresh",
+  "expired_access_token": "eyJ-expired-secret-token-v1",
+  "valid_refresh_token": "rt-secret-refresh-v1",
+  "refreshed_access_token": "eyJ-fresh-secret-token-v2",
+  "refreshed_refresh_token": "rt-secret-refresh-v2",
+  "concurrent_workers": 6,
+  "refresh_delay_ms": 35
+}

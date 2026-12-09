@@ -1,11 +1,16 @@
+use crate::auth::TokenManager;
 use crate::db::{
-    current_time_ns, PendingUpload, PlaceholderState, SyncDb, TrackedItem, STATE_DB_FILENAME,
+    current_time_ns, DriveRecord, PendingDownload, PendingUpload, PlaceholderState, SyncDb,
+    TrackedItem, STATE_DB_FILENAME,
 };
 use crate::graph::{
     DeltaAccumulator, DriveItem, FileFacet, FolderFacet, HashesFacet, ItemReference,
     UploadChunkResponse, UploadSessionState,
 };
-use crate::http_graph::{DownloadResult, HttpGraphClient, HttpGraphConfig};
+use crate::http_graph::{
+    download_part_path, DownloadResult, DriveTarget, HttpGraphClient, HttpGraphConfig,
+    ResumableDownloadResult,
+};
 use crate::local_sync::{load_ignore_rules, load_sync_list, scan_directory_tree_with_report};
 use crate::policy::SyncList;
 use crate::quickxorhash::quickxorhash_file;
@@ -17,12 +22,14 @@ use crate::sync_engine::{
     make_conflict_copy_path, plan_three_way_sync, ConflictSide, EntryKind, SyncAction, SyncConfig,
     SyncPlan,
 };
+use crate::transfer::{RateLimiter, TransferPool};
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 /// Configuration for `DiskSyncClient`.
@@ -36,6 +43,10 @@ pub struct DiskSyncConfig {
     pub sync_config: SyncConfig,
     /// Microsoft Graph HTTP transport configuration.
     pub graph_config: HttpGraphConfig,
+    /// When `true`, newly synced remote files are materialized as cloud-only (`CloudOnly`)
+    /// metadata placeholders until explicitly hydrated via `hydrate_file`.
+    #[serde(default)]
+    pub files_on_demand: bool,
 }
 
 impl DiskSyncConfig {
@@ -56,6 +67,31 @@ impl DiskSyncConfig {
                 ..SyncConfig::default()
             },
             graph_config: HttpGraphConfig::with_base_url(graph_base_url),
+            files_on_demand: false,
+        }
+    }
+
+    /// Constructs a `DiskSyncConfig` targeting a specific OneDrive or SharePoint document library
+    /// backed by a shared SQLite WAL database at `db_path`.
+    #[must_use]
+    pub fn for_drive(
+        root_dir: impl Into<PathBuf>,
+        db_path: impl Into<PathBuf>,
+        host_name: impl Into<String>,
+        graph_base_url: impl Into<String>,
+        drive_target: DriveTarget,
+    ) -> Self {
+        let mut graph_config = HttpGraphConfig::with_base_url(graph_base_url);
+        graph_config.drive_target = drive_target;
+        Self {
+            root_dir: root_dir.into(),
+            db_path: db_path.into(),
+            sync_config: SyncConfig {
+                host_name: host_name.into(),
+                ..SyncConfig::default()
+            },
+            graph_config,
+            files_on_demand: false,
         }
     }
 }
@@ -69,12 +105,16 @@ pub struct SyncRunOptions {
     pub crash_after_actions: Option<usize>,
     /// Fault-injection hook: abort mid-chunked-upload after uploading this many chunks.
     pub crash_after_chunks: Option<usize>,
+    /// Fault-injection hook: interrupt streaming downloads after writing this many bytes (keeping `.part`).
+    pub crash_after_download_bytes: Option<u64>,
 }
 
 /// Structured report returned by a live disk-to-Graph sync cycle.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiskSyncReport {
     pub root_dir: String,
+    #[serde(default)]
+    pub drive_id: String,
     pub dry_run: bool,
     pub delta_pages_fetched: usize,
     pub delta_link: String,
@@ -82,6 +122,14 @@ pub struct DiskSyncReport {
     pub applied_actions: usize,
     pub chunks_uploaded: usize,
     pub uploads_resumed: usize,
+    #[serde(default)]
+    pub downloads_resumed: usize,
+    #[serde(default)]
+    pub downloads_etag_restarted: usize,
+    #[serde(default)]
+    pub concurrent_transfers: usize,
+    #[serde(default)]
+    pub cloud_only_placeholders_created: usize,
     pub conflicts_412_resolved: usize,
     #[serde(default)]
     pub resync_410_recovered: bool,
@@ -90,6 +138,18 @@ pub struct DiskSyncReport {
     #[serde(default)]
     pub skipped_special_entries: Vec<SkippedLocalEntry>,
     pub crashed: bool,
+}
+
+/// Structured report returned by `DiskSyncClient::dehydrate_lru`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DehydrationReport {
+    pub max_cache_bytes: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub bytes_freed: u64,
+    pub evicted_paths: Vec<String>,
+    pub skipped_dirty_paths: Vec<String>,
+    pub skipped_pinned_paths: Vec<String>,
 }
 
 /// Real on-disk + persistent SQLite WAL + live HTTP Microsoft Graph sync client.
@@ -103,8 +163,30 @@ impl DiskSyncClient {
     /// Opens (or initializes) a `DiskSyncClient` backed by a real directory and SQLite WAL DB.
     pub fn open(config: DiskSyncConfig) -> Result<Self, CoreError> {
         fs::create_dir_all(&config.root_dir)?;
-        let db = SyncDb::open(&config.db_path)?;
+        let drive_id = config.graph_config.drive_target.db_drive_id();
+        let mut db = SyncDb::open_for_drive(&config.db_path, &drive_id)?;
+        register_config_drive(&mut db, &config, &drive_id)?;
         let graph = HttpGraphClient::new(config.graph_config.clone())?;
+        Ok(Self { config, db, graph })
+    }
+
+    /// Opens a `DiskSyncClient` sharing a `TokenManager` and optional upload/download rate limiters.
+    pub fn open_with_shared(
+        config: DiskSyncConfig,
+        token_manager: Arc<TokenManager>,
+        upload_limiter: Option<Arc<RateLimiter>>,
+        download_limiter: Option<Arc<RateLimiter>>,
+    ) -> Result<Self, CoreError> {
+        fs::create_dir_all(&config.root_dir)?;
+        let drive_id = config.graph_config.drive_target.db_drive_id();
+        let mut db = SyncDb::open_for_drive(&config.db_path, &drive_id)?;
+        register_config_drive(&mut db, &config, &drive_id)?;
+        let graph = HttpGraphClient::with_shared_state(
+            config.graph_config.clone(),
+            token_manager,
+            upload_limiter,
+            download_limiter,
+        )?;
         Ok(Self { config, db, graph })
     }
 
@@ -112,6 +194,12 @@ impl DiskSyncClient {
     #[must_use]
     pub fn root_dir(&self) -> &Path {
         &self.config.root_dir
+    }
+
+    /// Returns the canonical SQLite `drive_id` for this client.
+    #[must_use]
+    pub fn drive_id(&self) -> &str {
+        self.db.active_drive_id()
     }
 
     /// Immutable reference to the SQLite sync database.
@@ -142,6 +230,20 @@ impl DiskSyncClient {
         self.config.sync_config.sync_list = sync_list;
     }
 
+    /// Enables or disables Files On-Demand cloud-only mode for newly synced remote files.
+    pub fn set_files_on_demand(&mut self, enabled: bool) {
+        self.config.files_on_demand = enabled;
+    }
+
+    /// Records a deterministic access timestamp (`last_accessed_ns`) for LRU dehydration ordering.
+    pub fn touch_file_access(
+        &mut self,
+        rel_path: &str,
+        accessed_ns: i64,
+    ) -> Result<bool, CoreError> {
+        self.db.touch_item_access(rel_path, accessed_ns)
+    }
+
     /// Runs a clean full sync cycle against the configured Microsoft Graph server.
     pub fn sync_once(&mut self) -> Result<DiskSyncReport, CoreError> {
         self.sync_once_with_options(SyncRunOptions::default())
@@ -152,12 +254,13 @@ impl DiskSyncClient {
         &mut self,
         opts: SyncRunOptions,
     ) -> Result<DiskSyncReport, CoreError> {
+        let drive_id = self.db.active_drive_id().to_string();
         let effective_ignore =
             load_ignore_rules(&self.config.root_dir, &self.config.sync_config.ignore_rules)?;
         let effective_sync_list =
             load_sync_list(&self.config.root_dir, &self.config.sync_config.sync_list)?;
         let sync_list_fp = effective_sync_list.fingerprint();
-        let prev_sync_list_fp = self.db.get_meta("sync_list_fingerprint")?;
+        let prev_sync_list_fp = self.db.get_sync_list_fingerprint()?;
         let sync_list_changed = prev_sync_list_fp.as_deref() != Some(sync_list_fp.as_str());
 
         let effective_config = SyncConfig {
@@ -175,7 +278,7 @@ impl DiskSyncClient {
                 self.evict_deselected_local_items(&effective_config.sync_list)?;
         }
 
-        // 1. Load persisted baseline & delta cursor from SQLite WAL DB.
+        // 1. Load persisted baseline & delta cursor from SQLite WAL DB (isolated per drive_id).
         let tracked_items = self.db.list_items()?;
         let saved_delta_link = self.db.get_delta_link()?;
         let baseline = self.db.to_tree_snapshot()?;
@@ -205,9 +308,6 @@ impl DiskSyncClient {
         {
             Ok(summary) => summary,
             Err(CoreError::ResyncRequired { status, message }) => {
-                // Full delta re-enumeration while keeping SQLite `baseline` and local disk edits intact!
-                // Three-way planning against `baseline` detects silent remote deletions AND protects
-                // local dirty edits via edit-delete / edit-edit conflict resolution (zero silent data loss).
                 resync_410_recovered = true;
                 if !opts.dry_run {
                     self.db.append_audit(
@@ -227,7 +327,7 @@ impl DiskSyncClient {
         let remote_snap = remote_acc.to_tree_snapshot_checked()?;
 
         // 3. Scan local directory tree on disk (skipping escaping symlinks, FIFOs, sockets, devices)
-        //    and project Dehydrated placeholders so they are never misclassified as local deletions.
+        //    and project CloudOnly / Dehydrated placeholders so they are never misclassified as local deletions.
         let (mut local_snap, skipped_special_entries) = scan_directory_tree_with_report(
             &self.config.root_dir,
             &effective_config.ignore_rules,
@@ -235,7 +335,7 @@ impl DiskSyncClient {
         )?;
         for item in &tracked_items {
             if !item.is_dir
-                && item.placeholder_state == PlaceholderState::Dehydrated
+                && item.placeholder_state.is_cloud_only()
                 && effective_config.sync_list.is_included(&item.path, false)
                 && !local_snap.contains_key(&item.path)
             {
@@ -249,6 +349,7 @@ impl DiskSyncClient {
         if opts.dry_run {
             return Ok(DiskSyncReport {
                 root_dir: self.config.root_dir.display().to_string(),
+                drive_id,
                 dry_run: true,
                 delta_pages_fetched: delta_summary.pages_fetched,
                 delta_link: delta_summary.delta_link,
@@ -256,6 +357,10 @@ impl DiskSyncClient {
                 applied_actions: 0,
                 chunks_uploaded: 0,
                 uploads_resumed: 0,
+                downloads_resumed: 0,
+                downloads_etag_restarted: 0,
+                concurrent_transfers: 0,
+                cloud_only_placeholders_created: 0,
                 conflicts_412_resolved: 0,
                 resync_410_recovered,
                 selective_sync_evicted,
@@ -278,18 +383,20 @@ impl DiskSyncClient {
             None,
             None,
             &format!(
-                "planned {} action(s), {} ignored, delta_pages={}, resync_410={resync_410_recovered}, evicted={selective_sync_evicted}",
+                "drive={drive_id} planned {} action(s), {} ignored, delta_pages={}, resync_410={resync_410_recovered}, evicted={selective_sync_evicted}",
                 plan.actions.len(),
                 plan.ignored.len(),
                 delta_summary.pages_fetched
             ),
         )?;
 
-        // Also update tracked metadata for any unchanged items that didn't require transfer
-        // (e.g., identical file created independently on both sides, or fresh remote item_id).
         let mut applied_actions = 0usize;
         let mut chunks_uploaded = 0usize;
         let mut uploads_resumed = 0usize;
+        let mut downloads_resumed = 0usize;
+        let mut downloads_etag_restarted = 0usize;
+        let mut concurrent_transfers = 0usize;
+        let mut cloud_only_placeholders_created = 0usize;
         let mut conflicts_412_resolved = 0usize;
         let mut crashed = false;
 
@@ -298,7 +405,14 @@ impl DiskSyncClient {
         known_paths.extend(local_snap.keys().cloned());
         known_paths.extend(remote_snap.keys().cloned());
 
-        for action in &plan.actions {
+        let allow_concurrent = self.graph.config().max_concurrent_transfers > 1
+            && opts.crash_after_actions.is_none()
+            && opts.crash_after_chunks.is_none()
+            && opts.crash_after_download_bytes.is_none()
+            && !self.config.files_on_demand;
+
+        let mut idx = 0usize;
+        while idx < plan.actions.len() {
             if let Some(limit) = opts.crash_after_actions {
                 if applied_actions >= limit {
                     crashed = true;
@@ -312,14 +426,52 @@ impl DiskSyncClient {
                 }
             }
 
+            // Execute consecutive eligible Download actions concurrently via bounded TransferPool!
+            if allow_concurrent {
+                if let Some(consumed) = self.try_execute_concurrent_downloads(
+                    &plan.actions,
+                    idx,
+                    &remote_acc,
+                    &mut downloads_resumed,
+                    &mut downloads_etag_restarted,
+                    &mut concurrent_transfers,
+                )? {
+                    applied_actions += consumed;
+                    idx += consumed;
+                    continue;
+                }
+
+                if let Some(consumed) = self.try_execute_concurrent_simple_uploads(
+                    &plan.actions,
+                    idx,
+                    &mut known_paths,
+                    &effective_config.host_name,
+                    &mut chunks_uploaded,
+                    &mut uploads_resumed,
+                    &mut conflicts_412_resolved,
+                    &mut concurrent_transfers,
+                )? {
+                    applied_actions += consumed;
+                    idx += consumed;
+                    continue;
+                }
+            }
+
+            let Some(action) = plan.actions.get(idx) else {
+                break;
+            };
             let step_outcome = self.execute_action(
                 action,
                 &remote_acc,
                 &mut known_paths,
                 &effective_config.host_name,
                 opts.crash_after_chunks,
+                opts.crash_after_download_bytes,
                 &mut chunks_uploaded,
                 &mut uploads_resumed,
+                &mut downloads_resumed,
+                &mut downloads_etag_restarted,
+                &mut cloud_only_placeholders_created,
                 &mut conflicts_412_resolved,
             )?;
 
@@ -328,11 +480,11 @@ impl DiskSyncClient {
                 break;
             }
             applied_actions += 1;
+            idx += 1;
         }
 
         if !crashed {
-            // Reconcile any converged items that existed identically on both sides without an action
-            // (so their remote item_id / eTag / QuickXorHash / executable bit are persisted in SQLite).
+            // Reconcile any converged items that existed identically on both sides without an action.
             for (path, remote_entry) in &remote_snap {
                 if let Some(local_entry) = local_snap.get(path) {
                     if local_entry.kind == remote_entry.kind
@@ -359,6 +511,7 @@ impl DiskSyncClient {
                                         path,
                                         placeholder,
                                         local_entry.is_executable,
+                                        existing_row.as_ref().and_then(|r| r.last_accessed_ns),
                                     );
                                     self.db.upsert_item(&tracked)?;
                                 }
@@ -370,20 +523,20 @@ impl DiskSyncClient {
 
             // Persist the pre-mutation delta_link & sync_list fingerprint atomically ONLY after clean completion!
             self.db.set_delta_link(Some(&delta_summary.delta_link))?;
-            self.db
-                .set_meta("sync_list_fingerprint", Some(&sync_list_fp))?;
+            self.db.set_sync_list_fingerprint(Some(&sync_list_fp))?;
             self.db.append_audit(
                 "sync_complete",
                 None,
                 None,
                 &format!(
-                    "applied={applied_actions} chunks={chunks_uploaded} resumed={uploads_resumed} conflicts_412={conflicts_412_resolved} resync_410={resync_410_recovered} evicted={selective_sync_evicted}"
+                    "drive={drive_id} applied={applied_actions} chunks={chunks_uploaded} uploads_resumed={uploads_resumed} downloads_resumed={downloads_resumed} etag_restarted={downloads_etag_restarted} concurrent={concurrent_transfers} cloud_only={cloud_only_placeholders_created} conflicts_412={conflicts_412_resolved} resync_410={resync_410_recovered} evicted={selective_sync_evicted}"
                 ),
             )?;
         }
 
         Ok(DiskSyncReport {
             root_dir: self.config.root_dir.display().to_string(),
+            drive_id,
             dry_run: false,
             delta_pages_fetched: delta_summary.pages_fetched,
             delta_link: delta_summary.delta_link,
@@ -391,12 +544,330 @@ impl DiskSyncClient {
             applied_actions,
             chunks_uploaded,
             uploads_resumed,
+            downloads_resumed,
+            downloads_etag_restarted,
+            concurrent_transfers,
+            cloud_only_placeholders_created,
             conflicts_412_resolved,
             resync_410_recovered,
             selective_sync_evicted,
             skipped_special_entries,
             crashed,
         })
+    }
+
+    fn try_execute_concurrent_downloads(
+        &mut self,
+        actions: &[SyncAction],
+        start_idx: usize,
+        remote_acc: &DeltaAccumulator,
+        downloads_resumed: &mut usize,
+        downloads_etag_restarted: &mut usize,
+        concurrent_transfers: &mut usize,
+    ) -> Result<Option<usize>, CoreError> {
+        struct DownloadJob {
+            path: String,
+            resolved_id: String,
+            local_path: PathBuf,
+            expected_qxh: Option<String>,
+            resume_etag: Option<String>,
+            prev_exec: bool,
+            placeholder: PlaceholderState,
+        }
+
+        let mut jobs: Vec<DownloadJob> = Vec::new();
+        let mut cursor = start_idx;
+        while let Some(SyncAction::Download {
+            path,
+            item_id,
+            hash,
+            ..
+        }) = actions.get(cursor)
+        {
+            let existing = self.db.get_item_by_path(path)?;
+            if existing
+                .as_ref()
+                .is_some_and(|t| t.placeholder_state.is_cloud_only())
+            {
+                break;
+            }
+            let remote_di = item_id
+                .as_deref()
+                .and_then(|id| remote_acc.items_by_id.get(id))
+                .or_else(|| find_remote_item_by_path(remote_acc, path));
+            let Some(resolved_id) = item_id.clone().or_else(|| remote_di.map(|d| d.id.clone()))
+            else {
+                break;
+            };
+            let local_path = resolve_confined_path(&self.config.root_dir, path)?;
+            let pending_dl = self.db.get_pending_download(path)?;
+            let resume_etag = pending_dl
+                .as_ref()
+                .and_then(|p| p.etag.clone())
+                .or_else(|| remote_di.and_then(|d| d.etag.clone()));
+            let expected_qxh = if hash.is_empty() {
+                remote_di.and_then(|d| d.quick_xor_hash()).map(String::from)
+            } else {
+                Some(hash.clone())
+            };
+            jobs.push(DownloadJob {
+                path: path.clone(),
+                resolved_id,
+                local_path,
+                expected_qxh,
+                resume_etag,
+                prev_exec: existing.as_ref().is_some_and(|t| t.is_executable),
+                placeholder: existing
+                    .as_ref()
+                    .map(|t| t.placeholder_state)
+                    .unwrap_or(PlaceholderState::Hydrated),
+            });
+            cursor += 1;
+        }
+
+        if jobs.len() < 2 {
+            return Ok(None);
+        }
+
+        let batch_len = jobs.len();
+        let pool = TransferPool::new(self.graph.config().max_concurrent_transfers);
+        let graph_ref = &self.graph;
+
+        let outcomes = pool.execute(jobs, |job| {
+            let res = graph_ref.download_item_resumable(
+                &job.resolved_id,
+                &job.local_path,
+                job.expected_qxh.as_deref(),
+                job.resume_etag.as_deref(),
+                None,
+            );
+            (job, res)
+        });
+
+        let now_ns = current_time_ns();
+        let mut upserts = Vec::with_capacity(batch_len);
+        let mut audit_details: Vec<(String, String, String)> = Vec::with_capacity(batch_len);
+
+        for (job, res) in outcomes {
+            let dl = res?;
+            if job.prev_exec {
+                apply_executable_bit(&job.local_path, true)?;
+            }
+            if dl.resumed_from_offset > 0 {
+                *downloads_resumed += 1;
+            }
+            if dl.restarted_due_to_etag_change {
+                *downloads_etag_restarted += 1;
+            }
+            let _ = self.db.remove_pending_download(&job.path)?;
+
+            let remote_di = remote_acc
+                .items_by_id
+                .get(&job.resolved_id)
+                .or_else(|| find_remote_item_by_path(remote_acc, &job.path));
+            let tracked = if let Some(di) = remote_di {
+                let mut t = self.drive_item_to_tracked(
+                    di,
+                    &job.path,
+                    job.placeholder,
+                    job.prev_exec,
+                    Some(now_ns),
+                );
+                if dl.restarted_due_to_etag_change {
+                    if let Some(fresh_etag) = dl.etag.clone() {
+                        t.etag = Some(fresh_etag);
+                    }
+                    t.quickxorhash = Some(dl.quickxorhash.clone());
+                    t.size = dl.bytes_written;
+                }
+                t
+            } else {
+                let (mtime_ns, inode, is_exec) = read_disk_meta(&job.local_path);
+                TrackedItem {
+                    item_id: job.resolved_id.clone(),
+                    path: job.path.clone(),
+                    parent_id: None,
+                    etag: dl.etag.clone(),
+                    ctag: None,
+                    quickxorhash: Some(dl.quickxorhash.clone()),
+                    size: dl.bytes_written,
+                    mtime_ns,
+                    is_dir: false,
+                    placeholder_state: job.placeholder,
+                    local_inode: inode,
+                    is_executable: job.prev_exec || is_exec,
+                    last_accessed_ns: Some(now_ns),
+                }
+            };
+            upserts.push(tracked);
+            audit_details.push((
+                job.path,
+                job.resolved_id,
+                format!(
+                    "downloaded {} bytes (resumed_offset={}, etag_restart={})",
+                    dl.bytes_written, dl.resumed_from_offset, dl.restarted_due_to_etag_change
+                ),
+            ));
+        }
+
+        let audit_refs: Vec<(&str, Option<&str>, Option<&str>, &str)> = audit_details
+            .iter()
+            .map(|(p, id, det)| {
+                (
+                    "download_concurrent",
+                    Some(p.as_str()),
+                    Some(id.as_str()),
+                    det.as_str(),
+                )
+            })
+            .collect();
+        self.db
+            .commit_sync_batch(&upserts, &[], None, &audit_refs)?;
+
+        *concurrent_transfers += batch_len;
+        Ok(Some(batch_len))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_execute_concurrent_simple_uploads(
+        &mut self,
+        actions: &[SyncAction],
+        start_idx: usize,
+        known_paths: &mut BTreeSet<String>,
+        host_name: &str,
+        chunks_uploaded: &mut usize,
+        uploads_resumed: &mut usize,
+        conflicts_412_resolved: &mut usize,
+        concurrent_transfers: &mut usize,
+    ) -> Result<Option<usize>, CoreError> {
+        struct SimpleUploadJob {
+            path: String,
+            local_path: PathBuf,
+            if_match: Option<String>,
+            placeholder: PlaceholderState,
+        }
+
+        let max_simple = self.graph.config().simple_upload_max_bytes;
+        let mut jobs: Vec<SimpleUploadJob> = Vec::new();
+        let mut cursor = start_idx;
+
+        while let Some(SyncAction::Upload { path, .. }) = actions.get(cursor) {
+            let local_path = resolve_confined_path(&self.config.root_dir, path)?;
+            let Ok(meta) = fs::symlink_metadata(&local_path) else {
+                break;
+            };
+            if !meta.is_file() || meta.len() > max_simple {
+                break;
+            }
+            if self.db.get_pending_upload(path)?.is_some() {
+                break;
+            }
+            let existing = self.db.get_item_by_path(path)?;
+            let placeholder = existing
+                .as_ref()
+                .map(|t| {
+                    if t.placeholder_state.is_always_keep() {
+                        PlaceholderState::ALWAYS_KEEP
+                    } else {
+                        PlaceholderState::Hydrated
+                    }
+                })
+                .unwrap_or(PlaceholderState::Hydrated);
+            jobs.push(SimpleUploadJob {
+                path: path.clone(),
+                local_path,
+                if_match: existing.and_then(|t| t.etag),
+                placeholder,
+            });
+            cursor += 1;
+        }
+
+        if jobs.len() < 2 {
+            return Ok(None);
+        }
+
+        let batch_len = jobs.len();
+        let pool = TransferPool::new(self.graph.config().max_concurrent_transfers);
+        let graph_ref = &self.graph;
+
+        let outcomes = pool.execute(jobs, |job| {
+            let result: Result<(DriveItem, u64), CoreError> = (|| {
+                let bytes = fs::read(&job.local_path)?;
+                let local_hash = crate::quickxorhash::quickxorhash_base64(&bytes);
+                let item =
+                    graph_ref.simple_upload_bytes(&job.path, &bytes, job.if_match.as_deref())?;
+                if let Some(remote_hash) = item.quick_xor_hash() {
+                    if remote_hash != local_hash {
+                        return Err(CoreError::HashMismatch {
+                            path: job.path.clone(),
+                            expected: local_hash,
+                            actual: remote_hash.to_string(),
+                        });
+                    }
+                }
+                Ok((item, bytes.len() as u64))
+            })();
+            (job, result)
+        });
+
+        let now_ns = current_time_ns();
+        let mut upserts = Vec::with_capacity(batch_len);
+        let mut audit_details: Vec<(String, String, String)> = Vec::with_capacity(batch_len);
+        let mut conflict_paths: Vec<String> = Vec::new();
+
+        for (job, res) in outcomes {
+            match res {
+                Ok((di, size)) => {
+                    let tracked = self.drive_item_to_tracked(
+                        &di,
+                        &job.path,
+                        job.placeholder,
+                        false,
+                        Some(now_ns),
+                    );
+                    audit_details.push((
+                        job.path,
+                        di.id,
+                        format!("uploaded {size} bytes via concurrent simple PUT"),
+                    ));
+                    upserts.push(tracked);
+                }
+                Err(CoreError::PreconditionFailed { .. }) => {
+                    conflict_paths.push(job.path);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        if !upserts.is_empty() {
+            let audit_refs: Vec<(&str, Option<&str>, Option<&str>, &str)> = audit_details
+                .iter()
+                .map(|(p, id, det)| {
+                    (
+                        "upload_simple_concurrent",
+                        Some(p.as_str()),
+                        Some(id.as_str()),
+                        det.as_str(),
+                    )
+                })
+                .collect();
+            self.db
+                .commit_sync_batch(&upserts, &[], None, &audit_refs)?;
+        }
+
+        for path in conflict_paths {
+            self.resolve_412_conflict(
+                &path,
+                known_paths,
+                host_name,
+                chunks_uploaded,
+                uploads_resumed,
+            )?;
+            *conflicts_412_resolved += 1;
+        }
+
+        *concurrent_transfers += batch_len;
+        Ok(Some(batch_len))
     }
 
     fn evict_deselected_local_items(&mut self, sync_list: &SyncList) -> Result<usize, CoreError> {
@@ -431,7 +902,6 @@ impl DiskSyncClient {
             evicted += 1;
         }
 
-        // Remove empty deselected directories deepest-first.
         deselected_dirs.sort_by(|a, b| {
             b.path
                 .matches('/')
@@ -455,7 +925,6 @@ impl DiskSyncClient {
             evicted += 1;
         }
 
-        // Also prune any empty parent directories left behind on disk if they are not included.
         self.prune_empty_deselected_dirs(&self.config.root_dir.clone(), sync_list)?;
 
         Ok(evicted)
@@ -495,9 +964,10 @@ impl DiskSyncClient {
         Ok(())
     }
 
-    /// Transitions a cleanly synced `Hydrated` file to `Dehydrated` (Files On-Demand cloud-only placeholder).
+    /// Transitions a cleanly synced `Hydrated` file to `CloudOnly` (`Dehydrated`) placeholder.
     ///
-    /// Refuses if the file is `Pinned` or has unsynced local edits.
+    /// **Zero Data Loss Invariant:** Refuses if the file is `AlwaysKeep` (`Pinned`), has a pending
+    /// upload session, or has unsynced local modifications (QuickXorHash mismatch vs synced state).
     pub fn dehydrate_file(&mut self, rel_path: &str) -> Result<(), CoreError> {
         let Some(item) = self.db.get_item_by_path(rel_path)? else {
             return Err(CoreError::PlaceholderState {
@@ -511,14 +981,20 @@ impl DiskSyncClient {
                 reason: "cannot dehydrate a directory".into(),
             });
         }
-        if item.placeholder_state == PlaceholderState::Pinned {
+        if item.placeholder_state.is_always_keep() {
             return Err(CoreError::PlaceholderState {
                 path: rel_path.to_string(),
-                reason: "cannot dehydrate a pinned file; unpin first".into(),
+                reason: "cannot dehydrate a pinned (AlwaysKeep) file; unpin first".into(),
             });
         }
-        if item.placeholder_state == PlaceholderState::Dehydrated {
+        if item.placeholder_state.is_cloud_only() {
             return Ok(());
+        }
+        if self.db.get_pending_upload(rel_path)?.is_some() {
+            return Err(CoreError::PlaceholderState {
+                path: rel_path.to_string(),
+                reason: "cannot dehydrate file with an active pending upload".into(),
+            });
         }
 
         let local_path = resolve_confined_path(&self.config.root_dir, rel_path)?;
@@ -543,7 +1019,7 @@ impl DiskSyncClient {
         }
 
         self.db
-            .set_placeholder_state(rel_path, PlaceholderState::Dehydrated)?;
+            .set_placeholder_state(rel_path, PlaceholderState::CLOUD_ONLY)?;
         self.db.append_audit(
             "dehydrate",
             Some(rel_path),
@@ -553,8 +1029,121 @@ impl DiskSyncClient {
         Ok(())
     }
 
-    /// Hydrates a tracked file from Microsoft Graph onto disk with streaming QuickXorHash verification.
+    /// Safe LRU dehydration reducing local hydrated cache footprint to at most `max_cache_bytes`.
+    ///
+    /// Evicts clean `Hydrated` files in strict deterministic LRU order (`last_accessed_ns ASC`,
+    /// tie-broken by `path ASC`), while **GUARANTEEING**:
+    /// - Locally dirty/unsynced files (hash mismatch or pending upload) are NEVER dehydrated.
+    /// - `AlwaysKeep` (`Pinned`) files are NEVER dehydrated.
+    pub fn dehydrate_lru(&mut self, max_cache_bytes: u64) -> Result<DehydrationReport, CoreError> {
+        let tracked = self.db.list_items()?;
+        let mut bytes_before = 0u64;
+        let mut skipped_pinned_paths = Vec::new();
+        let mut skipped_dirty_paths = Vec::new();
+        let mut candidates: Vec<(i64, String, u64, TrackedItem)> = Vec::new();
+
+        for item in tracked {
+            if item.is_dir || item.placeholder_state.is_cloud_only() {
+                continue;
+            }
+            let Ok(local_path) = resolve_confined_path(&self.config.root_dir, &item.path) else {
+                continue;
+            };
+            let Ok(meta) = fs::symlink_metadata(&local_path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let disk_len = meta.len();
+            bytes_before = bytes_before.saturating_add(disk_len);
+
+            if item.placeholder_state.is_always_keep() {
+                skipped_pinned_paths.push(item.path.clone());
+                continue;
+            }
+
+            let lru_key = item.last_accessed_ns.or(item.mtime_ns).unwrap_or(0);
+            candidates.push((lru_key, item.path.clone(), disk_len, item));
+        }
+
+        skipped_pinned_paths.sort();
+
+        // Deterministic LRU ordering: oldest access timestamp first, tie-broken lexicographically by path.
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut current_bytes = bytes_before;
+        let mut bytes_freed = 0u64;
+        let mut evicted_paths = Vec::new();
+
+        for (_lru_ns, path, disk_len, item) in candidates {
+            if current_bytes <= max_cache_bytes {
+                break;
+            }
+            let local_path = resolve_confined_path(&self.config.root_dir, &path)?;
+            let has_pending_upload = self.db.get_pending_upload(&path)?.is_some();
+            let disk_hash = quickxorhash_file(&local_path)?;
+            let is_dirty =
+                has_pending_upload || item.quickxorhash.as_deref() != Some(disk_hash.as_str());
+
+            if is_dirty {
+                skipped_dirty_paths.push(path.clone());
+                self.db.append_audit(
+                    "dehydrate_skip_dirty",
+                    Some(&path),
+                    Some(&item.item_id),
+                    "protected unsynced local file from LRU dehydration",
+                )?;
+                continue;
+            }
+
+            self.dehydrate_file(&path)?;
+            current_bytes = current_bytes.saturating_sub(disk_len);
+            bytes_freed = bytes_freed.saturating_add(disk_len);
+            evicted_paths.push(path);
+        }
+
+        skipped_dirty_paths.sort();
+
+        self.db.append_audit(
+            "dehydrate_lru_complete",
+            None,
+            None,
+            &format!(
+                "max_cache_bytes={max_cache_bytes} before={bytes_before} after={current_bytes} freed={bytes_freed} evicted={} skipped_dirty={} skipped_pinned={}",
+                evicted_paths.len(),
+                skipped_dirty_paths.len(),
+                skipped_pinned_paths.len()
+            ),
+        )?;
+
+        Ok(DehydrationReport {
+            max_cache_bytes,
+            bytes_before,
+            bytes_after: current_bytes,
+            bytes_freed,
+            evicted_paths,
+            skipped_dirty_paths,
+            skipped_pinned_paths,
+        })
+    }
+
+    /// Hydrates a tracked file from Microsoft Graph onto disk with streaming QuickXorHash verification
+    /// and atomic temp-file swap.
     pub fn hydrate_file(&mut self, rel_path: &str) -> Result<DownloadResult, CoreError> {
+        let res = self.hydrate_file_resumable(rel_path, None)?;
+        Ok(DownloadResult {
+            bytes_written: res.bytes_written,
+            quickxorhash: res.quickxorhash,
+        })
+    }
+
+    /// Hydrates a tracked file with HTTP `Range` + `If-Match` resumable download support.
+    pub fn hydrate_file_resumable(
+        &mut self,
+        rel_path: &str,
+        crash_after_bytes: Option<u64>,
+    ) -> Result<ResumableDownloadResult, CoreError> {
         let Some(mut item) = self.db.get_item_by_path(rel_path)? else {
             return Err(CoreError::PlaceholderState {
                 path: rel_path.to_string(),
@@ -569,38 +1158,80 @@ impl DiskSyncClient {
         }
 
         let local_path = resolve_confined_path(&self.config.root_dir, rel_path)?;
-        let dl = self.graph.download_item_to_file(
+        let pending_dl = self.db.get_pending_download(rel_path)?;
+        let resume_etag = pending_dl
+            .as_ref()
+            .and_then(|p| p.etag.clone())
+            .or_else(|| item.etag.clone());
+
+        let dl = match self.graph.download_item_resumable(
             &item.item_id,
             &local_path,
             item.quickxorhash.as_deref(),
-        )?;
+            resume_etag.as_deref(),
+            crash_after_bytes,
+        ) {
+            Ok(d) => d,
+            Err(CoreError::DownloadInterrupted {
+                path,
+                offset,
+                reason,
+            }) => {
+                let part = download_part_path(&local_path);
+                self.db.upsert_pending_download(&PendingDownload {
+                    local_path: rel_path.to_string(),
+                    item_id: item.item_id.clone(),
+                    etag: resume_etag,
+                    total_size: Some(item.size),
+                    bytes_downloaded: offset,
+                    expected_quickxorhash: item.quickxorhash.clone(),
+                    part_path: part.display().to_string(),
+                    updated_at_ns: current_time_ns(),
+                })?;
+                return Err(CoreError::DownloadInterrupted {
+                    path,
+                    offset,
+                    reason,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+
+        let _ = self.db.remove_pending_download(rel_path)?;
         if item.is_executable {
             apply_executable_bit(&local_path, true)?;
         }
 
-        if item.placeholder_state == PlaceholderState::Dehydrated {
+        if item.placeholder_state.is_cloud_only() {
             item.placeholder_state = PlaceholderState::Hydrated;
         }
         item.size = dl.bytes_written;
         item.quickxorhash = Some(dl.quickxorhash.clone());
+        if let Some(ref etag) = dl.etag {
+            item.etag = Some(etag.clone());
+        }
         let (mtime_ns, inode, is_exec) = read_disk_meta(&local_path);
         item.mtime_ns = mtime_ns;
         item.local_inode = inode;
         item.is_executable = item.is_executable || is_exec;
+        item.last_accessed_ns = Some(current_time_ns());
         self.db.upsert_item(&item)?;
         self.db.append_audit(
             "hydrate",
             Some(rel_path),
             Some(&item.item_id),
             &format!(
-                "hydrated {} bytes (qxh={})",
-                dl.bytes_written, dl.quickxorhash
+                "hydrated {} bytes (qxh={}, resumed_offset={}, etag_restart={})",
+                dl.bytes_written,
+                dl.quickxorhash,
+                dl.resumed_from_offset,
+                dl.restarted_due_to_etag_change
             ),
         )?;
         Ok(dl)
     }
 
-    /// Marks a tracked file as `Pinned` ("Always keep on this device"), hydrating first if needed.
+    /// Marks a tracked file as `AlwaysKeep` (`Pinned`), hydrating first if needed.
     pub fn pin_file(&mut self, rel_path: &str) -> Result<(), CoreError> {
         let Some(item) = self.db.get_item_by_path(rel_path)? else {
             return Err(CoreError::PlaceholderState {
@@ -615,21 +1246,21 @@ impl DiskSyncClient {
             });
         }
         let local_path = resolve_confined_path(&self.config.root_dir, rel_path)?;
-        if item.placeholder_state == PlaceholderState::Dehydrated || !local_path.is_file() {
+        if item.placeholder_state.is_cloud_only() || !local_path.is_file() {
             let _ = self.hydrate_file(rel_path)?;
         }
         self.db
-            .set_placeholder_state(rel_path, PlaceholderState::Pinned)?;
+            .set_placeholder_state(rel_path, PlaceholderState::ALWAYS_KEEP)?;
         self.db.append_audit(
             "pin",
             Some(rel_path),
             Some(&item.item_id),
-            "pinned item on device",
+            "pinned item on device (AlwaysKeep)",
         )?;
         Ok(())
     }
 
-    /// Unpins a `Pinned` file back to `Hydrated` (allowing future dehydration).
+    /// Unpins an `AlwaysKeep` (`Pinned`) file back to `Hydrated` (allowing future dehydration).
     pub fn unpin_file(&mut self, rel_path: &str) -> Result<(), CoreError> {
         let Some(item) = self.db.get_item_by_path(rel_path)? else {
             return Err(CoreError::PlaceholderState {
@@ -637,7 +1268,7 @@ impl DiskSyncClient {
                 reason: "item is not tracked in SQLite sync database".into(),
             });
         };
-        if item.placeholder_state == PlaceholderState::Pinned {
+        if item.placeholder_state.is_always_keep() {
             self.db
                 .set_placeholder_state(rel_path, PlaceholderState::Hydrated)?;
             self.db.append_audit(
@@ -658,16 +1289,25 @@ impl DiskSyncClient {
         known_paths: &mut BTreeSet<String>,
         host_name: &str,
         crash_after_chunks: Option<usize>,
+        crash_after_download_bytes: Option<u64>,
         chunks_uploaded: &mut usize,
         uploads_resumed: &mut usize,
+        downloads_resumed: &mut usize,
+        downloads_etag_restarted: &mut usize,
+        cloud_only_placeholders_created: &mut usize,
         conflicts_412_resolved: &mut usize,
     ) -> Result<ActionOutcome, CoreError> {
         match action {
             SyncAction::CreateLocalDir { path } => {
                 fs::create_dir_all(resolve_confined_path(&self.config.root_dir, path)?)?;
                 if let Some(di) = find_remote_item_by_path(remote_acc, path) {
-                    let tracked =
-                        self.drive_item_to_tracked(di, path, PlaceholderState::Hydrated, false);
+                    let tracked = self.drive_item_to_tracked(
+                        di,
+                        path,
+                        PlaceholderState::Hydrated,
+                        false,
+                        Some(current_time_ns()),
+                    );
                     self.db.upsert_item(&tracked)?;
                     self.db.append_audit(
                         "create_local_dir",
@@ -679,8 +1319,13 @@ impl DiskSyncClient {
             }
             SyncAction::CreateRemoteDir { path } => {
                 let di = self.graph.create_folder(path)?;
-                let tracked =
-                    self.drive_item_to_tracked(&di, path, PlaceholderState::Hydrated, false);
+                let tracked = self.drive_item_to_tracked(
+                    &di,
+                    path,
+                    PlaceholderState::Hydrated,
+                    false,
+                    Some(current_time_ns()),
+                );
                 self.db.upsert_item(&tracked)?;
                 self.db.append_audit(
                     "create_remote_dir",
@@ -703,21 +1348,26 @@ impl DiskSyncClient {
                         let state = existing_tracked
                             .as_ref()
                             .map(|t| {
-                                if t.placeholder_state == PlaceholderState::Pinned {
-                                    PlaceholderState::Pinned
+                                if t.placeholder_state.is_always_keep() {
+                                    PlaceholderState::ALWAYS_KEEP
                                 } else {
                                     PlaceholderState::Hydrated
                                 }
                             })
                             .unwrap_or(PlaceholderState::Hydrated);
-                        let tracked = self.drive_item_to_tracked(&di, path, state, false);
+                        let tracked = self.drive_item_to_tracked(
+                            &di,
+                            path,
+                            state,
+                            false,
+                            Some(current_time_ns()),
+                        );
                         self.db.upsert_item(&tracked)?;
                     }
                     Ok(UploadOutcome::CrashedMidUpload) => {
                         return Ok(ActionOutcome::Crashed);
                     }
                     Err(CoreError::PreconditionFailed { .. }) => {
-                        // HTTP 412 optimistic concurrency conflict: preserve BOTH local & remote versions!
                         self.resolve_412_conflict(
                             path,
                             known_paths,
@@ -751,15 +1401,15 @@ impl DiskSyncClient {
                 let prev_exec = existing.as_ref().is_some_and(|t| t.is_executable);
                 if existing
                     .as_ref()
-                    .is_some_and(|t| t.placeholder_state == PlaceholderState::Dehydrated)
+                    .is_some_and(|t| t.placeholder_state.is_cloud_only())
                 {
-                    // Keep cloud-only placeholder dehydrated; refresh metadata in SQLite only.
                     if let Some(di) = remote_di {
                         let tracked = self.drive_item_to_tracked(
                             di,
                             path,
-                            PlaceholderState::Dehydrated,
+                            PlaceholderState::CLOUD_ONLY,
                             prev_exec,
+                            existing.as_ref().and_then(|r| r.last_accessed_ns),
                         );
                         self.db.upsert_item(&tracked)?;
                         self.db.append_audit(
@@ -769,18 +1419,76 @@ impl DiskSyncClient {
                             "updated dehydrated placeholder metadata from remote",
                         )?;
                     }
+                } else if existing.is_none() && self.config.files_on_demand {
+                    // Files On-Demand cloud-only mode: materialize metadata placeholder in SQLite
+                    // without downloading bytes until `hydrate_file` is requested!
+                    if let Some(di) = remote_di {
+                        let tracked = self.drive_item_to_tracked(
+                            di,
+                            path,
+                            PlaceholderState::CLOUD_ONLY,
+                            false,
+                            None,
+                        );
+                        self.db.upsert_item(&tracked)?;
+                        self.db.append_audit(
+                            "placeholder_cloud_only_create",
+                            Some(path),
+                            Some(&resolved_id),
+                            "created Files On-Demand CloudOnly placeholder (0 bytes on disk)",
+                        )?;
+                        *cloud_only_placeholders_created += 1;
+                    }
                 } else {
                     let local_path = resolve_confined_path(&self.config.root_dir, path)?;
+                    let pending_dl = self.db.get_pending_download(path)?;
+                    let resume_etag = pending_dl
+                        .as_ref()
+                        .and_then(|p| p.etag.clone())
+                        .or_else(|| remote_di.and_then(|d| d.etag.clone()));
                     let expected_qxh = if hash.is_empty() {
-                        None
+                        remote_di.and_then(|d| d.quick_xor_hash())
                     } else {
                         Some(hash.as_str())
                     };
-                    let dl = self.graph.download_item_to_file(
+                    let dl = match self.graph.download_item_resumable(
                         &resolved_id,
                         &local_path,
                         expected_qxh,
-                    )?;
+                        resume_etag.as_deref(),
+                        crash_after_download_bytes,
+                    ) {
+                        Ok(d) => d,
+                        Err(CoreError::DownloadInterrupted { offset, .. }) => {
+                            let part = download_part_path(&local_path);
+                            self.db.upsert_pending_download(&PendingDownload {
+                                local_path: path.clone(),
+                                item_id: resolved_id.clone(),
+                                etag: resume_etag,
+                                total_size: remote_di.and_then(|d| d.size),
+                                bytes_downloaded: offset,
+                                expected_quickxorhash: expected_qxh.map(String::from),
+                                part_path: part.display().to_string(),
+                                updated_at_ns: current_time_ns(),
+                            })?;
+                            self.db.append_audit(
+                                "download_interrupted",
+                                Some(path),
+                                Some(&resolved_id),
+                                &format!("download interrupted at offset {offset}; .part kept for Range resume"),
+                            )?;
+                            return Ok(ActionOutcome::Crashed);
+                        }
+                        Err(e) => return Err(e),
+                    };
+
+                    let _ = self.db.remove_pending_download(path)?;
+                    if dl.resumed_from_offset > 0 {
+                        *downloads_resumed += 1;
+                    }
+                    if dl.restarted_due_to_etag_change {
+                        *downloads_etag_restarted += 1;
+                    }
                     if prev_exec {
                         apply_executable_bit(&local_path, true)?;
                     }
@@ -788,15 +1496,30 @@ impl DiskSyncClient {
                         .as_ref()
                         .map(|t| t.placeholder_state)
                         .unwrap_or(PlaceholderState::Hydrated);
+                    let now_ns = current_time_ns();
                     let tracked = if let Some(di) = remote_di {
-                        self.drive_item_to_tracked(di, path, placeholder, prev_exec)
+                        let mut t = self.drive_item_to_tracked(
+                            di,
+                            path,
+                            placeholder,
+                            prev_exec,
+                            Some(now_ns),
+                        );
+                        if dl.restarted_due_to_etag_change {
+                            if let Some(fresh_etag) = dl.etag.clone() {
+                                t.etag = Some(fresh_etag);
+                            }
+                            t.quickxorhash = Some(dl.quickxorhash.clone());
+                            t.size = dl.bytes_written;
+                        }
+                        t
                     } else {
                         let (mtime_ns, inode, is_exec) = read_disk_meta(&local_path);
                         TrackedItem {
                             item_id: resolved_id.clone(),
                             path: path.clone(),
                             parent_id: None,
-                            etag: None,
+                            etag: dl.etag.clone(),
                             ctag: None,
                             quickxorhash: Some(dl.quickxorhash.clone()),
                             size: dl.bytes_written,
@@ -805,6 +1528,7 @@ impl DiskSyncClient {
                             placeholder_state: placeholder,
                             local_inode: inode,
                             is_executable: prev_exec || is_exec,
+                            last_accessed_ns: Some(now_ns),
                         }
                     };
                     self.db.upsert_item(&tracked)?;
@@ -812,7 +1536,12 @@ impl DiskSyncClient {
                         "download",
                         Some(path),
                         Some(&resolved_id),
-                        &format!("downloaded {} bytes", dl.bytes_written),
+                        &format!(
+                            "downloaded {} bytes (resumed_offset={}, etag_restart={})",
+                            dl.bytes_written,
+                            dl.resumed_from_offset,
+                            dl.restarted_due_to_etag_change
+                        ),
                     )?;
                 }
             }
@@ -823,6 +1552,7 @@ impl DiskSyncClient {
             } => {
                 let existing = self.db.get_item_by_path(from)?;
                 let prev_exec = existing.as_ref().is_some_and(|t| t.is_executable);
+                let prev_accessed = existing.as_ref().and_then(|t| t.last_accessed_ns);
                 let from_disk = resolve_confined_path(&self.config.root_dir, from)?;
                 let to_disk = resolve_confined_path(&self.config.root_dir, to)?;
                 if from_disk.exists() {
@@ -833,7 +1563,8 @@ impl DiskSyncClient {
                         .as_ref()
                         .map(|t| t.placeholder_state)
                         .unwrap_or(PlaceholderState::Hydrated);
-                    let tracked = self.drive_item_to_tracked(di, to, placeholder, prev_exec);
+                    let tracked =
+                        self.drive_item_to_tracked(di, to, placeholder, prev_exec, prev_accessed);
                     self.db.upsert_item(&tracked)?;
                 } else if let Some(mut old) = existing {
                     old.path = to.clone();
@@ -849,6 +1580,7 @@ impl DiskSyncClient {
             SyncAction::MoveLocal { from, to } => {
                 let existing = self.db.get_item_by_path(from)?;
                 let prev_exec = existing.as_ref().is_some_and(|t| t.is_executable);
+                let prev_accessed = existing.as_ref().and_then(|t| t.last_accessed_ns);
                 let from_disk = resolve_confined_path(&self.config.root_dir, from)?;
                 let to_disk = resolve_confined_path(&self.config.root_dir, to)?;
                 if from_disk.exists() {
@@ -859,7 +1591,8 @@ impl DiskSyncClient {
                         .as_ref()
                         .map(|t| t.placeholder_state)
                         .unwrap_or(PlaceholderState::Hydrated);
-                    let tracked = self.drive_item_to_tracked(di, to, placeholder, prev_exec);
+                    let tracked =
+                        self.drive_item_to_tracked(di, to, placeholder, prev_exec, prev_accessed);
                     self.db.upsert_item(&tracked)?;
                 } else if let Some(mut old) = existing {
                     old.path = to.clone();
@@ -876,6 +1609,7 @@ impl DiskSyncClient {
             } => {
                 let existing = self.db.get_item_by_path(from)?;
                 let prev_exec = existing.as_ref().is_some_and(|t| t.is_executable);
+                let prev_accessed = existing.as_ref().and_then(|t| t.last_accessed_ns);
                 let id = item_id
                     .clone()
                     .or_else(|| existing.as_ref().map(|t| t.item_id.clone()))
@@ -892,7 +1626,8 @@ impl DiskSyncClient {
                     .as_ref()
                     .map(|t| t.placeholder_state)
                     .unwrap_or(PlaceholderState::Hydrated);
-                let tracked = self.drive_item_to_tracked(&updated, to, placeholder, prev_exec);
+                let tracked =
+                    self.drive_item_to_tracked(&updated, to, placeholder, prev_exec, prev_accessed);
                 self.db.upsert_item(&tracked)?;
                 self.db.append_audit(
                     "rename_remote",
@@ -904,6 +1639,7 @@ impl DiskSyncClient {
             SyncAction::MoveRemote { from, to, item_id } => {
                 let existing = self.db.get_item_by_path(from)?;
                 let prev_exec = existing.as_ref().is_some_and(|t| t.is_executable);
+                let prev_accessed = existing.as_ref().and_then(|t| t.last_accessed_ns);
                 let id = item_id
                     .clone()
                     .or_else(|| existing.as_ref().map(|t| t.item_id.clone()))
@@ -924,7 +1660,8 @@ impl DiskSyncClient {
                     .as_ref()
                     .map(|t| t.placeholder_state)
                     .unwrap_or(PlaceholderState::Hydrated);
-                let tracked = self.drive_item_to_tracked(&updated, to, placeholder, prev_exec);
+                let tracked =
+                    self.drive_item_to_tracked(&updated, to, placeholder, prev_exec, prev_accessed);
                 self.db.upsert_item(&tracked)?;
                 self.db.append_audit(
                     "move_remote",
@@ -972,7 +1709,6 @@ impl DiskSyncClient {
                 copy_file_atomic(&src_disk, &conflict_disk)?;
                 known_paths.insert(conflict_copy_path.clone());
 
-                // Upload local conflict copy to Graph
                 let uploaded_conflict = match self.upload_file_with_resume(
                     conflict_copy_path,
                     None,
@@ -983,11 +1719,13 @@ impl DiskSyncClient {
                     UploadOutcome::Completed(di) => di,
                     UploadOutcome::CrashedMidUpload => return Ok(ActionOutcome::Crashed),
                 };
+                let now_ns = current_time_ns();
                 let tracked_conflict = self.drive_item_to_tracked(
                     &uploaded_conflict,
                     conflict_copy_path,
                     PlaceholderState::Hydrated,
                     false,
+                    Some(now_ns),
                 );
                 self.db.upsert_item(&tracked_conflict)?;
 
@@ -997,7 +1735,6 @@ impl DiskSyncClient {
                     }
                 }
 
-                // Download authoritative remote version to `path`
                 let remote_di = find_remote_item_by_path(remote_acc, path)
                     .cloned()
                     .map_or_else(|| self.graph.get_item_by_path(path), Ok)?;
@@ -1010,8 +1747,13 @@ impl DiskSyncClient {
                 let _ = self
                     .graph
                     .download_item_to_file(&remote_di.id, &dst_disk, expected)?;
-                let tracked_remote =
-                    self.drive_item_to_tracked(&remote_di, path, PlaceholderState::Hydrated, false);
+                let tracked_remote = self.drive_item_to_tracked(
+                    &remote_di,
+                    path,
+                    PlaceholderState::Hydrated,
+                    false,
+                    Some(now_ns),
+                );
                 self.db.upsert_item(&tracked_remote)?;
                 self.db.append_audit(
                     "conflict_edit_edit",
@@ -1041,6 +1783,7 @@ impl DiskSyncClient {
                         path,
                         PlaceholderState::Hydrated,
                         false,
+                        Some(current_time_ns()),
                     );
                     self.db.upsert_item(&tracked)?;
                     self.db.append_audit(
@@ -1068,6 +1811,7 @@ impl DiskSyncClient {
                         path,
                         PlaceholderState::Hydrated,
                         false,
+                        Some(current_time_ns()),
                     );
                     self.db.upsert_item(&tracked)?;
                     self.db.append_audit(
@@ -1100,8 +1844,8 @@ impl DiskSyncClient {
         let src_disk = resolve_confined_path(&self.config.root_dir, path)?;
         let conflict_disk = resolve_confined_path(&self.config.root_dir, &conflict_copy)?;
         copy_file_atomic(&src_disk, &conflict_disk)?;
+        let now_ns = current_time_ns();
 
-        // Upload preserved local copy to conflict path
         if let UploadOutcome::Completed(conflict_di) = self.upload_file_with_resume(
             &conflict_copy,
             None,
@@ -1114,19 +1858,24 @@ impl DiskSyncClient {
                 &conflict_copy,
                 PlaceholderState::Hydrated,
                 false,
+                Some(now_ns),
             );
             self.db.upsert_item(&tracked_conflict)?;
         }
 
-        // Download latest authoritative remote version
         let remote_di = self.graph.get_item_by_path(path)?;
         let _ = self.graph.download_item_to_file(
             &remote_di.id,
             &src_disk,
             remote_di.quick_xor_hash(),
         )?;
-        let tracked_remote =
-            self.drive_item_to_tracked(&remote_di, path, PlaceholderState::Hydrated, false);
+        let tracked_remote = self.drive_item_to_tracked(
+            &remote_di,
+            path,
+            PlaceholderState::Hydrated,
+            false,
+            Some(now_ns),
+        );
         self.db.upsert_item(&tracked_remote)?;
         self.db.append_audit(
             "conflict_412",
@@ -1183,7 +1932,6 @@ impl DiskSyncClient {
             return Ok(UploadOutcome::Completed(Box::new(item)));
         }
 
-        // Chunked resumable upload session backed by SQLite `pending_uploads`.
         let chunk_size = self.graph.config().upload_chunk_size;
         let mut state: Option<UploadSessionState> = None;
 
@@ -1219,7 +1967,6 @@ impl DiskSyncClient {
                     Err(e) => return Err(e),
                 }
             } else {
-                // Local file changed since previous incomplete upload; discard old session.
                 let _ = self.graph.cancel_upload_session(&pending.upload_url);
                 let _ = self.db.remove_pending_upload(rel_path)?;
             }
@@ -1334,6 +2081,7 @@ impl DiskSyncClient {
         rel_path: &str,
         placeholder_state: PlaceholderState,
         preserve_exec: bool,
+        last_accessed_ns: Option<i64>,
     ) -> TrackedItem {
         let (mtime_ns, local_inode, disk_exec) =
             match resolve_confined_path(&self.config.root_dir, rel_path) {
@@ -1354,8 +2102,119 @@ impl DiskSyncClient {
             placeholder_state,
             local_inode,
             is_executable: !is_dir && (disk_exec || preserve_exec),
+            last_accessed_ns: last_accessed_ns.or(mtime_ns),
         }
     }
+}
+
+/// Manages multiple isolated OneDrive and SharePoint document libraries sharing a single
+/// SQLite WAL database, a single OAuth2 `TokenManager`, and optional shared bandwidth caps.
+pub struct MultiDriveManager {
+    db_path: PathBuf,
+    token_manager: Arc<TokenManager>,
+    upload_limiter: Option<Arc<RateLimiter>>,
+    download_limiter: Option<Arc<RateLimiter>>,
+    drives: BTreeMap<String, DiskSyncClient>,
+}
+
+impl MultiDriveManager {
+    /// Creates a new `MultiDriveManager` backed by a single SQLite WAL file at `db_path`.
+    #[must_use]
+    pub fn new(
+        db_path: impl Into<PathBuf>,
+        token_manager: Arc<TokenManager>,
+        max_upload_bps: Option<u64>,
+        max_download_bps: Option<u64>,
+    ) -> Self {
+        let upload_limiter = max_upload_bps
+            .filter(|&bps| bps > 0)
+            .map(|bps| Arc::new(RateLimiter::new(bps, None)));
+        let download_limiter = max_download_bps
+            .filter(|&bps| bps > 0)
+            .map(|bps| Arc::new(RateLimiter::new(bps, None)));
+        Self {
+            db_path: db_path.into(),
+            token_manager,
+            upload_limiter,
+            download_limiter,
+            drives: BTreeMap::new(),
+        }
+    }
+
+    /// Registers a drive (personal OneDrive or SharePoint document library) and opens its
+    /// isolated `DiskSyncClient` inside the shared SQLite WAL database.
+    pub fn add_drive(&mut self, mut config: DiskSyncConfig) -> Result<String, CoreError> {
+        config.db_path = self.db_path.clone();
+        let client = DiskSyncClient::open_with_shared(
+            config,
+            Arc::clone(&self.token_manager),
+            self.upload_limiter.clone(),
+            self.download_limiter.clone(),
+        )?;
+        let drive_id = client.drive_id().to_string();
+        self.drives.insert(drive_id.clone(), client);
+        Ok(drive_id)
+    }
+
+    /// Returns the deterministic sorted list of registered drive IDs.
+    #[must_use]
+    pub fn drive_ids(&self) -> Vec<String> {
+        self.drives.keys().cloned().collect()
+    }
+
+    /// Returns an immutable handle to a managed drive client.
+    #[must_use]
+    pub fn drive(&self, drive_id: &str) -> Option<&DiskSyncClient> {
+        self.drives.get(drive_id)
+    }
+
+    /// Returns a mutable handle to a managed drive client.
+    pub fn drive_mut(&mut self, drive_id: &str) -> Option<&mut DiskSyncClient> {
+        self.drives.get_mut(drive_id)
+    }
+
+    /// Runs `sync_once` for a single managed drive.
+    pub fn sync_drive(&mut self, drive_id: &str) -> Result<DiskSyncReport, CoreError> {
+        let Some(client) = self.drives.get_mut(drive_id) else {
+            return Err(CoreError::DriveNotFound {
+                drive_id: drive_id.to_string(),
+            });
+        };
+        client.sync_once()
+    }
+
+    /// Deterministically syncs every registered drive in `drive_id ASC` order.
+    pub fn sync_all(&mut self) -> Result<BTreeMap<String, DiskSyncReport>, CoreError> {
+        let mut reports = BTreeMap::new();
+        for (drive_id, client) in &mut self.drives {
+            let report = client.sync_once()?;
+            reports.insert(drive_id.clone(), report);
+        }
+        Ok(reports)
+    }
+
+    /// Returns the shared OAuth2 `TokenManager`.
+    #[must_use]
+    pub fn token_manager(&self) -> &Arc<TokenManager> {
+        &self.token_manager
+    }
+}
+
+fn register_config_drive(
+    db: &mut SyncDb,
+    config: &DiskSyncConfig,
+    drive_id: &str,
+) -> Result<(), CoreError> {
+    db.register_drive(&DriveRecord {
+        drive_id: drive_id.to_string(),
+        site_id: config.graph_config.drive_target.site_id().map(String::from),
+        display_name: drive_id.to_string(),
+        local_root: config.root_dir.display().to_string(),
+        delta_link: None,
+        sync_list_fingerprint: None,
+        files_on_demand: config.files_on_demand,
+        created_at_ns: current_time_ns(),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

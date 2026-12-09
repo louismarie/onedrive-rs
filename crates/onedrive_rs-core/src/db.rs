@@ -1,3 +1,4 @@
+use crate::auth::redact_secrets;
 use crate::sync_engine::{EntryKind, SyncEntry, TreeSnapshot};
 use crate::CoreError;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -9,8 +10,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Default filename of the persistent SQLite WAL sync database inside a sync root.
 pub const STATE_DB_FILENAME: &str = ".onedrive-rs-state.db";
 
-/// Current SQLite schema version.
-pub const DB_SCHEMA_VERSION: u32 = 2;
+/// Default drive identifier for personal OneDrive (`/me/drive`) in the multi-drive SQLite schema.
+pub const DEFAULT_DRIVE_ID: &str = "me";
+
+/// Current SQLite schema version (v3 adds multi-drive isolation, SharePoint site drives,
+/// LRU `last_accessed_ns`, and resumable `pending_downloads`).
+pub const DB_SCHEMA_VERSION: u32 = 3;
 
 /// Files On-Demand placeholder hydration state persisted per tracked item.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -19,14 +24,22 @@ pub enum PlaceholderState {
     /// Full file content is present on disk and kept in sync.
     #[default]
     Hydrated,
-    /// Metadata-only cloud placeholder: content is stored remotely and hydrated on demand.
+    /// Cloud-only placeholder (`CloudOnly`): content is stored remotely and hydrated on demand.
     /// Must never be misinterpreted as a local deletion.
+    #[serde(alias = "cloud_only", alias = "CloudOnly")]
     Dehydrated,
-    /// Always keep full content on this device; refuses dehydration until unpinned.
+    /// Always keep full content on this device (`AlwaysKeep`); refuses dehydration until unpinned.
+    #[serde(alias = "always_keep", alias = "AlwaysKeep")]
     Pinned,
 }
 
 impl PlaceholderState {
+    /// Alias for cloud-only placeholder state (`Dehydrated`).
+    pub const CLOUD_ONLY: Self = Self::Dehydrated;
+
+    /// Alias for always-keep-on-device pinned state (`Pinned`).
+    pub const ALWAYS_KEEP: Self = Self::Pinned;
+
     /// Canonical string representation stored in SQLite.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -37,17 +50,57 @@ impl PlaceholderState {
         }
     }
 
-    /// Parses a stored SQLite string into a `PlaceholderState`.
+    /// Human-readable Files On-Demand state label (`CloudOnly`, `Hydrated`, `AlwaysKeep`).
+    #[must_use]
+    pub const fn canonical_label(self) -> &'static str {
+        match self {
+            Self::Hydrated => "Hydrated",
+            Self::Dehydrated => "CloudOnly",
+            Self::Pinned => "AlwaysKeep",
+        }
+    }
+
+    /// Returns `true` if this item is currently a cloud-only placeholder.
+    #[must_use]
+    pub const fn is_cloud_only(self) -> bool {
+        matches!(self, Self::Dehydrated)
+    }
+
+    /// Returns `true` if this item is pinned (`AlwaysKeep`) and must never be dehydrated.
+    #[must_use]
+    pub const fn is_always_keep(self) -> bool {
+        matches!(self, Self::Pinned)
+    }
+
+    /// Parses a stored SQLite or CLI string into a `PlaceholderState`.
     pub fn parse(raw: &str) -> Result<Self, CoreError> {
-        match raw {
-            "hydrated" => Ok(Self::Hydrated),
-            "dehydrated" => Ok(Self::Dehydrated),
-            "pinned" => Ok(Self::Pinned),
+        match raw.trim() {
+            "hydrated" | "Hydrated" => Ok(Self::Hydrated),
+            "dehydrated" | "Dehydrated" | "cloud_only" | "CloudOnly" => Ok(Self::Dehydrated),
+            "pinned" | "Pinned" | "always_keep" | "AlwaysKeep" => Ok(Self::Pinned),
             other => Err(CoreError::JournalCorrupt(format!(
                 "invalid placeholder_state '{other}' in SQLite sync DB"
             ))),
         }
     }
+}
+
+/// Registered OneDrive or SharePoint document library tracked in the shared SQLite WAL database.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DriveRecord {
+    pub drive_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_id: Option<String>,
+    pub display_name: String,
+    pub local_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_list_fingerprint: Option<String>,
+    #[serde(default)]
+    pub files_on_demand: bool,
+    #[serde(default)]
+    pub created_at_ns: i64,
 }
 
 /// Persistent row representing a tracked file or directory in the SQLite sync DB.
@@ -72,6 +125,8 @@ pub struct TrackedItem {
     pub local_inode: Option<u64>,
     #[serde(default)]
     pub is_executable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_accessed_ns: Option<i64>,
 }
 
 impl TrackedItem {
@@ -111,7 +166,23 @@ pub struct PendingUpload {
     pub updated_at_ns: i64,
 }
 
-/// Persistent row in the crash-safe sync audit log.
+/// Persistent row representing an in-progress resumable HTTP `Range` `.part` download.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingDownload {
+    pub local_path: String,
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_size: Option<u64>,
+    pub bytes_downloaded: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_quickxorhash: Option<String>,
+    pub part_path: String,
+    pub updated_at_ns: i64,
+}
+
+/// Persistent row in the crash-safe sync audit log (all details are secret-redacted on write).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditLogEntry {
     pub id: i64,
@@ -124,32 +195,77 @@ pub struct AuditLogEntry {
     pub detail: String,
 }
 
-/// Persistent transactional SQLite WAL database backing `onedrive-rs` sync state.
+/// Persistent transactional SQLite WAL database backing single- or multi-drive `onedrive-rs` sync state.
 #[derive(Debug)]
 pub struct SyncDb {
     conn: Connection,
+    active_drive_id: String,
 }
 
 impl SyncDb {
-    /// Opens (or creates) a persistent SQLite WAL database at `path`.
+    /// Opens (or creates) a persistent SQLite WAL database at `path` scoped to the default personal drive (`"me"`).
     pub fn open(path: &Path) -> Result<Self, CoreError> {
+        Self::open_for_drive(path, DEFAULT_DRIVE_ID)
+    }
+
+    /// Opens (or creates) a persistent SQLite WAL database at `path` scoped to `drive_id`.
+    pub fn open_for_drive(path: &Path, drive_id: &str) -> Result<Self, CoreError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
             }
         }
         let conn = Connection::open(path)?;
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            active_drive_id: normalize_drive_id(drive_id),
+        };
         db.configure_and_migrate(true)?;
+        db.ensure_drive_row(&db.active_drive_id)?;
         Ok(db)
     }
 
-    /// Opens an in-memory SQLite database (primarily for tests & deterministic simulations).
+    /// Opens an in-memory SQLite database scoped to the default personal drive (`"me"`).
     pub fn open_in_memory() -> Result<Self, CoreError> {
+        Self::open_in_memory_for_drive(DEFAULT_DRIVE_ID)
+    }
+
+    /// Opens an in-memory SQLite database scoped to `drive_id`.
+    pub fn open_in_memory_for_drive(drive_id: &str) -> Result<Self, CoreError> {
         let conn = Connection::open_in_memory()?;
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            active_drive_id: normalize_drive_id(drive_id),
+        };
         db.configure_and_migrate(false)?;
+        db.ensure_drive_row(&db.active_drive_id)?;
         Ok(db)
+    }
+
+    /// Returns the active drive identifier currently scoped on this `SyncDb` handle.
+    #[must_use]
+    pub fn active_drive_id(&self) -> &str {
+        &self.active_drive_id
+    }
+
+    /// Switches the active drive scope on this `SyncDb` handle, ensuring its `drives` row exists.
+    pub fn set_active_drive(&mut self, drive_id: &str) -> Result<(), CoreError> {
+        let norm = normalize_drive_id(drive_id);
+        self.ensure_drive_row(&norm)?;
+        self.active_drive_id = norm;
+        Ok(())
+    }
+
+    fn ensure_drive_row(&self, drive_id: &str) -> Result<(), CoreError> {
+        let now_ns = current_time_ns();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO drives (
+                drive_id, site_id, display_name, local_root, delta_link,
+                sync_list_fingerprint, files_on_demand, created_at_ns
+             ) VALUES (?1, NULL, ?1, '', NULL, NULL, 0, ?2)",
+            params![drive_id, now_ns],
+        )?;
+        Ok(())
     }
 
     fn configure_and_migrate(&self, enable_wal: bool) -> Result<(), CoreError> {
@@ -162,6 +278,7 @@ impl SyncDb {
             self.conn.pragma_update(None, "synchronous", "FULL")?;
         }
 
+        // Create baseline tables if this is a brand-new database.
         self.conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS sync_meta (
@@ -169,66 +286,36 @@ impl SyncDb {
                 value TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS tracked_items (
-                item_id           TEXT PRIMARY KEY,
-                path              TEXT NOT NULL UNIQUE,
-                parent_id         TEXT,
-                etag              TEXT,
-                ctag              TEXT,
-                quickxorhash      TEXT,
-                size              INTEGER NOT NULL DEFAULT 0,
-                mtime_ns          INTEGER,
-                is_dir            INTEGER NOT NULL DEFAULT 0,
-                placeholder_state TEXT NOT NULL DEFAULT 'hydrated',
-                local_inode       INTEGER,
-                is_executable     INTEGER NOT NULL DEFAULT 0
+            CREATE TABLE IF NOT EXISTS drives (
+                drive_id              TEXT PRIMARY KEY,
+                site_id               TEXT,
+                display_name          TEXT NOT NULL DEFAULT '',
+                local_root            TEXT NOT NULL DEFAULT '',
+                delta_link            TEXT,
+                sync_list_fingerprint TEXT,
+                files_on_demand       INTEGER NOT NULL DEFAULT 0,
+                created_at_ns         INTEGER NOT NULL DEFAULT 0
             );
 
-            CREATE INDEX IF NOT EXISTS idx_tracked_items_path ON tracked_items(path);
-            CREATE INDEX IF NOT EXISTS idx_tracked_items_parent ON tracked_items(parent_id);
-
-            CREATE TABLE IF NOT EXISTS pending_uploads (
-                local_path           TEXT PRIMARY KEY,
-                upload_url           TEXT NOT NULL,
-                total_size           INTEGER NOT NULL,
-                next_offset          INTEGER NOT NULL,
-                chunk_size           INTEGER NOT NULL,
-                quickxorhash         TEXT NOT NULL,
-                expiration_date_time TEXT NOT NULL,
-                created_at_ns        INTEGER NOT NULL,
-                updated_at_ns        INTEGER NOT NULL
+            CREATE TABLE IF NOT EXISTS pending_downloads (
+                drive_id         TEXT NOT NULL DEFAULT 'me',
+                local_path       TEXT NOT NULL,
+                item_id          TEXT NOT NULL,
+                etag             TEXT,
+                total_size       INTEGER,
+                bytes_downloaded INTEGER NOT NULL DEFAULT 0,
+                expected_qxh     TEXT,
+                part_path        TEXT NOT NULL,
+                updated_at_ns    INTEGER NOT NULL,
+                PRIMARY KEY (drive_id, local_path)
             );
-
-            CREATE TABLE IF NOT EXISTS sync_audit_log (
-                id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp_ns INTEGER NOT NULL,
-                event_kind   TEXT NOT NULL,
-                path         TEXT,
-                item_id      TEXT,
-                detail       TEXT NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_sync_audit_log_path ON sync_audit_log(path);
             ",
         )?;
 
-        // Non-destructive migration for v1 databases missing `is_executable`.
-        let mut has_exec_col = false;
-        {
-            let mut stmt = self.conn.prepare("PRAGMA table_info(tracked_items)")?;
-            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            for col in cols {
-                if col? == "is_executable" {
-                    has_exec_col = true;
-                }
-            }
-        }
-        if !has_exec_col {
-            self.conn.execute(
-                "ALTER TABLE tracked_items ADD COLUMN is_executable INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
+        self.migrate_tracked_items_v3()?;
+        self.migrate_pending_uploads_v3()?;
+        self.migrate_audit_log_v3()?;
+        self.migrate_legacy_meta_to_default_drive()?;
 
         self.conn.execute(
             "INSERT INTO sync_meta (key, value) VALUES ('schema_version', ?1)
@@ -238,12 +325,319 @@ impl SyncDb {
         Ok(())
     }
 
+    fn migrate_tracked_items_v3(&self) -> Result<(), CoreError> {
+        let cols = table_columns(&self.conn, "tracked_items")?;
+        if cols.is_empty() {
+            self.conn.execute_batch(
+                "
+                CREATE TABLE tracked_items (
+                    drive_id          TEXT NOT NULL DEFAULT 'me',
+                    item_id           TEXT NOT NULL,
+                    path              TEXT NOT NULL,
+                    parent_id         TEXT,
+                    etag              TEXT,
+                    ctag              TEXT,
+                    quickxorhash      TEXT,
+                    size              INTEGER NOT NULL DEFAULT 0,
+                    mtime_ns          INTEGER,
+                    is_dir            INTEGER NOT NULL DEFAULT 0,
+                    placeholder_state TEXT NOT NULL DEFAULT 'hydrated',
+                    local_inode       INTEGER,
+                    is_executable     INTEGER NOT NULL DEFAULT 0,
+                    last_accessed_ns  INTEGER,
+                    PRIMARY KEY (drive_id, item_id),
+                    UNIQUE (drive_id, path)
+                );
+                CREATE INDEX IF NOT EXISTS idx_tracked_items_drive_path
+                    ON tracked_items(drive_id, path);
+                CREATE INDEX IF NOT EXISTS idx_tracked_items_drive_parent
+                    ON tracked_items(drive_id, parent_id);
+                ",
+            )?;
+            return Ok(());
+        }
+
+        let has_drive_id = cols.iter().any(|c| c == "drive_id");
+        let has_exec = cols.iter().any(|c| c == "is_executable");
+        let has_accessed = cols.iter().any(|c| c == "last_accessed_ns");
+
+        if !has_drive_id {
+            // Non-destructive v1/v2 -> v3 table rebuild preserving all existing rows under drive 'me'.
+            let exec_expr = if has_exec { "is_executable" } else { "0" };
+            let accessed_expr = if has_accessed {
+                "last_accessed_ns"
+            } else {
+                "mtime_ns"
+            };
+            let sql = format!(
+                "
+                BEGIN IMMEDIATE;
+                ALTER TABLE tracked_items RENAME TO tracked_items_legacy_v2;
+                CREATE TABLE tracked_items (
+                    drive_id          TEXT NOT NULL DEFAULT 'me',
+                    item_id           TEXT NOT NULL,
+                    path              TEXT NOT NULL,
+                    parent_id         TEXT,
+                    etag              TEXT,
+                    ctag              TEXT,
+                    quickxorhash      TEXT,
+                    size              INTEGER NOT NULL DEFAULT 0,
+                    mtime_ns          INTEGER,
+                    is_dir            INTEGER NOT NULL DEFAULT 0,
+                    placeholder_state TEXT NOT NULL DEFAULT 'hydrated',
+                    local_inode       INTEGER,
+                    is_executable     INTEGER NOT NULL DEFAULT 0,
+                    last_accessed_ns  INTEGER,
+                    PRIMARY KEY (drive_id, item_id),
+                    UNIQUE (drive_id, path)
+                );
+                INSERT INTO tracked_items (
+                    drive_id, item_id, path, parent_id, etag, ctag, quickxorhash, size,
+                    mtime_ns, is_dir, placeholder_state, local_inode, is_executable, last_accessed_ns
+                )
+                SELECT
+                    'me', item_id, path, parent_id, etag, ctag, quickxorhash, size,
+                    mtime_ns, is_dir, placeholder_state, local_inode, {exec_expr}, {accessed_expr}
+                FROM tracked_items_legacy_v2;
+                DROP TABLE tracked_items_legacy_v2;
+                CREATE INDEX IF NOT EXISTS idx_tracked_items_drive_path
+                    ON tracked_items(drive_id, path);
+                CREATE INDEX IF NOT EXISTS idx_tracked_items_drive_parent
+                    ON tracked_items(drive_id, parent_id);
+                COMMIT;
+                "
+            );
+            self.conn.execute_batch(&sql)?;
+        } else {
+            if !has_exec {
+                self.conn.execute(
+                    "ALTER TABLE tracked_items ADD COLUMN is_executable INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+            if !has_accessed {
+                self.conn.execute(
+                    "ALTER TABLE tracked_items ADD COLUMN last_accessed_ns INTEGER",
+                    [],
+                )?;
+            }
+            self.conn.execute_batch(
+                "
+                CREATE INDEX IF NOT EXISTS idx_tracked_items_drive_path
+                    ON tracked_items(drive_id, path);
+                CREATE INDEX IF NOT EXISTS idx_tracked_items_drive_parent
+                    ON tracked_items(drive_id, parent_id);
+                ",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn migrate_pending_uploads_v3(&self) -> Result<(), CoreError> {
+        let cols = table_columns(&self.conn, "pending_uploads")?;
+        if cols.is_empty() {
+            self.conn.execute_batch(
+                "
+                CREATE TABLE pending_uploads (
+                    drive_id             TEXT NOT NULL DEFAULT 'me',
+                    local_path           TEXT NOT NULL,
+                    upload_url           TEXT NOT NULL,
+                    total_size           INTEGER NOT NULL,
+                    next_offset          INTEGER NOT NULL,
+                    chunk_size           INTEGER NOT NULL,
+                    quickxorhash         TEXT NOT NULL,
+                    expiration_date_time TEXT NOT NULL,
+                    created_at_ns        INTEGER NOT NULL,
+                    updated_at_ns        INTEGER NOT NULL,
+                    PRIMARY KEY (drive_id, local_path)
+                );
+                ",
+            )?;
+            return Ok(());
+        }
+
+        if !cols.iter().any(|c| c == "drive_id") {
+            self.conn.execute_batch(
+                "
+                BEGIN IMMEDIATE;
+                ALTER TABLE pending_uploads RENAME TO pending_uploads_legacy_v2;
+                CREATE TABLE pending_uploads (
+                    drive_id             TEXT NOT NULL DEFAULT 'me',
+                    local_path           TEXT NOT NULL,
+                    upload_url           TEXT NOT NULL,
+                    total_size           INTEGER NOT NULL,
+                    next_offset          INTEGER NOT NULL,
+                    chunk_size           INTEGER NOT NULL,
+                    quickxorhash         TEXT NOT NULL,
+                    expiration_date_time TEXT NOT NULL,
+                    created_at_ns        INTEGER NOT NULL,
+                    updated_at_ns        INTEGER NOT NULL,
+                    PRIMARY KEY (drive_id, local_path)
+                );
+                INSERT INTO pending_uploads (
+                    drive_id, local_path, upload_url, total_size, next_offset, chunk_size,
+                    quickxorhash, expiration_date_time, created_at_ns, updated_at_ns
+                )
+                SELECT
+                    'me', local_path, upload_url, total_size, next_offset, chunk_size,
+                    quickxorhash, expiration_date_time, created_at_ns, updated_at_ns
+                FROM pending_uploads_legacy_v2;
+                DROP TABLE pending_uploads_legacy_v2;
+                COMMIT;
+                ",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn migrate_audit_log_v3(&self) -> Result<(), CoreError> {
+        let cols = table_columns(&self.conn, "sync_audit_log")?;
+        if cols.is_empty() {
+            self.conn.execute_batch(
+                "
+                CREATE TABLE sync_audit_log (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    drive_id     TEXT NOT NULL DEFAULT 'me',
+                    timestamp_ns INTEGER NOT NULL,
+                    event_kind   TEXT NOT NULL,
+                    path         TEXT,
+                    item_id      TEXT,
+                    detail       TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sync_audit_log_path
+                    ON sync_audit_log(drive_id, path);
+                ",
+            )?;
+            return Ok(());
+        }
+
+        if !cols.iter().any(|c| c == "drive_id") {
+            self.conn.execute(
+                "ALTER TABLE sync_audit_log ADD COLUMN drive_id TEXT NOT NULL DEFAULT 'me'",
+                [],
+            )?;
+        }
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_sync_audit_log_drive_path ON sync_audit_log(drive_id, path);",
+        )?;
+        Ok(())
+    }
+
+    fn migrate_legacy_meta_to_default_drive(&self) -> Result<(), CoreError> {
+        self.ensure_drive_row(DEFAULT_DRIVE_ID)?;
+        let legacy_delta = self.get_meta("delta_link")?;
+        let legacy_fp = self.get_meta("sync_list_fingerprint")?;
+        if let Some(delta) = legacy_delta {
+            self.conn.execute(
+                "UPDATE drives SET delta_link = COALESCE(delta_link, ?1) WHERE drive_id = ?2",
+                params![delta, DEFAULT_DRIVE_ID],
+            )?;
+        }
+        if let Some(fp) = legacy_fp {
+            self.conn.execute(
+                "UPDATE drives SET sync_list_fingerprint = COALESCE(sync_list_fingerprint, ?1) WHERE drive_id = ?2",
+                params![fp, DEFAULT_DRIVE_ID],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Returns the active SQLite `journal_mode` (e.g. `"wal"` for on-disk databases).
     pub fn journal_mode(&self) -> Result<String, CoreError> {
         let mode: String = self
             .conn
             .pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         Ok(mode)
+    }
+
+    /// Registers or updates a drive entry in the multi-drive `drives` table without clobbering
+    /// an existing `delta_link` unless `drive.delta_link` is `Some(...)`.
+    pub fn register_drive(&mut self, drive: &DriveRecord) -> Result<(), CoreError> {
+        let tx = self.conn.transaction()?;
+        let now_ns = if drive.created_at_ns == 0 {
+            current_time_ns()
+        } else {
+            drive.created_at_ns
+        };
+        tx.execute(
+            "INSERT INTO drives (
+                drive_id, site_id, display_name, local_root, delta_link,
+                sync_list_fingerprint, files_on_demand, created_at_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(drive_id) DO UPDATE SET
+                site_id = excluded.site_id,
+                display_name = excluded.display_name,
+                local_root = excluded.local_root,
+                delta_link = COALESCE(excluded.delta_link, drives.delta_link),
+                sync_list_fingerprint = COALESCE(excluded.sync_list_fingerprint, drives.sync_list_fingerprint),
+                files_on_demand = excluded.files_on_demand",
+            params![
+                drive.drive_id,
+                drive.site_id,
+                drive.display_name,
+                drive.local_root,
+                drive.delta_link,
+                drive.sync_list_fingerprint,
+                if drive.files_on_demand { 1_i64 } else { 0_i64 },
+                now_ns,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Looks up a registered drive by `drive_id`.
+    pub fn get_drive(&self, drive_id: &str) -> Result<Option<DriveRecord>, CoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT drive_id, site_id, display_name, local_root, delta_link,
+                        sync_list_fingerprint, files_on_demand, created_at_ns
+                 FROM drives WHERE drive_id = ?1",
+                params![drive_id],
+                row_to_drive_record,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists all registered drives deterministically ordered by `drive_id ASC`.
+    pub fn list_drives(&self) -> Result<Vec<DriveRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT drive_id, site_id, display_name, local_root, delta_link,
+                    sync_list_fingerprint, files_on_demand, created_at_ns
+             FROM drives ORDER BY drive_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_drive_record)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Removes a drive and all of its isolated rows from the SQLite database.
+    pub fn remove_drive(&mut self, drive_id: &str) -> Result<bool, CoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM tracked_items WHERE drive_id = ?1",
+            params![drive_id],
+        )?;
+        tx.execute(
+            "DELETE FROM pending_uploads WHERE drive_id = ?1",
+            params![drive_id],
+        )?;
+        tx.execute(
+            "DELETE FROM pending_downloads WHERE drive_id = ?1",
+            params![drive_id],
+        )?;
+        tx.execute(
+            "DELETE FROM sync_audit_log WHERE drive_id = ?1",
+            params![drive_id],
+        )?;
+        let affected = tx.execute("DELETE FROM drives WHERE drive_id = ?1", params![drive_id])?;
+        tx.commit()?;
+        Ok(affected > 0)
     }
 
     /// Returns the stored metadata value for `key`, if present.
@@ -278,42 +672,166 @@ impl SyncDb {
         Ok(())
     }
 
-    /// Returns the persisted Microsoft Graph `@odata.deltaLink` cursor, if any.
+    /// Returns the persisted Microsoft Graph `@odata.deltaLink` cursor for the active drive.
     pub fn get_delta_link(&self) -> Result<Option<String>, CoreError> {
-        self.get_meta("delta_link")
+        self.get_drive_delta_link(&self.active_drive_id)
     }
 
-    /// Atomically persists (or clears) the Microsoft Graph `@odata.deltaLink` cursor.
+    /// Returns the persisted Microsoft Graph `@odata.deltaLink` cursor for `drive_id`.
+    pub fn get_drive_delta_link(&self, drive_id: &str) -> Result<Option<String>, CoreError> {
+        let val = self
+            .conn
+            .query_row(
+                "SELECT delta_link FROM drives WHERE drive_id = ?1",
+                params![drive_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        if val.is_none() && drive_id == DEFAULT_DRIVE_ID {
+            return self.get_meta("delta_link");
+        }
+        Ok(val)
+    }
+
+    /// Atomically persists (or clears) the `@odata.deltaLink` cursor for the active drive.
     pub fn set_delta_link(&mut self, delta_link: Option<&str>) -> Result<(), CoreError> {
-        self.set_meta("delta_link", delta_link)
+        let drive_id = self.active_drive_id.clone();
+        self.set_drive_delta_link(&drive_id, delta_link)
     }
 
-    /// Atomically upserts a single tracked item, replacing any conflicting path/id row.
-    pub fn upsert_item(&mut self, item: &TrackedItem) -> Result<(), CoreError> {
+    /// Atomically persists (or clears) the `@odata.deltaLink` cursor for `drive_id`.
+    pub fn set_drive_delta_link(
+        &mut self,
+        drive_id: &str,
+        delta_link: Option<&str>,
+    ) -> Result<(), CoreError> {
+        self.ensure_drive_row(drive_id)?;
         let tx = self.conn.transaction()?;
-        upsert_item_in_tx(&tx, item)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Atomically upserts a batch of tracked items in a single SQLite transaction.
-    pub fn upsert_items_atomic(&mut self, items: &[TrackedItem]) -> Result<(), CoreError> {
-        let tx = self.conn.transaction()?;
-        for item in items {
-            upsert_item_in_tx(&tx, item)?;
+        tx.execute(
+            "UPDATE drives SET delta_link = ?1 WHERE drive_id = ?2",
+            params![delta_link, drive_id],
+        )?;
+        if drive_id == DEFAULT_DRIVE_ID {
+            match delta_link {
+                Some(v) => {
+                    tx.execute(
+                        "INSERT INTO sync_meta (key, value) VALUES ('delta_link', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![v],
+                    )?;
+                }
+                None => {
+                    tx.execute("DELETE FROM sync_meta WHERE key = 'delta_link'", [])?;
+                }
+            }
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// Looks up a tracked item by drive-relative path.
+    /// Returns the persisted selective-sync `sync_list` fingerprint for the active drive.
+    pub fn get_sync_list_fingerprint(&self) -> Result<Option<String>, CoreError> {
+        self.get_drive_sync_list_fingerprint(&self.active_drive_id)
+    }
+
+    /// Returns the persisted selective-sync `sync_list` fingerprint for `drive_id`.
+    pub fn get_drive_sync_list_fingerprint(
+        &self,
+        drive_id: &str,
+    ) -> Result<Option<String>, CoreError> {
+        let val = self
+            .conn
+            .query_row(
+                "SELECT sync_list_fingerprint FROM drives WHERE drive_id = ?1",
+                params![drive_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        if val.is_none() && drive_id == DEFAULT_DRIVE_ID {
+            return self.get_meta("sync_list_fingerprint");
+        }
+        Ok(val)
+    }
+
+    /// Atomically persists the selective-sync `sync_list` fingerprint for the active drive.
+    pub fn set_sync_list_fingerprint(&mut self, fp: Option<&str>) -> Result<(), CoreError> {
+        let drive_id = self.active_drive_id.clone();
+        self.set_drive_sync_list_fingerprint(&drive_id, fp)
+    }
+
+    /// Atomically persists the selective-sync `sync_list` fingerprint for `drive_id`.
+    pub fn set_drive_sync_list_fingerprint(
+        &mut self,
+        drive_id: &str,
+        fp: Option<&str>,
+    ) -> Result<(), CoreError> {
+        self.ensure_drive_row(drive_id)?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE drives SET sync_list_fingerprint = ?1 WHERE drive_id = ?2",
+            params![fp, drive_id],
+        )?;
+        if drive_id == DEFAULT_DRIVE_ID {
+            match fp {
+                Some(v) => {
+                    tx.execute(
+                        "INSERT INTO sync_meta (key, value) VALUES ('sync_list_fingerprint', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![v],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM sync_meta WHERE key = 'sync_list_fingerprint'",
+                        [],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically upserts a single tracked item in the active drive.
+    pub fn upsert_item(&mut self, item: &TrackedItem) -> Result<(), CoreError> {
+        let drive_id = self.active_drive_id.clone();
+        let tx = self.conn.transaction()?;
+        upsert_item_in_tx(&tx, &drive_id, item)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically upserts a batch of tracked items in the active drive in a single transaction.
+    pub fn upsert_items_atomic(&mut self, items: &[TrackedItem]) -> Result<(), CoreError> {
+        let drive_id = self.active_drive_id.clone();
+        let tx = self.conn.transaction()?;
+        for item in items {
+            upsert_item_in_tx(&tx, &drive_id, item)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Looks up a tracked item by drive-relative path in the active drive.
     pub fn get_item_by_path(&self, path: &str) -> Result<Option<TrackedItem>, CoreError> {
+        self.get_item_by_path_for_drive(&self.active_drive_id, path)
+    }
+
+    /// Looks up a tracked item by drive-relative path in `drive_id`.
+    pub fn get_item_by_path_for_drive(
+        &self,
+        drive_id: &str,
+        path: &str,
+    ) -> Result<Option<TrackedItem>, CoreError> {
         let row = self
             .conn
             .query_row(
-                "SELECT item_id, path, parent_id, etag, ctag, quickxorhash, size, mtime_ns, is_dir, placeholder_state, local_inode, is_executable
-                 FROM tracked_items WHERE path = ?1",
-                params![path],
+                "SELECT item_id, path, parent_id, etag, ctag, quickxorhash, size, mtime_ns,
+                        is_dir, placeholder_state, local_inode, is_executable, last_accessed_ns
+                 FROM tracked_items WHERE drive_id = ?1 AND path = ?2",
+                params![drive_id, path],
                 row_to_tracked_item,
             )
             .optional()?;
@@ -323,14 +841,15 @@ impl SyncDb {
         }
     }
 
-    /// Looks up a tracked item by Microsoft Graph `item_id`.
+    /// Looks up a tracked item by Microsoft Graph `item_id` in the active drive.
     pub fn get_item_by_id(&self, item_id: &str) -> Result<Option<TrackedItem>, CoreError> {
         let row = self
             .conn
             .query_row(
-                "SELECT item_id, path, parent_id, etag, ctag, quickxorhash, size, mtime_ns, is_dir, placeholder_state, local_inode, is_executable
-                 FROM tracked_items WHERE item_id = ?1",
-                params![item_id],
+                "SELECT item_id, path, parent_id, etag, ctag, quickxorhash, size, mtime_ns,
+                        is_dir, placeholder_state, local_inode, is_executable, last_accessed_ns
+                 FROM tracked_items WHERE drive_id = ?1 AND item_id = ?2",
+                params![self.active_drive_id, item_id],
                 row_to_tracked_item,
             )
             .optional()?;
@@ -340,32 +859,41 @@ impl SyncDb {
         }
     }
 
-    /// Deletes a tracked item by drive-relative path. Returns `true` if a row was removed.
+    /// Deletes a tracked item by drive-relative path in the active drive.
     pub fn delete_item_by_path(&mut self, path: &str) -> Result<bool, CoreError> {
         let tx = self.conn.transaction()?;
-        let affected = tx.execute("DELETE FROM tracked_items WHERE path = ?1", params![path])?;
+        let affected = tx.execute(
+            "DELETE FROM tracked_items WHERE drive_id = ?1 AND path = ?2",
+            params![self.active_drive_id, path],
+        )?;
         tx.commit()?;
         Ok(affected > 0)
     }
 
-    /// Deletes a tracked item by `item_id`. Returns `true` if a row was removed.
+    /// Deletes a tracked item by `item_id` in the active drive.
     pub fn delete_item_by_id(&mut self, item_id: &str) -> Result<bool, CoreError> {
         let tx = self.conn.transaction()?;
         let affected = tx.execute(
-            "DELETE FROM tracked_items WHERE item_id = ?1",
-            params![item_id],
+            "DELETE FROM tracked_items WHERE drive_id = ?1 AND item_id = ?2",
+            params![self.active_drive_id, item_id],
         )?;
         tx.commit()?;
         Ok(affected > 0)
     }
 
-    /// Lists all tracked items ordered deterministically by `path ASC`.
+    /// Lists all tracked items in the active drive ordered deterministically by `path ASC`.
     pub fn list_items(&self) -> Result<Vec<TrackedItem>, CoreError> {
+        self.list_items_for_drive(&self.active_drive_id)
+    }
+
+    /// Lists all tracked items in `drive_id` ordered deterministically by `path ASC`.
+    pub fn list_items_for_drive(&self, drive_id: &str) -> Result<Vec<TrackedItem>, CoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT item_id, path, parent_id, etag, ctag, quickxorhash, size, mtime_ns, is_dir, placeholder_state, local_inode, is_executable
-             FROM tracked_items ORDER BY path ASC",
+            "SELECT item_id, path, parent_id, etag, ctag, quickxorhash, size, mtime_ns,
+                    is_dir, placeholder_state, local_inode, is_executable, last_accessed_ns
+             FROM tracked_items WHERE drive_id = ?1 ORDER BY path ASC",
         )?;
-        let rows = stmt.query_map([], row_to_tracked_item)?;
+        let rows = stmt.query_map(params![drive_id], row_to_tracked_item)?;
         let mut out = Vec::new();
         for row_res in rows {
             out.push(row_res??);
@@ -373,7 +901,7 @@ impl SyncDb {
         Ok(out)
     }
 
-    /// Materializes all tracked items as a deterministic `TreeSnapshot` baseline.
+    /// Materializes all tracked items in the active drive as a deterministic `TreeSnapshot`.
     pub fn to_tree_snapshot(&self) -> Result<TreeSnapshot, CoreError> {
         let items = self.list_items()?;
         let mut snap = TreeSnapshot::new();
@@ -383,7 +911,7 @@ impl SyncDb {
         Ok(snap)
     }
 
-    /// Atomically updates the `PlaceholderState` for a tracked path.
+    /// Atomically updates the `PlaceholderState` for a tracked path in the active drive.
     pub fn set_placeholder_state(
         &mut self,
         path: &str,
@@ -391,8 +919,8 @@ impl SyncDb {
     ) -> Result<(), CoreError> {
         let tx = self.conn.transaction()?;
         let affected = tx.execute(
-            "UPDATE tracked_items SET placeholder_state = ?1 WHERE path = ?2",
-            params![state.as_str(), path],
+            "UPDATE tracked_items SET placeholder_state = ?1 WHERE drive_id = ?2 AND path = ?3",
+            params![state.as_str(), self.active_drive_id, path],
         )?;
         if affected == 0 {
             return Err(CoreError::PlaceholderState {
@@ -404,15 +932,26 @@ impl SyncDb {
         Ok(())
     }
 
-    /// Persists (inserts or updates) a pending resumable upload session atomically.
+    /// Updates `last_accessed_ns` for a tracked item in the active drive (used for LRU dehydration).
+    pub fn touch_item_access(&mut self, path: &str, accessed_ns: i64) -> Result<bool, CoreError> {
+        let tx = self.conn.transaction()?;
+        let affected = tx.execute(
+            "UPDATE tracked_items SET last_accessed_ns = ?1 WHERE drive_id = ?2 AND path = ?3",
+            params![accessed_ns, self.active_drive_id, path],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Persists (inserts or updates) a pending resumable upload session atomically in the active drive.
     pub fn upsert_pending_upload(&mut self, upload: &PendingUpload) -> Result<(), CoreError> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO pending_uploads (
-                local_path, upload_url, total_size, next_offset, chunk_size,
+                drive_id, local_path, upload_url, total_size, next_offset, chunk_size,
                 quickxorhash, expiration_date_time, created_at_ns, updated_at_ns
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(local_path) DO UPDATE SET
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(drive_id, local_path) DO UPDATE SET
                 upload_url = excluded.upload_url,
                 total_size = excluded.total_size,
                 next_offset = excluded.next_offset,
@@ -421,6 +960,7 @@ impl SyncDb {
                 expiration_date_time = excluded.expiration_date_time,
                 updated_at_ns = excluded.updated_at_ns",
             params![
+                self.active_drive_id,
                 upload.local_path,
                 upload.upload_url,
                 u64_to_i64(upload.total_size),
@@ -445,36 +985,42 @@ impl SyncDb {
         let now_ns = current_time_ns();
         let tx = self.conn.transaction()?;
         let affected = tx.execute(
-            "UPDATE pending_uploads SET next_offset = ?1, updated_at_ns = ?2 WHERE local_path = ?3",
-            params![u64_to_i64(next_offset), now_ns, local_path],
+            "UPDATE pending_uploads SET next_offset = ?1, updated_at_ns = ?2
+             WHERE drive_id = ?3 AND local_path = ?4",
+            params![
+                u64_to_i64(next_offset),
+                now_ns,
+                self.active_drive_id,
+                local_path
+            ],
         )?;
         tx.commit()?;
         Ok(affected > 0)
     }
 
-    /// Looks up a pending resumable upload session by `local_path`.
+    /// Looks up a pending resumable upload session by `local_path` in the active drive.
     pub fn get_pending_upload(&self, local_path: &str) -> Result<Option<PendingUpload>, CoreError> {
         let row = self
             .conn
             .query_row(
                 "SELECT local_path, upload_url, total_size, next_offset, chunk_size,
                         quickxorhash, expiration_date_time, created_at_ns, updated_at_ns
-                 FROM pending_uploads WHERE local_path = ?1",
-                params![local_path],
+                 FROM pending_uploads WHERE drive_id = ?1 AND local_path = ?2",
+                params![self.active_drive_id, local_path],
                 row_to_pending_upload,
             )
             .optional()?;
         Ok(row)
     }
 
-    /// Lists all pending resumable upload sessions ordered deterministically by `local_path ASC`.
+    /// Lists all pending resumable upload sessions in the active drive ordered by `local_path ASC`.
     pub fn list_pending_uploads(&self) -> Result<Vec<PendingUpload>, CoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT local_path, upload_url, total_size, next_offset, chunk_size,
                     quickxorhash, expiration_date_time, created_at_ns, updated_at_ns
-             FROM pending_uploads ORDER BY local_path ASC",
+             FROM pending_uploads WHERE drive_id = ?1 ORDER BY local_path ASC",
         )?;
-        let rows = stmt.query_map([], row_to_pending_upload)?;
+        let rows = stmt.query_map(params![self.active_drive_id], row_to_pending_upload)?;
         let mut out = Vec::new();
         for row_res in rows {
             out.push(row_res?);
@@ -486,14 +1032,90 @@ impl SyncDb {
     pub fn remove_pending_upload(&mut self, local_path: &str) -> Result<bool, CoreError> {
         let tx = self.conn.transaction()?;
         let affected = tx.execute(
-            "DELETE FROM pending_uploads WHERE local_path = ?1",
-            params![local_path],
+            "DELETE FROM pending_uploads WHERE drive_id = ?1 AND local_path = ?2",
+            params![self.active_drive_id, local_path],
         )?;
         tx.commit()?;
         Ok(affected > 0)
     }
 
-    /// Appends a crash-safe audit log event and returns its row id.
+    /// Persists an in-progress resumable `.part` download record atomically in the active drive.
+    pub fn upsert_pending_download(&mut self, dl: &PendingDownload) -> Result<(), CoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO pending_downloads (
+                drive_id, local_path, item_id, etag, total_size,
+                bytes_downloaded, expected_qxh, part_path, updated_at_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(drive_id, local_path) DO UPDATE SET
+                item_id = excluded.item_id,
+                etag = excluded.etag,
+                total_size = excluded.total_size,
+                bytes_downloaded = excluded.bytes_downloaded,
+                expected_qxh = excluded.expected_qxh,
+                part_path = excluded.part_path,
+                updated_at_ns = excluded.updated_at_ns",
+            params![
+                self.active_drive_id,
+                dl.local_path,
+                dl.item_id,
+                dl.etag,
+                dl.total_size.map(u64_to_i64),
+                u64_to_i64(dl.bytes_downloaded),
+                dl.expected_quickxorhash,
+                dl.part_path,
+                dl.updated_at_ns,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Looks up a pending resumable download by `local_path` in the active drive.
+    pub fn get_pending_download(
+        &self,
+        local_path: &str,
+    ) -> Result<Option<PendingDownload>, CoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT local_path, item_id, etag, total_size, bytes_downloaded,
+                        expected_qxh, part_path, updated_at_ns
+                 FROM pending_downloads WHERE drive_id = ?1 AND local_path = ?2",
+                params![self.active_drive_id, local_path],
+                row_to_pending_download,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists all pending resumable downloads in the active drive ordered by `local_path ASC`.
+    pub fn list_pending_downloads(&self) -> Result<Vec<PendingDownload>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT local_path, item_id, etag, total_size, bytes_downloaded,
+                    expected_qxh, part_path, updated_at_ns
+             FROM pending_downloads WHERE drive_id = ?1 ORDER BY local_path ASC",
+        )?;
+        let rows = stmt.query_map(params![self.active_drive_id], row_to_pending_download)?;
+        let mut out = Vec::new();
+        for row_res in rows {
+            out.push(row_res?);
+        }
+        Ok(out)
+    }
+
+    /// Removes a completed or cancelled pending resumable download atomically.
+    pub fn remove_pending_download(&mut self, local_path: &str) -> Result<bool, CoreError> {
+        let tx = self.conn.transaction()?;
+        let affected = tx.execute(
+            "DELETE FROM pending_downloads WHERE drive_id = ?1 AND local_path = ?2",
+            params![self.active_drive_id, local_path],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Appends a crash-safe, secret-redacted audit log event for the active drive.
     pub fn append_audit(
         &mut self,
         event_kind: &str,
@@ -502,27 +1124,44 @@ impl SyncDb {
         detail: &str,
     ) -> Result<i64, CoreError> {
         let now_ns = current_time_ns();
+        let safe_detail = redact_secrets(detail);
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO sync_audit_log (timestamp_ns, event_kind, path, item_id, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![now_ns, event_kind, path, item_id, detail],
+            "INSERT INTO sync_audit_log (drive_id, timestamp_ns, event_kind, path, item_id, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                self.active_drive_id,
+                now_ns,
+                event_kind,
+                path,
+                item_id,
+                safe_detail
+            ],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(id)
     }
 
-    /// Lists up to `limit` audit log entries in chronological order (`id ASC`).
+    /// Lists up to `limit` audit log entries for the active drive in chronological order (`id ASC`).
     /// Pass `0` to return all rows.
     pub fn list_audit_log(&self, limit: usize) -> Result<Vec<AuditLogEntry>, CoreError> {
+        self.list_audit_log_for_drive(&self.active_drive_id, limit)
+    }
+
+    /// Lists up to `limit` audit log entries for `drive_id` in chronological order (`id ASC`).
+    pub fn list_audit_log_for_drive(
+        &self,
+        drive_id: &str,
+        limit: usize,
+    ) -> Result<Vec<AuditLogEntry>, CoreError> {
         let mut out = Vec::new();
         if limit == 0 {
             let mut stmt = self.conn.prepare(
                 "SELECT id, timestamp_ns, event_kind, path, item_id, detail
-                 FROM sync_audit_log ORDER BY id ASC",
+                 FROM sync_audit_log WHERE drive_id = ?1 ORDER BY id ASC",
             )?;
-            let rows = stmt.query_map([], row_to_audit_entry)?;
+            let rows = stmt.query_map(params![drive_id], row_to_audit_entry)?;
             for row_res in rows {
                 out.push(row_res?);
             }
@@ -531,10 +1170,10 @@ impl SyncDb {
                 "SELECT id, timestamp_ns, event_kind, path, item_id, detail
                  FROM (
                     SELECT id, timestamp_ns, event_kind, path, item_id, detail
-                    FROM sync_audit_log ORDER BY id DESC LIMIT ?1
+                    FROM sync_audit_log WHERE drive_id = ?1 ORDER BY id DESC LIMIT ?2
                  ) ORDER BY id ASC",
             )?;
-            let rows = stmt.query_map(params![limit as i64], row_to_audit_entry)?;
+            let rows = stmt.query_map(params![drive_id, limit as i64], row_to_audit_entry)?;
             for row_res in rows {
                 out.push(row_res?);
             }
@@ -543,7 +1182,7 @@ impl SyncDb {
     }
 
     /// Atomically commits tracked item upserts, tracked item deletions, optional `delta_link`
-    /// update, and audit log entries in a single ACID SQLite transaction.
+    /// update, and redacted audit log entries for the active drive in a single ACID SQLite transaction.
     pub fn commit_sync_batch(
         &mut self,
         upserts: &[TrackedItem],
@@ -551,26 +1190,38 @@ impl SyncDb {
         new_delta_link: Option<&str>,
         audit_entries: &[(&str, Option<&str>, Option<&str>, &str)],
     ) -> Result<(), CoreError> {
+        let drive_id = self.active_drive_id.clone();
+        self.ensure_drive_row(&drive_id)?;
         let tx = self.conn.transaction()?;
         for path in deletions_by_path {
-            tx.execute("DELETE FROM tracked_items WHERE path = ?1", params![path])?;
+            tx.execute(
+                "DELETE FROM tracked_items WHERE drive_id = ?1 AND path = ?2",
+                params![drive_id, path],
+            )?;
         }
         for item in upserts {
-            upsert_item_in_tx(&tx, item)?;
+            upsert_item_in_tx(&tx, &drive_id, item)?;
         }
         if let Some(delta) = new_delta_link {
             tx.execute(
-                "INSERT INTO sync_meta (key, value) VALUES ('delta_link', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![delta],
+                "UPDATE drives SET delta_link = ?1 WHERE drive_id = ?2",
+                params![delta, drive_id],
             )?;
+            if drive_id == DEFAULT_DRIVE_ID {
+                tx.execute(
+                    "INSERT INTO sync_meta (key, value) VALUES ('delta_link', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![delta],
+                )?;
+            }
         }
         let now_ns = current_time_ns();
         for &(event_kind, path, item_id, detail) in audit_entries {
+            let safe_detail = redact_secrets(detail);
             tx.execute(
-                "INSERT INTO sync_audit_log (timestamp_ns, event_kind, path, item_id, detail)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![now_ns, event_kind, path, item_id, detail],
+                "INSERT INTO sync_audit_log (drive_id, timestamp_ns, event_kind, path, item_id, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![drive_id, now_ns, event_kind, path, item_id, safe_detail],
             )?;
         }
         tx.commit()?;
@@ -585,18 +1236,43 @@ impl SyncDb {
     }
 }
 
-fn upsert_item_in_tx(tx: &rusqlite::Transaction<'_>, item: &TrackedItem) -> Result<(), CoreError> {
-    // Clear any stale row occupying the same path under a different item_id (e.g. replaced item).
-    let mut del_stmt =
-        tx.prepare_cached("DELETE FROM tracked_items WHERE path = ?1 AND item_id != ?2")?;
-    del_stmt.execute(params![item.path, item.item_id])?;
+fn normalize_drive_id(drive_id: &str) -> String {
+    let trimmed = drive_id.trim();
+    if trimmed.is_empty() {
+        DEFAULT_DRIVE_ID.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
+fn table_columns(conn: &Connection, table_name: &str) -> Result<Vec<String>, CoreError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table_name})"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let mut cols = Vec::new();
+    for c in rows {
+        cols.push(c?);
+    }
+    Ok(cols)
+}
+
+fn upsert_item_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    drive_id: &str,
+    item: &TrackedItem,
+) -> Result<(), CoreError> {
+    // Clear any stale row occupying the same path under a different item_id within the same drive.
+    let mut del_stmt = tx.prepare_cached(
+        "DELETE FROM tracked_items WHERE drive_id = ?1 AND path = ?2 AND item_id != ?3",
+    )?;
+    del_stmt.execute(params![drive_id, item.path, item.item_id])?;
+
+    let effective_accessed = item.last_accessed_ns.or(item.mtime_ns);
     let mut ins_stmt = tx.prepare_cached(
         "INSERT INTO tracked_items (
-            item_id, path, parent_id, etag, ctag, quickxorhash, size,
-            mtime_ns, is_dir, placeholder_state, local_inode, is_executable
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-         ON CONFLICT(item_id) DO UPDATE SET
+            drive_id, item_id, path, parent_id, etag, ctag, quickxorhash, size,
+            mtime_ns, is_dir, placeholder_state, local_inode, is_executable, last_accessed_ns
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT(drive_id, item_id) DO UPDATE SET
             path = excluded.path,
             parent_id = excluded.parent_id,
             etag = excluded.etag,
@@ -607,9 +1283,11 @@ fn upsert_item_in_tx(tx: &rusqlite::Transaction<'_>, item: &TrackedItem) -> Resu
             is_dir = excluded.is_dir,
             placeholder_state = excluded.placeholder_state,
             local_inode = excluded.local_inode,
-            is_executable = excluded.is_executable",
+            is_executable = excluded.is_executable,
+            last_accessed_ns = COALESCE(excluded.last_accessed_ns, tracked_items.last_accessed_ns)",
     )?;
     ins_stmt.execute(params![
+        drive_id,
         item.item_id,
         item.path,
         item.parent_id,
@@ -622,8 +1300,23 @@ fn upsert_item_in_tx(tx: &rusqlite::Transaction<'_>, item: &TrackedItem) -> Resu
         item.placeholder_state.as_str(),
         item.local_inode.map(u64_to_i64),
         if item.is_executable { 1_i64 } else { 0_i64 },
+        effective_accessed,
     ])?;
     Ok(())
+}
+
+fn row_to_drive_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DriveRecord> {
+    let fod_raw: i64 = row.get(6)?;
+    Ok(DriveRecord {
+        drive_id: row.get(0)?,
+        site_id: row.get(1)?,
+        display_name: row.get(2)?,
+        local_root: row.get(3)?,
+        delta_link: row.get(4)?,
+        sync_list_fingerprint: row.get(5)?,
+        files_on_demand: fod_raw != 0,
+        created_at_ns: row.get(7)?,
+    })
 }
 
 fn row_to_tracked_item(
@@ -641,6 +1334,7 @@ fn row_to_tracked_item(
     let placeholder_raw: String = row.get(9)?;
     let local_inode_raw: Option<i64> = row.get(10)?;
     let is_executable_raw: i64 = row.get(11)?;
+    let last_accessed_ns: Option<i64> = row.get(12)?;
 
     let placeholder_state = match PlaceholderState::parse(&placeholder_raw) {
         Ok(s) => s,
@@ -660,6 +1354,7 @@ fn row_to_tracked_item(
         placeholder_state,
         local_inode: local_inode_raw.map(i64_to_u64),
         is_executable: is_executable_raw != 0,
+        last_accessed_ns,
     }))
 }
 
@@ -674,6 +1369,20 @@ fn row_to_pending_upload(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingUpl
         expiration_date_time: row.get(6)?,
         created_at_ns: row.get(7)?,
         updated_at_ns: row.get(8)?,
+    })
+}
+
+fn row_to_pending_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingDownload> {
+    let total_raw: Option<i64> = row.get(3)?;
+    Ok(PendingDownload {
+        local_path: row.get(0)?,
+        item_id: row.get(1)?,
+        etag: row.get(2)?,
+        total_size: total_raw.map(i64_to_u64),
+        bytes_downloaded: i64_to_u64(row.get(4)?),
+        expected_quickxorhash: row.get(5)?,
+        part_path: row.get(6)?,
+        updated_at_ns: row.get(7)?,
     })
 }
 

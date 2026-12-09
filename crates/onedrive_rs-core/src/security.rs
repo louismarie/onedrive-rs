@@ -211,6 +211,7 @@ fn validate_parent_reference_path(raw_parent: &str) -> Result<String, CoreError>
         if !trimmed_prefix.is_empty()
             && !trimmed_prefix.starts_with("drive/")
             && !trimmed_prefix.starts_with("drives/")
+            && !trimmed_prefix.starts_with("sites/")
         {
             return Err(CoreError::SecurityViolation {
                 path: sanitize_for_error(raw_parent),
