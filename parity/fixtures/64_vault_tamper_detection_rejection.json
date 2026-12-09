@@ -1,0 +1,6 @@
+{
+  "kind": "vault_tamper_detection_rejection",
+  "vault_key_hex": "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899",
+  "rel_path": "Vault/Board/strategy_memo.txt",
+  "plaintext": "Confidential board memo: zero-knowledge authenticated encryption rejects every single bit flip!"
+}

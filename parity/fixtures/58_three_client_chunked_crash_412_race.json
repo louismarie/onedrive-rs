@@ -1,0 +1,6 @@
+{
+  "kind": "three_client_chunked_crash_412_race",
+  "blob_bytes": 420000,
+  "crash_after_chunks": 1,
+  "crash_after_download_bytes": 100000
+}

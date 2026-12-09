@@ -1,0 +1,48 @@
+{
+  "kind": "vault_nist_vectors_and_hmac_names",
+  "gcm_vectors": [
+    {
+      "key_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "nonce_hex": "000000000000000000000000",
+      "aad_hex": "",
+      "pt_hex": "",
+      "expected_ct_hex": "",
+      "expected_tag_hex": "530f8afbc74536b9a963b4f1c4cb738b"
+    },
+    {
+      "key_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "nonce_hex": "000000000000000000000000",
+      "aad_hex": "",
+      "pt_hex": "00000000000000000000000000000000",
+      "expected_ct_hex": "cea7403d4d606b6e074ec5d3baf39d18",
+      "expected_tag_hex": "d0d1c8a799996bf0265b98b5d48ab919"
+    },
+    {
+      "key_hex": "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+      "nonce_hex": "cafebabefacedbaddecaf888",
+      "aad_hex": "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+      "pt_hex": "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+      "expected_ct_hex": "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
+      "expected_tag_hex": "76fc6ece0f4e1768cddf8853bb2d551b"
+    }
+  ],
+  "hmac_vectors": [
+    {
+      "key_hex": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+      "msg_utf8": "Hi There",
+      "expected_hex": "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    },
+    {
+      "key_hex": "4a656665",
+      "msg_utf8": "what do ya want for nothing?",
+      "expected_hex": "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    }
+  ],
+  "sample_paths": [
+    "Vault/secret_ledger.xlsx",
+    "Vault/Tax2026/secret_return.pdf",
+    "Public/readme.md"
+  ],
+  "stream_payload_bytes": 135000,
+  "chunk_size": 16384
+}

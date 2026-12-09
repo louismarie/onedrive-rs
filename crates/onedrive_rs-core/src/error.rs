@@ -73,4 +73,13 @@ pub enum CoreError {
 
     #[error("simulation error: {0}")]
     Simulation(String),
+
+    #[error("vault cryptographic error: {0}")]
+    VaultCrypto(String),
+
+    #[error("no active conflict found for '{path}'")]
+    ConflictNotFound { path: String },
+
+    #[error("conflict resolution error for '{path}': {reason}")]
+    ConflictResolution { path: String, reason: String },
 }

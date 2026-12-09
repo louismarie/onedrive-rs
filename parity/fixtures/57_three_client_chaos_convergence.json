@@ -1,0 +1,15 @@
+{
+  "kind": "three_client_chaos_convergence",
+  "delta_page_size": 3,
+  "seed_files": {
+    "shared/doc.md": "base-doc-v1",
+    "shared/rename_me.txt": "rename-payload-v1",
+    "shared/move_me.txt": "move-payload-v1",
+    "shared/del_race.txt": "delete-race-v1",
+    "shared/drop_me.txt": "obsolete-v1"
+  },
+  "edit_a": "doc-edited-by-client-a",
+  "edit_b": "doc-edited-by-client-b",
+  "edit_c": "doc-edited-by-client-c",
+  "surviving_delete_edit": "client-c-edit-survives-delete-race"
+}

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod pass4_eval;
+mod pass5_eval;
 
 use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
@@ -124,9 +125,12 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
         "security_local_specials_live" => eval_security_local_specials_live(fixture),
         "security_exec_bit_live" => eval_security_exec_bit_live(fixture),
         "scale_10000_disk_sqlite" => eval_scale_10000_disk_sqlite(fixture),
-        other => match pass4_eval::eval_pass4_fixture(other, fixture) {
+        other => match pass4_eval::eval_pass4_fixture(other, fixture.clone()) {
             Some(res) => res,
-            None => Err(format!("unknown parity fixture kind '{other}'").into()),
+            None => match pass5_eval::eval_pass5_fixture(other, fixture) {
+                Some(res) => res,
+                None => Err(format!("unknown parity fixture kind '{other}'").into()),
+            },
         },
     }
 }
@@ -2382,6 +2386,22 @@ fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "10,000-file real-disk + SQLite WAL sync: total={} ms (scan={} ms, sqlite_write={} ms, sqlite_read={} ms, plan={} ms, actions={})",
         r10k.total_ms, r10k.scan_ms, r10k.sqlite_write_ms, r10k.sqlite_read_ms, r10k.plan_ms, r10k.actions
+    );
+
+    // 3b. 20,000-file real-disk scan + SQLite WAL persistence + 3-way sync plan benchmark
+    let scale20k = pass5_eval::Scale20000DiskSqliteFixture {
+        file_count: 20_000,
+        dir_buckets: 100,
+        local_modifies: 100,
+        remote_modifies: 100,
+        local_renames: 50,
+        conflicts: 20,
+        max_total_ms: 30_000,
+    };
+    let r20k = pass5_eval::run_scale_20000_disk_sqlite(&scale20k)?;
+    println!(
+        "20,000-file real-disk + SQLite WAL sync: total={} ms (scan={} ms, sqlite_write={} ms, sqlite_read={} ms, plan={} ms, actions={})",
+        r20k.total_ms, r20k.scan_ms, r20k.sqlite_write_ms, r20k.sqlite_read_ms, r20k.plan_ms, r20k.actions
     );
 
     // 4. Full parity corpus (3 iterations)

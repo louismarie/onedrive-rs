@@ -338,6 +338,102 @@
       "category": "crash-safety",
       "description": "Multi-round interleaved stress harness combining multi-drive SharePoint sync, Files On-Demand LRU dehydration during dirty edits, Range download crash + eTag mutation, and OAuth2 rotation",
       "fixture": "fixtures/56_adversarial_crash_race_2000_invariants.json"
+    },
+    {
+      "id": "57_three_client_chaos_convergence",
+      "category": "chaos-convergence",
+      "description": "Live 3-client real-disk concurrent chaos sync (A, B, C) against HTTP Graph server with interleaved edits, renames, moves, edit-vs-delete race, clean deletes, 412, 410 Gone, 429 Retry-After, and mid-sync crashes proving identical convergence & zero silent data loss",
+      "fixture": "fixtures/57_three_client_chaos_convergence.json"
+    },
+    {
+      "id": "58_three_client_chunked_crash_412_race",
+      "category": "chaos-convergence",
+      "description": "3-client real-disk race combining >400 KiB chunked upload crash+resume, Range download crash+resume, concurrent 412 edit conflict, and 410 Gone delta expiration with full 3-way convergence",
+      "fixture": "fixtures/58_three_client_chunked_crash_412_race.json"
+    },
+    {
+      "id": "59_conflict_resolve_keep_local",
+      "category": "conflict-cli",
+      "description": "Explicit conflict resolution (`resolve --strategy keep-local`) promoting preserved local conflict copy to authoritative path on local disk, SQLite WAL, and remote Graph while cleaning up conflict copy",
+      "fixture": "fixtures/59_conflict_resolve_keep_local.json"
+    },
+    {
+      "id": "60_conflict_resolve_keep_remote",
+      "category": "conflict-cli",
+      "description": "Explicit conflict resolution (`resolve --strategy keep-remote`) retaining authoritative remote file and removing local & remote conflict copy while clearing active conflict in SQLite WAL",
+      "fixture": "fixtures/60_conflict_resolve_keep_remote.json"
+    },
+    {
+      "id": "61_conflict_resolve_keep_both",
+      "category": "conflict-cli",
+      "description": "Explicit conflict resolution (`resolve --strategy keep-both`) keeping both original and conflict copy cleanly synced while clearing active conflict state",
+      "fixture": "fixtures/61_conflict_resolve_keep_both.json"
+    },
+    {
+      "id": "62_vault_aes256gcm_nist_and_hmac_vectors",
+      "category": "encrypted-vault",
+      "description": "Pure-Rust FIPS 197 / NIST SP 800-38D AES-256-GCM + RFC 4231 HMAC-SHA256 known-answer vectors, streaming multi-chunk ODV1 encryption round-trip, and deterministic Base32 HMAC filename mapping",
+      "fixture": "fixtures/62_vault_aes256gcm_nist_and_hmac_vectors.json"
+    },
+    {
+      "id": "63_vault_two_client_zero_knowledge_sync",
+      "category": "encrypted-vault",
+      "description": "Two real-disk clients syncing an opt-in zero-knowledge encrypted vault folder (`--vault-key --vault-folder Vault`) proving server stores only opaque odv1_ HMAC names & ODV1 ciphertext while Client B decrypts exact plaintext",
+      "fixture": "fixtures/63_vault_two_client_zero_knowledge_sync.json"
+    },
+    {
+      "id": "64_vault_tamper_detection_rejection",
+      "category": "encrypted-vault",
+      "description": "Adversarial cloud server flipping header/payload bits or truncating stored vault ciphertext rejected cleanly with VaultCrypto error, leaving local disk untouched and recovering cleanly on valid restore",
+      "fixture": "fixtures/64_vault_tamper_detection_rejection.json"
+    },
+    {
+      "id": "65_vault_key_rotation_live_reencrypt",
+      "category": "encrypted-vault",
+      "description": "Live vault key rotation (`rotate_vault_key`) re-encrypting vault files & deterministic HMAC filenames from key v1 to key v2, deleting old remote ciphertext objects, and converging seamlessly with Client B",
+      "fixture": "fixtures/65_vault_key_rotation_live_reencrypt.json"
+    },
+    {
+      "id": "66_vault_zero_key_leak_redaction",
+      "category": "encrypted-vault",
+      "description": "Zero-key-leak invariant proving raw hex/passphrase vault keys never leak into Debug formatting, JSON config serialization, CLI error redaction, or SQLite sync_audit_log",
+      "fixture": "fixtures/66_vault_zero_key_leak_redaction.json"
+    },
+    {
+      "id": "67_observability_status_json_multi_drive",
+      "category": "observability",
+      "description": "Production `status --json` reporting exact per-drive tracked counts, hydrated vs CloudOnly bytes, pending queues, active conflicts, and last delta timestamp across personal + SharePoint drives",
+      "fixture": "fixtures/67_observability_status_json_multi_drive.json"
+    },
+    {
+      "id": "68_observability_doctor_integrity_and_orphan_part",
+      "category": "observability",
+      "description": "`doctor` verifying SQLite PRAGMA integrity_check, cleaning orphan .part/.onedrive-rs-tmp-* files while preserving active resumable .part downloads, pruning stale pending rows, and detecting broken symlinks & policy violations",
+      "fixture": "fixtures/68_observability_doctor_integrity_and_orphan_part.json"
+    },
+    {
+      "id": "69_observability_prometheus_metrics_exposition",
+      "category": "observability",
+      "description": "Deterministic Prometheus 0.0.4 text exposition (`render_prometheus_metrics`) and live HTTP `/metrics` + `/healthz` server endpoint with per-drive gauges & counters",
+      "fixture": "fixtures/69_observability_prometheus_metrics_exposition.json"
+    },
+    {
+      "id": "70_cli_conflicts_resolve_status_doctor_metrics_live",
+      "category": "cli",
+      "description": "End-to-end CLI binary workflow exercising `sync --vault-key --vault-folder`, `conflicts --json`, `resolve --strategy keep-local`, `status --json`, `doctor --json`, and `metrics` against live HTTP Graph server",
+      "fixture": "fixtures/70_cli_conflicts_resolve_status_doctor_metrics_live.json"
+    },
+    {
+      "id": "71_vault_three_client_conflict_and_rename",
+      "category": "encrypted-vault",
+      "description": "3-client real-disk encrypted vault sync with concurrent 3-way edit conflict + cross-directory move proving zero-knowledge convergence with zero plaintext leakage and zero silent data loss",
+      "fixture": "fixtures/71_vault_three_client_conflict_and_rename.json"
+    },
+    {
+      "id": "72_scale_20000_file_disk_sqlite_benchmark",
+      "category": "benchmark",
+      "description": "20,000-file real-disk directory scan + QuickXorHash + atomic SQLite WAL persistence + three-way sync planning benchmark verifying exact counts and latency",
+      "fixture": "fixtures/72_scale_20000_file_disk_sqlite_benchmark.json"
     }
   ]
 }

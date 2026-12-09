@@ -13,9 +13,9 @@ pub const STATE_DB_FILENAME: &str = ".onedrive-rs-state.db";
 /// Default drive identifier for personal OneDrive (`/me/drive`) in the multi-drive SQLite schema.
 pub const DEFAULT_DRIVE_ID: &str = "me";
 
-/// Current SQLite schema version (v3 adds multi-drive isolation, SharePoint site drives,
-/// LRU `last_accessed_ns`, and resumable `pending_downloads`).
-pub const DB_SCHEMA_VERSION: u32 = 3;
+/// Current SQLite schema version (v4 adds active conflict tracking, encrypted vault remote
+/// metadata mapping, and per-drive `last_sync_ns` observability timestamps).
+pub const DB_SCHEMA_VERSION: u32 = 4;
 
 /// Files On-Demand placeholder hydration state persisted per tracked item.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -195,6 +195,33 @@ pub struct AuditLogEntry {
     pub detail: String,
 }
 
+/// Persistent row representing an active (or resolved) sync conflict tracked in SQLite WAL.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConflictRecord {
+    pub drive_id: String,
+    pub original_path: String,
+    pub conflict_copy_path: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_hash: Option<String>,
+    pub detected_at_ns: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+}
+
+/// Persistent mapping between a tracked plaintext vault item and its encrypted remote representation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultItemMeta {
+    pub item_id: String,
+    pub remote_path: String,
+    pub remote_ciphertext_qxh: String,
+    pub key_id_hex: String,
+}
+
 /// Persistent transactional SQLite WAL database backing single- or multi-drive `onedrive-rs` sync state.
 #[derive(Debug)]
 pub struct SyncDb {
@@ -309,9 +336,32 @@ impl SyncDb {
                 updated_at_ns    INTEGER NOT NULL,
                 PRIMARY KEY (drive_id, local_path)
             );
+
+            CREATE TABLE IF NOT EXISTS active_conflicts (
+                drive_id           TEXT NOT NULL DEFAULT 'me',
+                original_path      TEXT NOT NULL,
+                conflict_copy_path TEXT NOT NULL,
+                kind               TEXT NOT NULL DEFAULT 'edit_edit',
+                local_hash         TEXT,
+                remote_hash        TEXT,
+                detected_at_ns     INTEGER NOT NULL,
+                resolved_at_ns     INTEGER,
+                resolution         TEXT,
+                PRIMARY KEY (drive_id, original_path, conflict_copy_path)
+            );
+
+            CREATE TABLE IF NOT EXISTS vault_item_meta (
+                drive_id              TEXT NOT NULL DEFAULT 'me',
+                item_id               TEXT NOT NULL,
+                remote_path           TEXT NOT NULL,
+                remote_ciphertext_qxh TEXT NOT NULL,
+                key_id_hex            TEXT NOT NULL,
+                PRIMARY KEY (drive_id, item_id)
+            );
             ",
         )?;
 
+        self.migrate_drives_v4()?;
         self.migrate_tracked_items_v3()?;
         self.migrate_pending_uploads_v3()?;
         self.migrate_audit_log_v3()?;
@@ -322,6 +372,15 @@ impl SyncDb {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![DB_SCHEMA_VERSION.to_string()],
         )?;
+        Ok(())
+    }
+
+    fn migrate_drives_v4(&self) -> Result<(), CoreError> {
+        let cols = table_columns(&self.conn, "drives")?;
+        if !cols.iter().any(|c| c == "last_sync_ns") {
+            self.conn
+                .execute("ALTER TABLE drives ADD COLUMN last_sync_ns INTEGER", [])?;
+        }
         Ok(())
     }
 
@@ -635,6 +694,14 @@ impl SyncDb {
             "DELETE FROM sync_audit_log WHERE drive_id = ?1",
             params![drive_id],
         )?;
+        tx.execute(
+            "DELETE FROM active_conflicts WHERE drive_id = ?1",
+            params![drive_id],
+        )?;
+        tx.execute(
+            "DELETE FROM vault_item_meta WHERE drive_id = ?1",
+            params![drive_id],
+        )?;
         let affected = tx.execute("DELETE FROM drives WHERE drive_id = ?1", params![drive_id])?;
         tx.commit()?;
         Ok(affected > 0)
@@ -707,10 +774,11 @@ impl SyncDb {
         delta_link: Option<&str>,
     ) -> Result<(), CoreError> {
         self.ensure_drive_row(drive_id)?;
+        let now_ns = current_time_ns();
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE drives SET delta_link = ?1 WHERE drive_id = ?2",
-            params![delta_link, drive_id],
+            "UPDATE drives SET delta_link = ?1, last_sync_ns = CASE WHEN ?1 IS NOT NULL THEN ?2 ELSE last_sync_ns END WHERE drive_id = ?3",
+            params![delta_link, now_ns, drive_id],
         )?;
         if drive_id == DEFAULT_DRIVE_ID {
             match delta_link {
@@ -1202,10 +1270,11 @@ impl SyncDb {
         for item in upserts {
             upsert_item_in_tx(&tx, &drive_id, item)?;
         }
+        let now_ns = current_time_ns();
         if let Some(delta) = new_delta_link {
             tx.execute(
-                "UPDATE drives SET delta_link = ?1 WHERE drive_id = ?2",
-                params![delta, drive_id],
+                "UPDATE drives SET delta_link = ?1, last_sync_ns = ?2 WHERE drive_id = ?3",
+                params![delta, now_ns, drive_id],
             )?;
             if drive_id == DEFAULT_DRIVE_ID {
                 tx.execute(
@@ -1215,7 +1284,6 @@ impl SyncDb {
                 )?;
             }
         }
-        let now_ns = current_time_ns();
         for &(event_kind, path, item_id, detail) in audit_entries {
             let safe_detail = redact_secrets(detail);
             tx.execute(
@@ -1234,6 +1302,252 @@ impl SyncDb {
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
+
+    /// Executes SQLite `PRAGMA integrity_check` and returns all reported lines (`["ok"]` when healthy).
+    pub fn integrity_check(&self) -> Result<Vec<String>, CoreError> {
+        let mut stmt = self.conn.prepare("PRAGMA integrity_check")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Returns the last successful delta sync timestamp (`last_sync_ns`) for `drive_id`, if any.
+    pub fn get_drive_last_sync_ns(&self, drive_id: &str) -> Result<Option<i64>, CoreError> {
+        let val = self
+            .conn
+            .query_row(
+                "SELECT last_sync_ns FROM drives WHERE drive_id = ?1",
+                params![drive_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(val)
+    }
+
+    /// Lists all pending uploads for a specific `drive_id`.
+    pub fn list_pending_uploads_for_drive(
+        &self,
+        drive_id: &str,
+    ) -> Result<Vec<PendingUpload>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT local_path, upload_url, total_size, next_offset, chunk_size,
+                    quickxorhash, expiration_date_time, created_at_ns, updated_at_ns
+             FROM pending_uploads WHERE drive_id = ?1 ORDER BY local_path ASC",
+        )?;
+        let rows = stmt.query_map(params![drive_id], row_to_pending_upload)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Lists all pending downloads for a specific `drive_id`.
+    pub fn list_pending_downloads_for_drive(
+        &self,
+        drive_id: &str,
+    ) -> Result<Vec<PendingDownload>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT local_path, item_id, etag, total_size, bytes_downloaded,
+                    expected_qxh, part_path, updated_at_ns
+             FROM pending_downloads WHERE drive_id = ?1 ORDER BY local_path ASC",
+        )?;
+        let rows = stmt.query_map(params![drive_id], row_to_pending_download)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Records or updates an active conflict entry for the active drive.
+    pub fn upsert_conflict(&mut self, record: &ConflictRecord) -> Result<(), CoreError> {
+        let drive_id = if record.drive_id.is_empty() {
+            self.active_drive_id.clone()
+        } else {
+            record.drive_id.clone()
+        };
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO active_conflicts (
+                drive_id, original_path, conflict_copy_path, kind,
+                local_hash, remote_hash, detected_at_ns, resolved_at_ns, resolution
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(drive_id, original_path, conflict_copy_path) DO UPDATE SET
+                kind = excluded.kind,
+                local_hash = excluded.local_hash,
+                remote_hash = excluded.remote_hash,
+                detected_at_ns = excluded.detected_at_ns,
+                resolved_at_ns = excluded.resolved_at_ns,
+                resolution = excluded.resolution",
+            params![
+                drive_id,
+                record.original_path,
+                record.conflict_copy_path,
+                record.kind,
+                record.local_hash,
+                record.remote_hash,
+                record.detected_at_ns,
+                record.resolved_at_ns,
+                record.resolution,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lists all unresolved conflicts for the active drive ordered deterministically.
+    pub fn list_active_conflicts(&self) -> Result<Vec<ConflictRecord>, CoreError> {
+        self.list_active_conflicts_for_drive(&self.active_drive_id)
+    }
+
+    /// Lists all unresolved conflicts for `drive_id` ordered by `(original_path ASC, conflict_copy_path ASC)`.
+    pub fn list_active_conflicts_for_drive(
+        &self,
+        drive_id: &str,
+    ) -> Result<Vec<ConflictRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT drive_id, original_path, conflict_copy_path, kind,
+                    local_hash, remote_hash, detected_at_ns, resolved_at_ns, resolution
+             FROM active_conflicts
+             WHERE drive_id = ?1 AND resolved_at_ns IS NULL
+             ORDER BY original_path ASC, conflict_copy_path ASC",
+        )?;
+        let rows = stmt.query_map(params![drive_id], row_to_conflict_record)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Marks an active conflict as resolved with the chosen strategy label.
+    pub fn mark_conflict_resolved(
+        &mut self,
+        original_path: &str,
+        conflict_copy_path: &str,
+        resolution: &str,
+    ) -> Result<bool, CoreError> {
+        let now_ns = current_time_ns();
+        let tx = self.conn.transaction()?;
+        let affected = tx.execute(
+            "UPDATE active_conflicts
+             SET resolved_at_ns = ?1, resolution = ?2
+             WHERE drive_id = ?3 AND original_path = ?4 AND conflict_copy_path = ?5",
+            params![
+                now_ns,
+                resolution,
+                self.active_drive_id,
+                original_path,
+                conflict_copy_path,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Upserts encrypted vault remote metadata for a tracked item in the active drive.
+    pub fn upsert_vault_item_meta(&mut self, meta: &VaultItemMeta) -> Result<(), CoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO vault_item_meta (
+                drive_id, item_id, remote_path, remote_ciphertext_qxh, key_id_hex
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(drive_id, item_id) DO UPDATE SET
+                remote_path = excluded.remote_path,
+                remote_ciphertext_qxh = excluded.remote_ciphertext_qxh,
+                key_id_hex = excluded.key_id_hex",
+            params![
+                self.active_drive_id,
+                meta.item_id,
+                meta.remote_path,
+                meta.remote_ciphertext_qxh,
+                meta.key_id_hex,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Fetches encrypted vault remote metadata for `item_id` in the active drive.
+    pub fn get_vault_item_meta(&self, item_id: &str) -> Result<Option<VaultItemMeta>, CoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT item_id, remote_path, remote_ciphertext_qxh, key_id_hex
+                 FROM vault_item_meta WHERE drive_id = ?1 AND item_id = ?2",
+                params![self.active_drive_id, item_id],
+                row_to_vault_item_meta,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists all encrypted vault item metadata records for the active drive.
+    pub fn list_vault_item_meta(&self) -> Result<Vec<VaultItemMeta>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT item_id, remote_path, remote_ciphertext_qxh, key_id_hex
+             FROM vault_item_meta WHERE drive_id = ?1 ORDER BY item_id ASC",
+        )?;
+        let rows = stmt.query_map(params![self.active_drive_id], row_to_vault_item_meta)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes encrypted vault remote metadata for `item_id` in the active drive.
+    pub fn delete_vault_item_meta(&mut self, item_id: &str) -> Result<bool, CoreError> {
+        let tx = self.conn.transaction()?;
+        let affected = tx.execute(
+            "DELETE FROM vault_item_meta WHERE drive_id = ?1 AND item_id = ?2",
+            params![self.active_drive_id, item_id],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Counts audit log events matching `event_kind` for `drive_id`.
+    pub fn count_audit_events_for_drive(
+        &self,
+        drive_id: &str,
+        event_kind: &str,
+    ) -> Result<u64, CoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sync_audit_log WHERE drive_id = ?1 AND event_kind = ?2",
+            params![drive_id, event_kind],
+            |row| row.get(0),
+        )?;
+        Ok(i64_to_u64(count))
+    }
+}
+
+fn row_to_conflict_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConflictRecord> {
+    Ok(ConflictRecord {
+        drive_id: row.get(0)?,
+        original_path: row.get(1)?,
+        conflict_copy_path: row.get(2)?,
+        kind: row.get(3)?,
+        local_hash: row.get(4)?,
+        remote_hash: row.get(5)?,
+        detected_at_ns: row.get(6)?,
+        resolved_at_ns: row.get(7)?,
+        resolution: row.get(8)?,
+    })
+}
+
+fn row_to_vault_item_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<VaultItemMeta> {
+    Ok(VaultItemMeta {
+        item_id: row.get(0)?,
+        remote_path: row.get(1)?,
+        remote_ciphertext_qxh: row.get(2)?,
+        key_id_hex: row.get(3)?,
+    })
 }
 
 fn normalize_drive_id(drive_id: &str) -> String {

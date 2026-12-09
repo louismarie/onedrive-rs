@@ -1,0 +1,7 @@
+{
+  "kind": "conflict_resolve_keep_both",
+  "path": "notes/roadmap.txt",
+  "base_content": "roadmap-v1",
+  "local_content": "roadmap-local-variant",
+  "remote_content": "roadmap-remote-variant"
+}

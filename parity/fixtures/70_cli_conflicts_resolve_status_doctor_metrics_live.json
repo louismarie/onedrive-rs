@@ -1,0 +1,9 @@
+{
+  "kind": "cli_conflicts_vault_doctor_metrics_live",
+  "vault_key_hex": "33445566778899aabbccddeeff00112233445566778899aabbccddeeff001122",
+  "vault_file": "Vault/secrets/api_inventory.txt",
+  "vault_content": "zero-knowledge-cli-roundtrip-verified",
+  "conflict_file": "docs/shared_plan.md",
+  "local_edit": "local-cli-winner-content",
+  "remote_edit": "remote-cli-competing-content"
+}

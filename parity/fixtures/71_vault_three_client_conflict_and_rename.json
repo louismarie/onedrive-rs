@@ -1,0 +1,7 @@
+{
+  "kind": "vault_three_client_conflict_and_rename",
+  "vault_key_hex": "778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566",
+  "edit_a": "vault-secret-edit-client-a",
+  "edit_b": "vault-secret-edit-client-b",
+  "edit_c": "vault-secret-edit-client-c"
+}

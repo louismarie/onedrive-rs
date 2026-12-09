@@ -2,10 +2,12 @@
 
 use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
-    load_ignore_rules, quickxorhash_file, redact_secrets, run_watch_loop,
-    sync_local_with_mock_remote, validate_directory_tree, CredentialStore, DiskSyncClient,
-    DiskSyncConfig, DriveTarget, IgnoreRules, SyncAction, SyncConfig, SyncList, SyncRunOptions,
-    WatchConfig, WatchShutdownToken, DEFAULT_GRAPH_BASE_URL, DEFAULT_MAX_CONCURRENT_TRANSFERS,
+    collect_status_report, load_ignore_rules, quickxorhash_file, redact_secrets,
+    render_prometheus_metrics, run_doctor, run_watch_loop, sync_local_with_mock_remote,
+    validate_directory_tree, ConflictResolutionStrategy, CredentialStore, DiskSyncClient,
+    DiskSyncConfig, DriveTarget, IgnoreRules, MetricsHttpServer, SyncAction, SyncConfig, SyncDb,
+    SyncList, SyncRunOptions, VaultKey, VaultKeyRing, WatchConfig, WatchShutdownToken,
+    DEFAULT_GRAPH_BASE_URL, DEFAULT_MAX_CONCURRENT_TRANSFERS, STATE_DB_FILENAME,
 };
 use serde::Serialize;
 use std::fs;
@@ -103,6 +105,14 @@ enum Command {
         #[arg(long)]
         sync_list: Option<PathBuf>,
 
+        /// Optional client-side zero-knowledge AES-256-GCM vault key (`hex:<64hex>`, `file:<path>`, or passphrase)
+        #[arg(long)]
+        vault_key: Option<String>,
+
+        /// Optional subfolder prefix to encrypt when `--vault-key` is supplied (default: encrypt entire root)
+        #[arg(long)]
+        vault_folder: Option<String>,
+
         /// Host label used for deterministic conflict copy filenames
         #[arg(long, default_value = "local")]
         host: String,
@@ -152,6 +162,14 @@ enum Command {
         /// Optional download bandwidth limit in bytes/sec
         #[arg(long)]
         max_download_bps: Option<u64>,
+
+        /// Optional client-side vault key for decrypting encrypted vault files during hydration
+        #[arg(long)]
+        vault_key: Option<String>,
+
+        /// Optional vault subfolder prefix paired with `--vault-key`
+        #[arg(long)]
+        vault_folder: Option<String>,
 
         /// Output structured JSON result
         #[arg(long)]
@@ -299,6 +317,14 @@ enum Command {
         #[arg(long)]
         sync_list: Option<PathBuf>,
 
+        /// Optional client-side zero-knowledge AES-256-GCM vault key
+        #[arg(long)]
+        vault_key: Option<String>,
+
+        /// Optional subfolder prefix to encrypt when `--vault-key` is supplied
+        #[arg(long)]
+        vault_folder: Option<String>,
+
         /// Host label used for deterministic conflict copy filenames
         #[arg(long, default_value = "local")]
         host: String,
@@ -322,6 +348,128 @@ enum Command {
         /// Output structured JSON watch summary upon clean shutdown
         #[arg(long)]
         json: bool,
+    },
+
+    /// List active unresolved sync conflicts recorded in the SQLite WAL database
+    Conflicts {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Output active conflicts as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Explicitly resolve an active sync conflict (`keep-local`, `keep-remote`, or `keep-both`)
+    Resolve {
+        /// Drive-relative path of the conflicted file (original path or conflict copy path)
+        path: String,
+
+        /// Resolution strategy: `keep-local`, `keep-remote`, or `keep-both`
+        #[arg(long)]
+        strategy: String,
+
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Microsoft Graph API base URL
+        #[arg(long, default_value = DEFAULT_GRAPH_BASE_URL)]
+        graph_url: String,
+
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Optional path to a 0600 OAuth2 credential JSON file
+        #[arg(long)]
+        credentials: Option<PathBuf>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Optional client-side vault key when resolving conflicts inside an encrypted vault
+        #[arg(long)]
+        vault_key: Option<String>,
+
+        /// Optional vault subfolder prefix paired with `--vault-key`
+        #[arg(long)]
+        vault_folder: Option<String>,
+
+        /// Output structured JSON resolution report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show per-drive sync status, hydrated vs CloudOnly bytes, pending queues, conflicts, and last delta timestamp
+    Status {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Output structured JSON status report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Run SQLite integrity_check, orphan `.part`/temp cleanup, and broken symlink/policy diagnostics
+    Doctor {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Inspect only without deleting orphan `.part`/temp files or stale pending rows
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Output structured JSON doctor report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Output Prometheus 0.0.4 text metrics (or serve live HTTP `/metrics` & `/healthz` with `--listen`)
+    Metrics {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional TCP bind address to serve live HTTP `/metrics` & `/healthz` (e.g. `127.0.0.1:9108`)
+        #[arg(long)]
+        listen: Option<String>,
     },
 }
 
@@ -369,6 +517,22 @@ fn apply_credentials(
         cfg.graph_config.access_token = Some(tok);
     }
     Ok(())
+}
+
+fn apply_vault(
+    cfg: &mut DiskSyncConfig,
+    vault_key: Option<String>,
+    vault_folder: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(spec) = vault_key {
+        let key = VaultKey::parse_spec(&spec)?;
+        cfg.vault_keyring = Some(VaultKeyRing::new(key, vault_folder));
+    }
+    Ok(())
+}
+
+fn resolve_db_path(local: &std::path::Path, db: Option<PathBuf>) -> PathBuf {
+    db.unwrap_or_else(|| local.join(STATE_DB_FILENAME))
 }
 
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
@@ -445,6 +609,8 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             max_download_bps,
             max_concurrent,
             sync_list,
+            vault_key,
+            vault_folder,
             host,
             dry_run,
             json,
@@ -489,6 +655,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 cfg.files_on_demand = files_on_demand;
                 cfg.sync_config.sync_list = explicit_sync_list;
                 apply_credentials(&mut cfg, token, credentials)?;
+                apply_vault(&mut cfg, vault_key, vault_folder)?;
                 if let Some(db_path) = db {
                     cfg.db_path = db_path;
                 }
@@ -536,12 +703,15 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             drive_id,
             site_id,
             max_download_bps,
+            vault_key,
+            vault_folder,
             json,
         }) => {
             let mut cfg = DiskSyncConfig::new(&local, "local", graph_url);
             cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
             cfg.graph_config.max_download_bps = max_download_bps;
             apply_credentials(&mut cfg, token, credentials)?;
+            apply_vault(&mut cfg, vault_key, vault_folder)?;
             if let Some(db_path) = db {
                 cfg.db_path = db_path;
             }
@@ -696,6 +866,8 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             max_download_bps,
             max_concurrent,
             sync_list,
+            vault_key,
+            vault_folder,
             host,
             debounce_ms,
             poll_interval_ms,
@@ -710,6 +882,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             cfg.graph_config.max_concurrent_transfers = max_concurrent;
             cfg.files_on_demand = files_on_demand;
             apply_credentials(&mut cfg, token, credentials)?;
+            apply_vault(&mut cfg, vault_key, vault_folder)?;
             if let Some(db_path) = db {
                 cfg.db_path = db_path;
             }
@@ -742,9 +915,173 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Some(Command::Conflicts {
+            local,
+            db,
+            drive_id,
+            site_id,
+            json,
+        }) => {
+            let target = build_drive_target(site_id, drive_id)?;
+            let db_path = resolve_db_path(&local, db);
+            let sync_db = SyncDb::open_for_drive(&db_path, &target.db_drive_id())?;
+            let conflicts = sync_db.list_active_conflicts()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&conflicts)?);
+            } else if conflicts.is_empty() {
+                println!(
+                    "OK: 0 active conflicts for drive '{}'.",
+                    sync_db.active_drive_id()
+                );
+            } else {
+                println!(
+                    "ACTIVE CONFLICTS ({}) for drive '{}':",
+                    conflicts.len(),
+                    sync_db.active_drive_id()
+                );
+                for c in &conflicts {
+                    println!(
+                        "  [{}] {} <-> {} (local_qxh={}, remote_qxh={})",
+                        c.kind,
+                        c.original_path,
+                        c.conflict_copy_path,
+                        c.local_hash.as_deref().unwrap_or("-"),
+                        c.remote_hash.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Resolve {
+            path,
+            strategy,
+            local,
+            graph_url,
+            token,
+            credentials,
+            db,
+            drive_id,
+            site_id,
+            vault_key,
+            vault_folder,
+            json,
+        }) => {
+            let parsed_strategy = ConflictResolutionStrategy::parse(&strategy)?;
+            let mut cfg = DiskSyncConfig::new(&local, "local", graph_url);
+            cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
+            apply_credentials(&mut cfg, token, credentials)?;
+            apply_vault(&mut cfg, vault_key, vault_folder)?;
+            if let Some(db_path) = db {
+                cfg.db_path = db_path;
+            }
+            let mut client = DiskSyncClient::open(cfg)?;
+            let report = client.resolve_conflict(&path, parsed_strategy)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "[RESOLVED] drive='{}' path='{}' strategy={} kept={:?} removed={:?} remote_updated={}",
+                    report.drive_id,
+                    report.original_path,
+                    report.strategy.as_str(),
+                    report.kept_paths,
+                    report.removed_paths,
+                    report.remote_updated
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Status { local, db, json }) => {
+            let db_path = resolve_db_path(&local, db);
+            let sync_db = SyncDb::open(&db_path)?;
+            let report = collect_status_report(&sync_db)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "onedrive-rs v{} | schema=v{} | journal={} | drives={} | active_conflicts={} | healthy={}",
+                    report.version,
+                    report.schema_version,
+                    report.journal_mode,
+                    report.total_drives,
+                    report.total_active_conflicts,
+                    report.healthy
+                );
+                for d in &report.drives {
+                    println!(
+                        "  drive='{}' files={} (hydrated={} [{} B], pinned={} [{} B], cloud_only={} [{} B]) pending_up={} pending_dl={} conflicts={} cycles={}",
+                        d.drive_id,
+                        d.tracked_files,
+                        d.hydrated_files,
+                        d.hydrated_bytes,
+                        d.pinned_files,
+                        d.pinned_bytes,
+                        d.cloud_only_files,
+                        d.cloud_only_bytes,
+                        d.pending_uploads,
+                        d.pending_downloads,
+                        d.active_conflicts,
+                        d.total_sync_cycles
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Doctor {
+            local,
+            db,
+            dry_run,
+            json,
+        }) => {
+            let db_path = resolve_db_path(&local, db);
+            let mut sync_db = SyncDb::open(&db_path)?;
+            let report = run_doctor(&mut sync_db, &local, !dry_run)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let status = if report.ok { "HEALTHY" } else { "ISSUES" };
+                println!(
+                    "[DOCTOR:{status}] sqlite_integrity={} journal={} orphan_parts_found={} orphan_parts_removed={} stale_dl_removed={} broken_symlinks={} escaping_symlinks={} policy_violations={} case_collisions={} active_conflicts={}",
+                    report.sqlite_integrity_ok,
+                    report.journal_mode,
+                    report.orphan_part_files_found.len(),
+                    report.orphan_part_files_removed.len(),
+                    report.stale_pending_downloads_removed,
+                    report.broken_symlinks.len(),
+                    report.escaping_symlinks.len(),
+                    report.policy_violations,
+                    report.case_collisions,
+                    report.active_conflicts
+                );
+            }
+            if report.ok {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
+        Some(Command::Metrics { local, db, listen }) => {
+            let db_path = resolve_db_path(&local, db);
+            if let Some(addr) = listen {
+                let server = MetricsHttpServer::start(&addr, db_path)?;
+                println!(
+                    "Serving Prometheus metrics at {} (healthz at {})",
+                    server.metrics_url(),
+                    server.healthz_url()
+                );
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                }
+            } else {
+                let sync_db = SyncDb::open(&db_path)?;
+                let report = collect_status_report(&sync_db)?;
+                print!("{}", render_prometheus_metrics(&report));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         None => {
             println!(
-                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync`, `hydrate`, `dehydrate`, `pin`, `unpin`, `watch` (use `--help` for details).",
+                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync`, `hydrate`, `dehydrate`, `pin`, `unpin`, `watch`, `conflicts`, `resolve`, `status`, `doctor`, `metrics` (use `--help` for details).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(ExitCode::SUCCESS)

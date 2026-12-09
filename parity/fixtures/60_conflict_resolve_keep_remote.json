@@ -1,0 +1,7 @@
+{
+  "kind": "conflict_resolve_keep_remote",
+  "path": "docs/budget.csv",
+  "base_content": "q1,100",
+  "local_content": "q1,150-local-draft",
+  "remote_content": "q1,200-remote-final"
+}

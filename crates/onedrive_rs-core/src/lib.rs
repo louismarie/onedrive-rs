@@ -12,12 +12,14 @@ pub mod graph;
 pub mod http_graph;
 pub mod journal;
 pub mod local_sync;
+pub mod observability;
 pub mod policy;
 pub mod quickxorhash;
 pub mod security;
 pub mod simulator;
 pub mod sync_engine;
 pub mod transfer;
+pub mod vault;
 pub mod watch;
 
 pub use auth::{
@@ -25,12 +27,13 @@ pub use auth::{
     TokenManager, TokenManagerStats, DEFAULT_OAUTH2_TOKEN_ENDPOINT, REDACTED_MARKER,
 };
 pub use db::{
-    current_time_ns, AuditLogEntry, DriveRecord, PendingDownload, PendingUpload, PlaceholderState,
-    SyncDb, TrackedItem, DB_SCHEMA_VERSION, DEFAULT_DRIVE_ID, STATE_DB_FILENAME,
+    current_time_ns, AuditLogEntry, ConflictRecord, DriveRecord, PendingDownload, PendingUpload,
+    PlaceholderState, SyncDb, TrackedItem, VaultItemMeta, DB_SCHEMA_VERSION, DEFAULT_DRIVE_ID,
+    STATE_DB_FILENAME,
 };
 pub use disk_sync::{
-    DehydrationReport, DiskSyncClient, DiskSyncConfig, DiskSyncReport, MultiDriveManager,
-    SyncRunOptions,
+    ConflictResolutionReport, ConflictResolutionStrategy, DehydrationReport, DiskSyncClient,
+    DiskSyncConfig, DiskSyncReport, MultiDriveManager, SyncRunOptions, VaultRotationReport,
 };
 pub use error::CoreError;
 pub use graph::{
@@ -50,6 +53,10 @@ pub use journal::{
 pub use local_sync::{
     load_ignore_rules, load_sync_list, scan_directory_tree, scan_directory_tree_with_report,
     sync_local_with_mock_remote, LocalSyncReport, STATE_JOURNAL_FILENAME,
+};
+pub use observability::{
+    collect_status_report, render_prometheus_metrics, run_doctor, DoctorReport, DriveStatusSummary,
+    MetricsHttpServer, SyncStatusReport,
 };
 pub use policy::{
     glob_match, normalize_rel_path, validate_directory_tree, validate_path, validate_paths,
@@ -76,6 +83,12 @@ pub use sync_engine::{
 pub use transfer::{
     RateLimiter, RateLimiterStats, TokenBucket, TransferPool, DEFAULT_MAX_CONCURRENT_TRANSFERS,
     MAX_CONCURRENT_TRANSFERS_LIMIT,
+};
+pub use vault::{
+    aes256_gcm_decrypt, aes256_gcm_encrypt, base32_decode, base32_encode_lower, hkdf_sha256_32,
+    hmac_sha256, pbkdf2_hmac_sha256_32, sha256, Sha256, VaultKey, VaultKeyRing, AES_GCM_NONCE_LEN,
+    AES_GCM_TAG_LEN, DEFAULT_VAULT_CHUNK_SIZE, MAX_VAULT_CHUNK_SIZE, VAULT_FILE_MAGIC,
+    VAULT_FORMAT_VERSION, VAULT_HEADER_LEN, VAULT_SEGMENT_PREFIX,
 };
 pub use watch::{
     is_editor_temp_path, run_watch_loop, CoalescedEvent, CoalescedEventKind, EventCoalescer,

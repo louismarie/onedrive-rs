@@ -225,3 +225,76 @@ fn cli_exposes_hydrate_dehydrate_bandwidth_and_multi_drive_flags() {
     assert!(d_txt.contains("--max-cache-bytes"));
     assert!(d_txt.contains("--drive-id"));
 }
+
+#[test]
+fn cli_exposes_vault_conflicts_resolve_status_doctor_and_metrics() {
+    let sync_help = Command::new(bin())
+        .args(["sync", "--help"])
+        .output()
+        .expect("sync help");
+    assert!(sync_help.status.success());
+    let s_txt = String::from_utf8(sync_help.stdout).expect("utf8");
+    assert!(s_txt.contains("--vault-key"));
+    assert!(s_txt.contains("--vault-folder"));
+
+    let resolve_help = Command::new(bin())
+        .args(["resolve", "--help"])
+        .output()
+        .expect("resolve help");
+    assert!(resolve_help.status.success());
+    let r_txt = String::from_utf8(resolve_help.stdout).expect("utf8");
+    assert!(r_txt.contains("--strategy"));
+    assert!(r_txt.contains("--vault-key"));
+
+    let dir = temp_dir("obs-cli");
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join("stale.part"), b"orphan").expect("write orphan");
+
+    // Initialize empty SQLite DB via `status --json`, clean orphan via `doctor --json`, and check `metrics` + `conflicts --json`
+    let st = Command::new(bin())
+        .args(["status", "--local", dir.to_str().expect("utf8"), "--json"])
+        .output()
+        .expect("status");
+    assert!(st.status.success());
+    let st_json: serde_json::Value = serde_json::from_slice(&st.stdout).expect("status json");
+    assert_eq!(st_json["healthy"].as_bool(), Some(true));
+
+    let cf = Command::new(bin())
+        .args([
+            "conflicts",
+            "--local",
+            dir.to_str().expect("utf8"),
+            "--json",
+        ])
+        .output()
+        .expect("conflicts");
+    assert!(cf.status.success());
+    let cf_json: serde_json::Value = serde_json::from_slice(&cf.stdout).expect("conflicts json");
+    assert_eq!(cf_json.as_array().map(Vec::len), Some(0));
+
+    let doc = Command::new(bin())
+        .args(["doctor", "--local", dir.to_str().expect("utf8"), "--json"])
+        .output()
+        .expect("doctor");
+    assert!(doc.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc.stdout).expect("doctor json");
+    assert_eq!(doc_json["sqlite_integrity_ok"].as_bool(), Some(true));
+    assert_eq!(
+        doc_json["orphan_part_files_removed"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    assert!(!dir.join("stale.part").exists());
+
+    let met = Command::new(bin())
+        .args(["metrics", "--local", dir.to_str().expect("utf8")])
+        .output()
+        .expect("metrics");
+    assert!(met.status.success());
+    let m_txt = String::from_utf8(met.stdout).expect("utf8");
+    assert!(m_txt.contains("onedrive_rs_up 1"));
+    assert!(m_txt.contains("onedrive_rs_active_conflicts{drive_id=\"me\"} 0"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,13 @@
+{
+  "kind": "observability_status_json",
+  "personal_files": {
+    "notes/todo.md": "1. Ship v0.2.0\n2. Celebrate\n",
+    "photos/index.txt": "album-2026-summary"
+  },
+  "sp_site_id": "site-eng-01",
+  "sp_drive_id": "sp-drive-eng",
+  "sp_files": {
+    "specs/architecture.md": "Enterprise SharePoint Files On-Demand cloud-only spec payload",
+    "releases/v2_plan.txt": "Release schedule and verification checklist"
+  }
+}

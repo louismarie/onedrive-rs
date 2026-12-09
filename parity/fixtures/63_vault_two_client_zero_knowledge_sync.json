@@ -1,0 +1,20 @@
+{
+  "kind": "vault_two_client_zero_knowledge_sync",
+  "vault_key_hex": "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
+  "vault_folder": "Vault",
+  "secret_files": {
+    "Vault/HR/compensation_2026.csv": "employee,salary\nalice,195000\nbob,188000\n",
+    "Vault/Keys/recovery_codes.txt": "recovery-code-alpha-991234"
+  },
+  "public_files": {
+    "Public/changelog.md": "# Public Changelog\n- v0.2.0\n"
+  },
+  "forbidden_server_substrings": [
+    "compensation",
+    "alice",
+    "195000",
+    "recovery-code-alpha",
+    "HR",
+    "Keys"
+  ]
+}

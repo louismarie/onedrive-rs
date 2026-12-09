@@ -1,0 +1,12 @@
+{
+  "kind": "observability_prometheus_metrics",
+  "required_metrics": [
+    "onedrive_rs_up 1",
+    "onedrive_rs_tracked_files{drive_id=\"me\"} 2",
+    "onedrive_rs_hydrated_files{drive_id=\"me\"} 2",
+    "onedrive_rs_hydrated_bytes{drive_id=\"me\"} 4109",
+    "onedrive_rs_active_conflicts{drive_id=\"me\"} 0",
+    "onedrive_rs_sync_cycles_total{drive_id=\"me\"} 1",
+    "onedrive_rs_downloads_total{drive_id=\"me\"} 2"
+  ]
+}

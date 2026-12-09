@@ -1,0 +1,10 @@
+{
+  "kind": "observability_doctor_repair",
+  "orphan_files": [
+    "aborted_download.part",
+    "sub/stale.onedrive-rs.part",
+    ".onedrive-rs-tmp-crashed-write"
+  ],
+  "active_part_name": "active.bin.onedrive-rs.part",
+  "bad_policy_name": "CON.txt"
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "conflict_resolve_keep_local",
+  "path": "docs/spec.md",
+  "base_content": "spec-v1-base",
+  "local_content": "spec-local-authoritative",
+  "remote_content": "spec-remote-competing"
+}

@@ -1,0 +1,5 @@
+{
+  "kind": "vault_zero_key_leak",
+  "raw_hex_key": "deadbeefcafebabe0123456789abcdefdeadbeefcafebabe0123456789abcdef",
+  "raw_passphrase": "ultra-secret-passphrase-never-leak-9942"
+}

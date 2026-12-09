@@ -1,0 +1,10 @@
+{
+  "kind": "scale_20000_disk_sqlite",
+  "file_count": 20000,
+  "dir_buckets": 100,
+  "local_modifies": 100,
+  "remote_modifies": 100,
+  "local_renames": 50,
+  "conflicts": 20,
+  "max_total_ms": 30000
+}

@@ -509,22 +509,50 @@ fn push_secret(secrets: &mut Vec<String>, candidate: &str) {
     }
 }
 
-/// Redacts standard OAuth2 bearer tokens, JSON secret fields, and form-encoded secret values.
+/// Redacts standard OAuth2 bearer tokens, JSON secret fields, vault keys, and form-encoded secret values.
 #[must_use]
 pub fn redact_secrets(input: &str) -> String {
     let mut s = input.to_string();
     s = redact_bearer_tokens(&s);
+    s = redact_cli_flag_secret(&s, "--vault-key");
     for key in [
         "access_token",
         "refresh_token",
         "client_secret",
         "id_token",
         "authorization",
+        "vault_key",
+        "vault-key",
+        "passphrase",
     ] {
         s = redact_json_field(&s, key);
         s = redact_kv_field(&s, key);
     }
     s
+}
+
+fn redact_cli_flag_secret(input: &str, flag: &str) -> String {
+    let needle = format!("{flag} ");
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = find_ascii_case_insensitive(rest, &needle) {
+        let end = pos + needle.len();
+        if let Some(prefix) = rest.get(..end) {
+            out.push_str(prefix);
+        }
+        let after = rest.get(end..).unwrap_or("");
+        let val_len = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+            })
+            .unwrap_or(after.len());
+        if val_len > 0 {
+            out.push_str(REDACTED_MARKER);
+        }
+        rest = after.get(val_len..).unwrap_or("");
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Redacts all exact strings in `secrets` as well as standard OAuth2 patterns.

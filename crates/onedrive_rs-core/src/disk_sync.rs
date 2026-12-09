@@ -1,7 +1,7 @@
 use crate::auth::TokenManager;
 use crate::db::{
-    current_time_ns, DriveRecord, PendingDownload, PendingUpload, PlaceholderState, SyncDb,
-    TrackedItem, STATE_DB_FILENAME,
+    current_time_ns, ConflictRecord, DriveRecord, PendingDownload, PendingUpload, PlaceholderState,
+    SyncDb, TrackedItem, VaultItemMeta, STATE_DB_FILENAME,
 };
 use crate::graph::{
     DeltaAccumulator, DriveItem, FileFacet, FolderFacet, HashesFacet, ItemReference,
@@ -12,8 +12,9 @@ use crate::http_graph::{
     ResumableDownloadResult,
 };
 use crate::local_sync::{load_ignore_rules, load_sync_list, scan_directory_tree_with_report};
-use crate::policy::SyncList;
-use crate::quickxorhash::quickxorhash_file;
+use crate::observability::{collect_status_report, run_doctor, DoctorReport, SyncStatusReport};
+use crate::policy::{normalize_rel_path, SyncList};
+use crate::quickxorhash::{quickxorhash_base64, quickxorhash_file};
 use crate::security::{
     apply_executable_bit, is_file_executable, preserve_permissions_before_rename,
     resolve_confined_path, SkippedLocalEntry,
@@ -23,6 +24,7 @@ use crate::sync_engine::{
     SyncPlan,
 };
 use crate::transfer::{RateLimiter, TransferPool};
+use crate::vault::{VaultKey, VaultKeyRing};
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +49,10 @@ pub struct DiskSyncConfig {
     /// metadata placeholders until explicitly hydrated via `hydrate_file`.
     #[serde(default)]
     pub files_on_demand: bool,
+    /// Optional client-side zero-knowledge AES-256-GCM + HMAC encrypted vault keyring.
+    /// Skipped during JSON serialization to uphold zero-key-leak invariants.
+    #[serde(skip)]
+    pub vault_keyring: Option<VaultKeyRing>,
 }
 
 impl DiskSyncConfig {
@@ -68,6 +74,7 @@ impl DiskSyncConfig {
             },
             graph_config: HttpGraphConfig::with_base_url(graph_base_url),
             files_on_demand: false,
+            vault_keyring: None,
         }
     }
 
@@ -92,8 +99,77 @@ impl DiskSyncConfig {
             },
             graph_config,
             files_on_demand: false,
+            vault_keyring: None,
         }
     }
+
+    /// Attaches an optional client-side zero-knowledge encrypted vault keyring.
+    #[must_use]
+    pub fn with_vault(mut self, keyring: VaultKeyRing) -> Self {
+        self.vault_keyring = Some(keyring);
+        self
+    }
+}
+
+/// Strategy for explicit conflict resolution via `onedrive-rs resolve <path> --strategy ...`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConflictResolutionStrategy {
+    /// Promote the preserved local conflict copy to replace the original path locally & remotely.
+    KeepLocal,
+    /// Keep the remote version at the original path and discard the conflict copy locally & remotely.
+    KeepRemote,
+    /// Keep both the original file and the conflict copy as independent synced files.
+    KeepBoth,
+}
+
+impl ConflictResolutionStrategy {
+    /// Canonical CLI string label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KeepLocal => "keep-local",
+            Self::KeepRemote => "keep-remote",
+            Self::KeepBoth => "keep-both",
+        }
+    }
+
+    /// Parses a CLI strategy flag (`keep-local`, `keep-remote`, `keep-both`).
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "keep-local" | "keep_local" => Ok(Self::KeepLocal),
+            "keep-remote" | "keep_remote" => Ok(Self::KeepRemote),
+            "keep-both" | "keep_both" => Ok(Self::KeepBoth),
+            other => Err(CoreError::ConflictResolution {
+                path: String::new(),
+                reason: format!(
+                    "invalid strategy '{other}' (expected keep-local, keep-remote, or keep-both)"
+                ),
+            }),
+        }
+    }
+}
+
+/// Structured report returned by `DiskSyncClient::resolve_conflict`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConflictResolutionReport {
+    pub drive_id: String,
+    pub original_path: String,
+    pub conflict_copy_path: String,
+    pub strategy: ConflictResolutionStrategy,
+    pub kept_paths: Vec<String>,
+    pub removed_paths: Vec<String>,
+    pub remote_updated: bool,
+}
+
+/// Structured report returned by `DiskSyncClient::rotate_vault_key`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultRotationReport {
+    pub drive_id: String,
+    pub old_key_id: String,
+    pub new_key_id: String,
+    pub files_reencrypted: usize,
+    pub old_remote_objects_deleted: usize,
 }
 
 /// Optional execution controls for `DiskSyncClient::sync_once_with_options`.
@@ -235,6 +311,285 @@ impl DiskSyncClient {
         self.config.files_on_demand = enabled;
     }
 
+    /// Configures or clears the optional client-side encrypted vault keyring.
+    pub fn set_vault_keyring(&mut self, keyring: Option<VaultKeyRing>) {
+        self.config.vault_keyring = keyring;
+    }
+
+    /// Returns a reference to the configured encrypted vault keyring, if any.
+    #[must_use]
+    pub fn vault_keyring(&self) -> Option<&VaultKeyRing> {
+        self.config.vault_keyring.as_ref()
+    }
+
+    /// Lists all active unresolved conflicts tracked in SQLite for this drive.
+    pub fn list_conflicts(&self) -> Result<Vec<ConflictRecord>, CoreError> {
+        self.db.list_active_conflicts()
+    }
+
+    /// Returns a structured `SyncStatusReport` across all drives registered in this client's DB.
+    pub fn status_report(&self) -> Result<SyncStatusReport, CoreError> {
+        collect_status_report(&self.db)
+    }
+
+    /// Runs `doctor` health diagnostics (SQLite integrity, orphan `.part` cleanup, symlink & policy scan).
+    pub fn doctor(&mut self, repair: bool) -> Result<DoctorReport, CoreError> {
+        let root = self.config.root_dir.clone();
+        run_doctor(&mut self.db, &root, repair)
+    }
+
+    /// Explicitly resolves an active sync conflict using `keep-local`, `keep-remote`, or `keep-both`,
+    /// cleanly updating local disk, SQLite WAL state, and remote Microsoft Graph.
+    pub fn resolve_conflict(
+        &mut self,
+        target_path: &str,
+        strategy: ConflictResolutionStrategy,
+    ) -> Result<ConflictResolutionReport, CoreError> {
+        let norm_target = normalize_rel_path(target_path);
+        let conflicts = self.db.list_active_conflicts()?;
+        let Some(conflict) = conflicts
+            .into_iter()
+            .find(|c| c.original_path == norm_target || c.conflict_copy_path == norm_target)
+        else {
+            return Err(CoreError::ConflictNotFound { path: norm_target });
+        };
+
+        let drive_id = self.db.active_drive_id().to_string();
+        let orig = conflict.original_path.clone();
+        let copy = conflict.conflict_copy_path.clone();
+        let mut kept_paths = Vec::new();
+        let mut removed_paths = Vec::new();
+        let mut remote_updated = false;
+        let mut chunks_uploaded = 0usize;
+        let mut uploads_resumed = 0usize;
+
+        match strategy {
+            ConflictResolutionStrategy::KeepLocal => {
+                let copy_disk = resolve_confined_path(&self.config.root_dir, &copy)?;
+                if !copy_disk.is_file() {
+                    if self.db.get_item_by_path(&copy)?.is_some() {
+                        let _ = self.hydrate_file(&copy)?;
+                    } else {
+                        return Err(CoreError::ConflictResolution {
+                            path: orig,
+                            reason: format!("conflict copy '{copy}' is missing on disk"),
+                        });
+                    }
+                }
+                let orig_disk = resolve_confined_path(&self.config.root_dir, &orig)?;
+                copy_file_atomic(&copy_disk, &orig_disk)?;
+
+                // Upload promoted local version to original path on remote Graph.
+                let upload_res = self.upload_file_with_resume(
+                    &orig,
+                    None,
+                    None,
+                    &mut chunks_uploaded,
+                    &mut uploads_resumed,
+                )?;
+                match upload_res {
+                    UploadOutcome::Completed {
+                        item,
+                        plain_override,
+                    } => {
+                        let tracked = self.drive_item_to_tracked_with_plain(
+                            &item,
+                            &orig,
+                            PlaceholderState::Hydrated,
+                            false,
+                            Some(current_time_ns()),
+                            plain_override,
+                        );
+                        self.db.upsert_item(&tracked)?;
+                        remote_updated = true;
+                    }
+                    UploadOutcome::CrashedMidUpload => {
+                        return Err(CoreError::ConflictResolution {
+                            path: orig,
+                            reason: "upload interrupted while resolving conflict".into(),
+                        });
+                    }
+                }
+
+                // Remove conflict copy remotely and locally.
+                if let Some(copy_tracked) = self.db.get_item_by_path(&copy)? {
+                    let _ = self.graph.delete_item(&copy_tracked.item_id, None);
+                    let _ = self.db.delete_vault_item_meta(&copy_tracked.item_id);
+                    remote_updated = true;
+                }
+                if copy_disk.is_file() {
+                    fs::remove_file(&copy_disk)?;
+                }
+                let _ = self.db.delete_item_by_path(&copy)?;
+
+                kept_paths.push(orig.clone());
+                removed_paths.push(copy.clone());
+            }
+            ConflictResolutionStrategy::KeepRemote => {
+                let orig_disk = resolve_confined_path(&self.config.root_dir, &orig)?;
+                if !orig_disk.is_file() && self.db.get_item_by_path(&orig)?.is_some() {
+                    let _ = self.hydrate_file(&orig)?;
+                }
+                let copy_disk = resolve_confined_path(&self.config.root_dir, &copy)?;
+                if let Some(copy_tracked) = self.db.get_item_by_path(&copy)? {
+                    let _ = self.graph.delete_item(&copy_tracked.item_id, None);
+                    let _ = self.db.delete_vault_item_meta(&copy_tracked.item_id);
+                    remote_updated = true;
+                }
+                if copy_disk.is_file() {
+                    fs::remove_file(&copy_disk)?;
+                }
+                let _ = self.db.delete_item_by_path(&copy)?;
+
+                kept_paths.push(orig.clone());
+                removed_paths.push(copy.clone());
+            }
+            ConflictResolutionStrategy::KeepBoth => {
+                kept_paths.push(orig.clone());
+                kept_paths.push(copy.clone());
+                kept_paths.sort();
+            }
+        }
+
+        let _ = self
+            .db
+            .mark_conflict_resolved(&orig, &copy, strategy.as_str())?;
+        self.db.append_audit(
+            "conflict_resolved",
+            Some(&orig),
+            None,
+            &format!(
+                "resolved conflict '{orig}' / '{copy}' with strategy={}",
+                strategy.as_str()
+            ),
+        )?;
+
+        Ok(ConflictResolutionReport {
+            drive_id,
+            original_path: orig,
+            conflict_copy_path: copy,
+            strategy,
+            kept_paths,
+            removed_paths,
+            remote_updated,
+        })
+    }
+
+    /// Rotates the active client-side vault key to `new_key`, re-encrypting all tracked vault
+    /// files under the new key & HMAC path mapping and deleting old remote ciphertext objects.
+    pub fn rotate_vault_key(
+        &mut self,
+        new_key: VaultKey,
+    ) -> Result<VaultRotationReport, CoreError> {
+        let old_key_id = {
+            let Some(ring) = self.config.vault_keyring.as_mut() else {
+                return Err(CoreError::VaultCrypto(
+                    "vault encryption is not enabled on this client".into(),
+                ));
+            };
+            let old_id = ring.active_key().key_id_hex();
+            ring.rotate_to(new_key);
+            old_id
+        };
+        let new_key_id = self
+            .config
+            .vault_keyring
+            .as_ref()
+            .map(|r| r.active_key().key_id_hex())
+            .unwrap_or_default();
+
+        let drive_id = self.db.active_drive_id().to_string();
+        let tracked_items = self.db.list_items()?;
+        let mut files_reencrypted = 0usize;
+        let mut old_remote_objects_deleted = 0usize;
+        let mut chunks_uploaded = 0usize;
+        let mut uploads_resumed = 0usize;
+
+        for item in &tracked_items {
+            if item.is_dir || !self.is_vault_path(&item.path) {
+                continue;
+            }
+            let local_path = resolve_confined_path(&self.config.root_dir, &item.path)?;
+            if item.placeholder_state.is_cloud_only() || !local_path.is_file() {
+                let _ = self.hydrate_file(&item.path)?;
+            }
+
+            let old_item_id = item.item_id.clone();
+            let outcome = self.upload_file_with_resume(
+                &item.path,
+                None,
+                None,
+                &mut chunks_uploaded,
+                &mut uploads_resumed,
+            )?;
+            if let UploadOutcome::Completed {
+                item: new_di,
+                plain_override,
+            } = outcome
+            {
+                let new_tracked = self.drive_item_to_tracked_with_plain(
+                    &new_di,
+                    &item.path,
+                    item.placeholder_state,
+                    item.is_executable,
+                    Some(current_time_ns()),
+                    plain_override,
+                );
+                let new_item_id = new_tracked.item_id.clone();
+                self.db.upsert_item(&new_tracked)?;
+                files_reencrypted += 1;
+
+                if old_item_id != new_item_id {
+                    let _ = self.graph.delete_item(&old_item_id, None);
+                    let _ = self.db.delete_vault_item_meta(&old_item_id);
+                    old_remote_objects_deleted += 1;
+                }
+            }
+        }
+
+        // Remove old encrypted directory placeholders that are now superseded by rotated paths.
+        for item in &tracked_items {
+            if item.is_dir && self.is_vault_path(&item.path) {
+                let _ = self.graph.delete_item(&item.item_id, None);
+                let _ = self.db.delete_vault_item_meta(&item.item_id);
+                let _ = self.db.delete_item_by_id(&item.item_id);
+            }
+        }
+
+        // Force full delta re-enumeration next cycle to align cursor cleanly with rotated remote items.
+        self.db.set_delta_link(None)?;
+        self.db.append_audit(
+            "vault_key_rotated",
+            None,
+            None,
+            &format!(
+                "rotated vault key {old_key_id} -> {new_key_id} (reencrypted={files_reencrypted}, old_deleted={old_remote_objects_deleted})"
+            ),
+        )?;
+
+        Ok(VaultRotationReport {
+            drive_id,
+            old_key_id,
+            new_key_id,
+            files_reencrypted,
+            old_remote_objects_deleted,
+        })
+    }
+
+    fn is_vault_path(&self, rel_path: &str) -> bool {
+        self.config
+            .vault_keyring
+            .as_ref()
+            .is_some_and(|ring| ring.is_path_in_vault(rel_path))
+    }
+
+    fn to_remote_path(&self, rel_path: &str) -> Result<String, CoreError> {
+        match &self.config.vault_keyring {
+            Some(ring) if ring.is_path_in_vault(rel_path) => ring.encrypt_rel_path(rel_path),
+            _ => Ok(rel_path.to_string()),
+        }
+    }
+
     /// Records a deterministic access timestamp (`last_accessed_ns`) for LRU dehydration ordering.
     pub fn touch_file_access(
         &mut self,
@@ -293,12 +648,56 @@ impl DiskSyncClient {
 
         // 2. Seed DeltaAccumulator from tracked items when resuming an incremental delta token,
         //    then fetch all delta pages over live HTTP. Recover seamlessly on HTTP 410 Gone / resyncRequired!
+        let vault_meta_list = self.db.list_vault_item_meta()?;
+        let vault_meta_by_id: BTreeMap<String, VaultItemMeta> = vault_meta_list
+            .into_iter()
+            .map(|vm| (vm.item_id.clone(), vm))
+            .collect();
+        let tracked_by_id: BTreeMap<String, TrackedItem> = tracked_items
+            .iter()
+            .map(|t| (t.item_id.clone(), t.clone()))
+            .collect();
+
         let mut remote_acc = DeltaAccumulator::new();
         if effective_delta_cursor.is_some() {
             for item in &tracked_items {
-                remote_acc
-                    .items_by_id
-                    .insert(item.item_id.clone(), tracked_to_drive_item(item));
+                let mut di = tracked_to_drive_item(item);
+                let vault_remote_path = vault_meta_by_id
+                    .get(&item.item_id)
+                    .map(|vm| {
+                        (
+                            vm.remote_path.clone(),
+                            Some(vm.remote_ciphertext_qxh.clone()),
+                        )
+                    })
+                    .or_else(|| {
+                        self.config
+                            .vault_keyring
+                            .as_ref()
+                            .filter(|ring| ring.is_path_in_vault(&item.path))
+                            .and_then(|ring| ring.encrypt_rel_path(&item.path).ok())
+                            .map(|rp| (rp, None))
+                    });
+                if let Some((remote_p, ct_qxh)) = vault_remote_path {
+                    let (parent, name) = split_parent_name(&remote_p);
+                    let parent_path = if parent.is_empty() {
+                        "/drive/root:".to_string()
+                    } else {
+                        format!("/drive/root:/{parent}")
+                    };
+                    di.name = name.to_string();
+                    if let Some(pref) = di.parent_reference.as_mut() {
+                        pref.path = Some(parent_path);
+                    }
+                    if let Some(qxh) = ct_qxh {
+                        if let Some(file_facet) = di.file.as_mut() {
+                            if let Some(hashes) = file_facet.hashes.as_mut() {
+                                hashes.quick_xor_hash = Some(qxh);
+                            }
+                        }
+                    }
+                }
+                remote_acc.items_by_id.insert(item.item_id.clone(), di);
             }
         }
         let mut resync_410_recovered = false;
@@ -324,7 +723,55 @@ impl DiskSyncClient {
             }
             Err(e) => return Err(e),
         };
-        let remote_snap = remote_acc.to_tree_snapshot_checked()?;
+        let raw_remote_snap = remote_acc.to_tree_snapshot_checked()?;
+        let mut remote_item_by_plain: BTreeMap<String, String> = BTreeMap::new();
+        let remote_snap = if let Some(ring) = &self.config.vault_keyring {
+            let mut decoded_snap = BTreeMap::new();
+            for (raw_path, mut entry) in raw_remote_snap {
+                if ring.is_path_in_vault(&raw_path) {
+                    let plain_path = ring.decrypt_rel_path(&raw_path)?;
+                    entry.path = plain_path.clone();
+                    if entry.kind == EntryKind::File {
+                        let matched_unchanged = entry
+                            .item_id
+                            .as_deref()
+                            .and_then(|id| {
+                                let t = tracked_by_id.get(id)?;
+                                let vm = vault_meta_by_id.get(id)?;
+                                Some((t, vm))
+                            })
+                            .filter(|(t, vm)| {
+                                t.etag == entry.etag
+                                    && Some(vm.remote_ciphertext_qxh.as_str())
+                                        == entry.hash.as_deref()
+                            });
+                        if let Some((t, _)) = matched_unchanged {
+                            entry.hash = t.quickxorhash.clone();
+                            entry.size = t.size;
+                        } else if let Some(ct_qxh) = entry.hash.take() {
+                            entry.hash = Some(format!("vault-ct:{ct_qxh}"));
+                        }
+                    }
+                    if let Some(id) = entry.item_id.clone() {
+                        remote_item_by_plain.insert(plain_path.clone(), id);
+                    }
+                    decoded_snap.insert(plain_path, entry);
+                } else {
+                    if let Some(id) = entry.item_id.clone() {
+                        remote_item_by_plain.insert(raw_path.clone(), id);
+                    }
+                    decoded_snap.insert(raw_path, entry);
+                }
+            }
+            decoded_snap
+        } else {
+            for (p, e) in &raw_remote_snap {
+                if let Some(id) = &e.item_id {
+                    remote_item_by_plain.insert(p.clone(), id.clone());
+                }
+            }
+            raw_remote_snap
+        };
 
         // 3. Scan local directory tree on disk (skipping escaping symlinks, FIFOs, sockets, devices)
         //    and project CloudOnly / Dehydrated placeholders so they are never misclassified as local deletions.
@@ -409,7 +856,8 @@ impl DiskSyncClient {
             && opts.crash_after_actions.is_none()
             && opts.crash_after_chunks.is_none()
             && opts.crash_after_download_bytes.is_none()
-            && !self.config.files_on_demand;
+            && !self.config.files_on_demand
+            && self.config.vault_keyring.is_none();
 
         let mut idx = 0usize;
         while idx < plan.actions.len() {
@@ -463,6 +911,7 @@ impl DiskSyncClient {
             let step_outcome = self.execute_action(
                 action,
                 &remote_acc,
+                &remote_item_by_plain,
                 &mut known_paths,
                 &effective_config.host_name,
                 opts.crash_after_chunks,
@@ -506,14 +955,40 @@ impl DiskSyncClient {
                                         .as_ref()
                                         .map(|r| r.placeholder_state)
                                         .unwrap_or(PlaceholderState::Hydrated);
-                                    let tracked = self.drive_item_to_tracked(
+                                    let plain_override = if self.is_vault_path(path)
+                                        && local_entry.kind == EntryKind::File
+                                    {
+                                        local_entry.hash.clone().map(|h| (h, local_entry.size))
+                                    } else {
+                                        None
+                                    };
+                                    let tracked = self.drive_item_to_tracked_with_plain(
                                         di,
                                         path,
                                         placeholder,
                                         local_entry.is_executable,
                                         existing_row.as_ref().and_then(|r| r.last_accessed_ns),
+                                        plain_override,
                                     );
                                     self.db.upsert_item(&tracked)?;
+                                    if self.is_vault_path(path) {
+                                        if let Some(remote_p) = di.relative_path() {
+                                            let kid = self
+                                                .config
+                                                .vault_keyring
+                                                .as_ref()
+                                                .map(|r| r.active_key().key_id_hex())
+                                                .unwrap_or_default();
+                                            let existing_qxh =
+                                                di.quick_xor_hash().unwrap_or_default().to_string();
+                                            self.db.upsert_vault_item_meta(&VaultItemMeta {
+                                                item_id: tracked.item_id.clone(),
+                                                remote_path: remote_p,
+                                                remote_ciphertext_qxh: existing_qxh,
+                                                key_id_hex: kid,
+                                            })?;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1164,37 +1639,58 @@ impl DiskSyncClient {
             .and_then(|p| p.etag.clone())
             .or_else(|| item.etag.clone());
 
-        let dl = match self.graph.download_item_resumable(
-            &item.item_id,
-            &local_path,
-            item.quickxorhash.as_deref(),
-            resume_etag.as_deref(),
-            crash_after_bytes,
-        ) {
-            Ok(d) => d,
-            Err(CoreError::DownloadInterrupted {
-                path,
-                offset,
-                reason,
-            }) => {
-                let part = download_part_path(&local_path);
-                self.db.upsert_pending_download(&PendingDownload {
-                    local_path: rel_path.to_string(),
-                    item_id: item.item_id.clone(),
-                    etag: resume_etag,
-                    total_size: Some(item.size),
-                    bytes_downloaded: offset,
-                    expected_quickxorhash: item.quickxorhash.clone(),
-                    part_path: part.display().to_string(),
-                    updated_at_ns: current_time_ns(),
-                })?;
-                return Err(CoreError::DownloadInterrupted {
+        let dl = if self.is_vault_path(rel_path) {
+            let remote_enc_path = self
+                .db
+                .get_vault_item_meta(&item.item_id)?
+                .map(|m| m.remote_path)
+                .unwrap_or(self.to_remote_path(rel_path)?);
+            let expected_ct_qxh = self
+                .db
+                .get_vault_item_meta(&item.item_id)?
+                .map(|m| m.remote_ciphertext_qxh);
+            self.download_and_decrypt_vault_file(
+                rel_path,
+                &item.item_id,
+                &remote_enc_path,
+                &local_path,
+                expected_ct_qxh.as_deref(),
+                resume_etag.as_deref(),
+                crash_after_bytes,
+            )?
+        } else {
+            match self.graph.download_item_resumable(
+                &item.item_id,
+                &local_path,
+                item.quickxorhash.as_deref(),
+                resume_etag.as_deref(),
+                crash_after_bytes,
+            ) {
+                Ok(d) => d,
+                Err(CoreError::DownloadInterrupted {
                     path,
                     offset,
                     reason,
-                });
+                }) => {
+                    let part = download_part_path(&local_path);
+                    self.db.upsert_pending_download(&PendingDownload {
+                        local_path: rel_path.to_string(),
+                        item_id: item.item_id.clone(),
+                        etag: resume_etag,
+                        total_size: Some(item.size),
+                        bytes_downloaded: offset,
+                        expected_quickxorhash: item.quickxorhash.clone(),
+                        part_path: part.display().to_string(),
+                        updated_at_ns: current_time_ns(),
+                    })?;
+                    return Err(CoreError::DownloadInterrupted {
+                        path,
+                        offset,
+                        reason,
+                    });
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
 
         let _ = self.db.remove_pending_download(rel_path)?;
@@ -1286,6 +1782,7 @@ impl DiskSyncClient {
         &mut self,
         action: &SyncAction,
         remote_acc: &DeltaAccumulator,
+        remote_item_by_plain: &BTreeMap<String, String>,
         known_paths: &mut BTreeSet<String>,
         host_name: &str,
         crash_after_chunks: Option<usize>,
@@ -1297,10 +1794,17 @@ impl DiskSyncClient {
         cloud_only_placeholders_created: &mut usize,
         conflicts_412_resolved: &mut usize,
     ) -> Result<ActionOutcome, CoreError> {
+        let lookup_remote = |plain_path: &str| -> Option<&DriveItem> {
+            remote_item_by_plain
+                .get(plain_path)
+                .and_then(|id| remote_acc.items_by_id.get(id))
+                .or_else(|| find_remote_item_by_path(remote_acc, plain_path))
+        };
+
         match action {
             SyncAction::CreateLocalDir { path } => {
                 fs::create_dir_all(resolve_confined_path(&self.config.root_dir, path)?)?;
-                if let Some(di) = find_remote_item_by_path(remote_acc, path) {
+                if let Some(di) = lookup_remote(path) {
                     let tracked = self.drive_item_to_tracked(
                         di,
                         path,
@@ -1309,6 +1813,22 @@ impl DiskSyncClient {
                         Some(current_time_ns()),
                     );
                     self.db.upsert_item(&tracked)?;
+                    if self.is_vault_path(path) {
+                        if let Some(remote_p) = di.relative_path() {
+                            let kid = self
+                                .config
+                                .vault_keyring
+                                .as_ref()
+                                .map(|r| r.active_key().key_id_hex())
+                                .unwrap_or_default();
+                            self.db.upsert_vault_item_meta(&VaultItemMeta {
+                                item_id: tracked.item_id.clone(),
+                                remote_path: remote_p,
+                                remote_ciphertext_qxh: String::new(),
+                                key_id_hex: kid,
+                            })?;
+                        }
+                    }
                     self.db.append_audit(
                         "create_local_dir",
                         Some(path),
@@ -1318,7 +1838,8 @@ impl DiskSyncClient {
                 }
             }
             SyncAction::CreateRemoteDir { path } => {
-                let di = self.graph.create_folder(path)?;
+                let remote_path = self.to_remote_path(path)?;
+                let di = self.graph.create_folder(&remote_path)?;
                 let tracked = self.drive_item_to_tracked(
                     &di,
                     path,
@@ -1327,6 +1848,20 @@ impl DiskSyncClient {
                     Some(current_time_ns()),
                 );
                 self.db.upsert_item(&tracked)?;
+                if self.is_vault_path(path) {
+                    let kid = self
+                        .config
+                        .vault_keyring
+                        .as_ref()
+                        .map(|r| r.active_key().key_id_hex())
+                        .unwrap_or_default();
+                    self.db.upsert_vault_item_meta(&VaultItemMeta {
+                        item_id: tracked.item_id.clone(),
+                        remote_path,
+                        remote_ciphertext_qxh: String::new(),
+                        key_id_hex: kid,
+                    })?;
+                }
                 self.db.append_audit(
                     "create_remote_dir",
                     Some(path),
@@ -1344,7 +1879,10 @@ impl DiskSyncClient {
                     chunks_uploaded,
                     uploads_resumed,
                 ) {
-                    Ok(UploadOutcome::Completed(di)) => {
+                    Ok(UploadOutcome::Completed {
+                        item: di,
+                        plain_override,
+                    }) => {
                         let state = existing_tracked
                             .as_ref()
                             .map(|t| {
@@ -1355,12 +1893,13 @@ impl DiskSyncClient {
                                 }
                             })
                             .unwrap_or(PlaceholderState::Hydrated);
-                        let tracked = self.drive_item_to_tracked(
+                        let tracked = self.drive_item_to_tracked_with_plain(
                             &di,
                             path,
                             state,
                             false,
                             Some(current_time_ns()),
+                            plain_override,
                         );
                         self.db.upsert_item(&tracked)?;
                     }
@@ -1389,7 +1928,7 @@ impl DiskSyncClient {
                 let remote_di = item_id
                     .as_deref()
                     .and_then(|id| remote_acc.items_by_id.get(id))
-                    .or_else(|| find_remote_item_by_path(remote_acc, path));
+                    .or_else(|| lookup_remote(path));
                 let resolved_id = item_id
                     .clone()
                     .or_else(|| remote_di.map(|d| d.id.clone()))
@@ -1431,6 +1970,25 @@ impl DiskSyncClient {
                             None,
                         );
                         self.db.upsert_item(&tracked)?;
+                        if self.is_vault_path(path) {
+                            if let Some(remote_p) = di.relative_path() {
+                                let kid = self
+                                    .config
+                                    .vault_keyring
+                                    .as_ref()
+                                    .map(|r| r.active_key().key_id_hex())
+                                    .unwrap_or_default();
+                                self.db.upsert_vault_item_meta(&VaultItemMeta {
+                                    item_id: resolved_id.clone(),
+                                    remote_path: remote_p,
+                                    remote_ciphertext_qxh: di
+                                        .quick_xor_hash()
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    key_id_hex: kid,
+                                })?;
+                            }
+                        }
                         self.db.append_audit(
                             "placeholder_cloud_only_create",
                             Some(path),
@@ -1446,18 +2004,37 @@ impl DiskSyncClient {
                         .as_ref()
                         .and_then(|p| p.etag.clone())
                         .or_else(|| remote_di.and_then(|d| d.etag.clone()));
-                    let expected_qxh = if hash.is_empty() {
+                    let is_vault = self.is_vault_path(path);
+                    let expected_qxh = if is_vault {
+                        remote_di.and_then(|d| d.quick_xor_hash())
+                    } else if hash.is_empty() {
                         remote_di.and_then(|d| d.quick_xor_hash())
                     } else {
                         Some(hash.as_str())
                     };
-                    let dl = match self.graph.download_item_resumable(
-                        &resolved_id,
-                        &local_path,
-                        expected_qxh,
-                        resume_etag.as_deref(),
-                        crash_after_download_bytes,
-                    ) {
+                    let dl_res = if is_vault {
+                        let remote_enc_path = remote_di
+                            .and_then(DriveItem::relative_path)
+                            .unwrap_or(self.to_remote_path(path)?);
+                        self.download_and_decrypt_vault_file(
+                            path,
+                            &resolved_id,
+                            &remote_enc_path,
+                            &local_path,
+                            expected_qxh,
+                            resume_etag.as_deref(),
+                            crash_after_download_bytes,
+                        )
+                    } else {
+                        self.graph.download_item_resumable(
+                            &resolved_id,
+                            &local_path,
+                            expected_qxh,
+                            resume_etag.as_deref(),
+                            crash_after_download_bytes,
+                        )
+                    };
+                    let dl = match dl_res {
                         Ok(d) => d,
                         Err(CoreError::DownloadInterrupted { offset, .. }) => {
                             let part = download_part_path(&local_path);
@@ -1497,13 +2074,19 @@ impl DiskSyncClient {
                         .map(|t| t.placeholder_state)
                         .unwrap_or(PlaceholderState::Hydrated);
                     let now_ns = current_time_ns();
+                    let plain_override = if is_vault {
+                        Some((dl.quickxorhash.clone(), dl.bytes_written))
+                    } else {
+                        None
+                    };
                     let tracked = if let Some(di) = remote_di {
-                        let mut t = self.drive_item_to_tracked(
+                        let mut t = self.drive_item_to_tracked_with_plain(
                             di,
                             path,
                             placeholder,
                             prev_exec,
                             Some(now_ns),
+                            plain_override,
                         );
                         if dl.restarted_due_to_etag_change {
                             if let Some(fresh_etag) = dl.etag.clone() {
@@ -1558,13 +2141,26 @@ impl DiskSyncClient {
                 if from_disk.exists() {
                     rename_path_safe(&from_disk, &to_disk, *case_only)?;
                 }
-                if let Some(di) = find_remote_item_by_path(remote_acc, to) {
+                if let Some(di) = lookup_remote(to) {
                     let placeholder = existing
                         .as_ref()
                         .map(|t| t.placeholder_state)
                         .unwrap_or(PlaceholderState::Hydrated);
-                    let tracked =
-                        self.drive_item_to_tracked(di, to, placeholder, prev_exec, prev_accessed);
+                    let plain_override = if self.is_vault_path(to) {
+                        existing
+                            .as_ref()
+                            .and_then(|e| e.quickxorhash.clone().map(|h| (h, e.size)))
+                    } else {
+                        None
+                    };
+                    let tracked = self.drive_item_to_tracked_with_plain(
+                        di,
+                        to,
+                        placeholder,
+                        prev_exec,
+                        prev_accessed,
+                        plain_override,
+                    );
                     self.db.upsert_item(&tracked)?;
                 } else if let Some(mut old) = existing {
                     old.path = to.clone();
@@ -1586,13 +2182,26 @@ impl DiskSyncClient {
                 if from_disk.exists() {
                     rename_path_safe(&from_disk, &to_disk, false)?;
                 }
-                if let Some(di) = find_remote_item_by_path(remote_acc, to) {
+                if let Some(di) = lookup_remote(to) {
                     let placeholder = existing
                         .as_ref()
                         .map(|t| t.placeholder_state)
                         .unwrap_or(PlaceholderState::Hydrated);
-                    let tracked =
-                        self.drive_item_to_tracked(di, to, placeholder, prev_exec, prev_accessed);
+                    let plain_override = if self.is_vault_path(to) {
+                        existing
+                            .as_ref()
+                            .and_then(|e| e.quickxorhash.clone().map(|h| (h, e.size)))
+                    } else {
+                        None
+                    };
+                    let tracked = self.drive_item_to_tracked_with_plain(
+                        di,
+                        to,
+                        placeholder,
+                        prev_exec,
+                        prev_accessed,
+                        plain_override,
+                    );
                     self.db.upsert_item(&tracked)?;
                 } else if let Some(mut old) = existing {
                     old.path = to.clone();
@@ -1613,28 +2222,107 @@ impl DiskSyncClient {
                 let id = item_id
                     .clone()
                     .or_else(|| existing.as_ref().map(|t| t.item_id.clone()))
-                    .or_else(|| find_remote_item_by_path(remote_acc, from).map(|d| d.id.clone()))
+                    .or_else(|| lookup_remote(from).map(|d| d.id.clone()))
                     .ok_or_else(|| {
                         CoreError::DeltaProtocol(format!("missing item_id to rename '{from}'"))
                     })?;
-                let (_, new_name) = split_parent_name(to);
-                let etag = existing.as_ref().and_then(|t| t.etag.as_deref());
-                let updated =
-                    self.graph
-                        .rename_or_move_item(&id, Some(new_name), None, None, etag)?;
-                let placeholder = existing
-                    .as_ref()
-                    .map(|t| t.placeholder_state)
-                    .unwrap_or(PlaceholderState::Hydrated);
-                let tracked =
-                    self.drive_item_to_tracked(&updated, to, placeholder, prev_exec, prev_accessed);
-                self.db.upsert_item(&tracked)?;
-                self.db.append_audit(
-                    "rename_remote",
-                    Some(to),
-                    Some(&id),
-                    &format!("{from} -> {to} (case_only={case_only})"),
-                )?;
+                if self.is_vault_path(from) || self.is_vault_path(to) {
+                    // Re-encrypt under the new remote path AAD + rotated nonce and delete the old object.
+                    let outcome = self.upload_file_with_resume(
+                        to,
+                        None,
+                        crash_after_chunks,
+                        chunks_uploaded,
+                        uploads_resumed,
+                    )?;
+                    match outcome {
+                        UploadOutcome::Completed {
+                            item: uploaded,
+                            plain_override,
+                        } => {
+                            let placeholder = existing
+                                .as_ref()
+                                .map(|t| t.placeholder_state)
+                                .unwrap_or(PlaceholderState::Hydrated);
+                            let tracked = self.drive_item_to_tracked_with_plain(
+                                &uploaded,
+                                to,
+                                placeholder,
+                                prev_exec,
+                                prev_accessed,
+                                plain_override,
+                            );
+                            self.db.upsert_item(&tracked)?;
+                            if uploaded.id != id {
+                                let _ = self.graph.delete_item(&id, None);
+                                let _ = self.db.delete_vault_item_meta(&id);
+                                let _ = self.db.delete_item_by_path(from)?;
+                            }
+                            self.db.append_audit(
+                                "rename_remote",
+                                Some(to),
+                                Some(&tracked.item_id),
+                                &format!("vault rename {from} -> {to} (case_only={case_only})"),
+                            )?;
+                        }
+                        UploadOutcome::CrashedMidUpload => return Ok(ActionOutcome::Crashed),
+                    }
+                } else {
+                    let (_, new_name) = split_parent_name(to);
+                    let etag = existing.as_ref().and_then(|t| t.etag.as_deref());
+                    match self
+                        .graph
+                        .rename_or_move_item(&id, Some(new_name), None, None, etag)
+                    {
+                        Ok(updated) => {
+                            let placeholder = existing
+                                .as_ref()
+                                .map(|t| t.placeholder_state)
+                                .unwrap_or(PlaceholderState::Hydrated);
+                            let tracked = self.drive_item_to_tracked(
+                                &updated,
+                                to,
+                                placeholder,
+                                prev_exec,
+                                prev_accessed,
+                            );
+                            self.db.upsert_item(&tracked)?;
+                            self.db.append_audit(
+                                "rename_remote",
+                                Some(to),
+                                Some(&id),
+                                &format!("{from} -> {to} (case_only={case_only})"),
+                            )?;
+                        }
+                        Err(CoreError::PreconditionFailed { .. })
+                        | Err(CoreError::GraphApi { status: 404, .. }) => {
+                            // Concurrent remote edit/delete won the race: preserve local renamed file as new upload.
+                            if let UploadOutcome::Completed {
+                                item: uploaded,
+                                plain_override,
+                            } = self.upload_file_with_resume(
+                                to,
+                                None,
+                                crash_after_chunks,
+                                chunks_uploaded,
+                                uploads_resumed,
+                            )? {
+                                let tracked = self.drive_item_to_tracked_with_plain(
+                                    &uploaded,
+                                    to,
+                                    PlaceholderState::Hydrated,
+                                    prev_exec,
+                                    Some(current_time_ns()),
+                                    plain_override,
+                                );
+                                self.db.upsert_item(&tracked)?;
+                                let _ = self.db.delete_item_by_path(from)?;
+                                *conflicts_412_resolved += 1;
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             }
             SyncAction::MoveRemote { from, to, item_id } => {
                 let existing = self.db.get_item_by_path(from)?;
@@ -1643,34 +2331,113 @@ impl DiskSyncClient {
                 let id = item_id
                     .clone()
                     .or_else(|| existing.as_ref().map(|t| t.item_id.clone()))
-                    .or_else(|| find_remote_item_by_path(remote_acc, from).map(|d| d.id.clone()))
+                    .or_else(|| lookup_remote(from).map(|d| d.id.clone()))
                     .ok_or_else(|| {
                         CoreError::DeltaProtocol(format!("missing item_id to move '{from}'"))
                     })?;
-                let (new_parent, new_name) = split_parent_name(to);
-                let etag = existing.as_ref().and_then(|t| t.etag.as_deref());
-                let updated = self.graph.rename_or_move_item(
-                    &id,
-                    Some(new_name),
-                    None,
-                    Some(new_parent),
-                    etag,
-                )?;
-                let placeholder = existing
-                    .as_ref()
-                    .map(|t| t.placeholder_state)
-                    .unwrap_or(PlaceholderState::Hydrated);
-                let tracked =
-                    self.drive_item_to_tracked(&updated, to, placeholder, prev_exec, prev_accessed);
-                self.db.upsert_item(&tracked)?;
-                self.db.append_audit(
-                    "move_remote",
-                    Some(to),
-                    Some(&id),
-                    &format!("{from} -> {to}"),
-                )?;
+                if self.is_vault_path(from) || self.is_vault_path(to) {
+                    let outcome = self.upload_file_with_resume(
+                        to,
+                        None,
+                        crash_after_chunks,
+                        chunks_uploaded,
+                        uploads_resumed,
+                    )?;
+                    match outcome {
+                        UploadOutcome::Completed {
+                            item: uploaded,
+                            plain_override,
+                        } => {
+                            let placeholder = existing
+                                .as_ref()
+                                .map(|t| t.placeholder_state)
+                                .unwrap_or(PlaceholderState::Hydrated);
+                            let tracked = self.drive_item_to_tracked_with_plain(
+                                &uploaded,
+                                to,
+                                placeholder,
+                                prev_exec,
+                                prev_accessed,
+                                plain_override,
+                            );
+                            self.db.upsert_item(&tracked)?;
+                            if uploaded.id != id {
+                                let _ = self.graph.delete_item(&id, None);
+                                let _ = self.db.delete_vault_item_meta(&id);
+                                let _ = self.db.delete_item_by_path(from)?;
+                            }
+                            self.db.append_audit(
+                                "move_remote",
+                                Some(to),
+                                Some(&tracked.item_id),
+                                &format!("vault move {from} -> {to}"),
+                            )?;
+                        }
+                        UploadOutcome::CrashedMidUpload => return Ok(ActionOutcome::Crashed),
+                    }
+                } else {
+                    let (new_parent, new_name) = split_parent_name(to);
+                    let etag = existing.as_ref().and_then(|t| t.etag.as_deref());
+                    match self.graph.rename_or_move_item(
+                        &id,
+                        Some(new_name),
+                        None,
+                        Some(new_parent),
+                        etag,
+                    ) {
+                        Ok(updated) => {
+                            let placeholder = existing
+                                .as_ref()
+                                .map(|t| t.placeholder_state)
+                                .unwrap_or(PlaceholderState::Hydrated);
+                            let tracked = self.drive_item_to_tracked(
+                                &updated,
+                                to,
+                                placeholder,
+                                prev_exec,
+                                prev_accessed,
+                            );
+                            self.db.upsert_item(&tracked)?;
+                            self.db.append_audit(
+                                "move_remote",
+                                Some(to),
+                                Some(&id),
+                                &format!("{from} -> {to}"),
+                            )?;
+                        }
+                        Err(CoreError::PreconditionFailed { .. })
+                        | Err(CoreError::GraphApi { status: 404, .. }) => {
+                            if let UploadOutcome::Completed {
+                                item: uploaded,
+                                plain_override,
+                            } = self.upload_file_with_resume(
+                                to,
+                                None,
+                                crash_after_chunks,
+                                chunks_uploaded,
+                                uploads_resumed,
+                            )? {
+                                let tracked = self.drive_item_to_tracked_with_plain(
+                                    &uploaded,
+                                    to,
+                                    PlaceholderState::Hydrated,
+                                    prev_exec,
+                                    Some(current_time_ns()),
+                                    plain_override,
+                                );
+                                self.db.upsert_item(&tracked)?;
+                                let _ = self.db.delete_item_by_path(from)?;
+                                *conflicts_412_resolved += 1;
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             }
             SyncAction::DeleteLocal { path, kind } => {
+                if let Some(existing) = self.db.get_item_by_path(path)? {
+                    let _ = self.db.delete_vault_item_meta(&existing.item_id);
+                }
                 remove_entry(&resolve_confined_path(&self.config.root_dir, path)?, *kind)?;
                 let _ = self.db.delete_item_by_path(path)?;
                 self.db
@@ -1681,18 +2448,67 @@ impl DiskSyncClient {
                 let id = item_id
                     .clone()
                     .or_else(|| existing.as_ref().map(|t| t.item_id.clone()))
-                    .or_else(|| find_remote_item_by_path(remote_acc, path).map(|d| d.id.clone()));
+                    .or_else(|| lookup_remote(path).map(|d| d.id.clone()));
                 if let Some(id_str) = id {
                     let etag = existing.as_ref().and_then(|t| t.etag.as_deref());
-                    self.graph.delete_item(&id_str, etag)?;
-                    self.db.append_audit(
-                        "delete_remote",
-                        Some(path),
-                        Some(&id_str),
-                        "deleted remote item",
-                    )?;
+                    match self.graph.delete_item(&id_str, etag) {
+                        Ok(()) | Err(CoreError::GraphApi { status: 404, .. }) => {
+                            let _ = self.db.delete_vault_item_meta(&id_str);
+                            let _ = self.db.delete_item_by_path(path)?;
+                            self.db.append_audit(
+                                "delete_remote",
+                                Some(path),
+                                Some(&id_str),
+                                "deleted remote item",
+                            )?;
+                        }
+                        Err(CoreError::PreconditionFailed { .. }) => {
+                            // Another client modified this file concurrently: preserve the remote edit!
+                            let remote_path = self.to_remote_path(path)?;
+                            if let Ok(remote_di) = self.graph.get_item_by_path(&remote_path) {
+                                let dst_disk = resolve_confined_path(&self.config.root_dir, path)?;
+                                let plain_override = if self.is_vault_path(path) {
+                                    let dl = self.download_and_decrypt_vault_file(
+                                        path,
+                                        &remote_di.id,
+                                        &remote_path,
+                                        &dst_disk,
+                                        remote_di.quick_xor_hash(),
+                                        remote_di.etag.as_deref(),
+                                        None,
+                                    )?;
+                                    Some((dl.quickxorhash, dl.bytes_written))
+                                } else {
+                                    let _ = self.graph.download_item_to_file(
+                                        &remote_di.id,
+                                        &dst_disk,
+                                        remote_di.quick_xor_hash(),
+                                    )?;
+                                    None
+                                };
+                                let tracked = self.drive_item_to_tracked_with_plain(
+                                    &remote_di,
+                                    path,
+                                    PlaceholderState::Hydrated,
+                                    false,
+                                    Some(current_time_ns()),
+                                    plain_override,
+                                );
+                                self.db.upsert_item(&tracked)?;
+                            }
+                            *conflicts_412_resolved += 1;
+                            self.db.append_audit(
+                                "conflict_412_delete_preserved",
+                                Some(path),
+                                Some(&id_str),
+                                "HTTP 412 on remote delete; preserved concurrent remote edit",
+                            )?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    let _ = self.db.delete_item_by_path(path)?;
                 }
-                let _ = self.db.delete_item_by_path(path)?;
             }
             SyncAction::ResolveEditEditConflict {
                 path,
@@ -1709,23 +2525,28 @@ impl DiskSyncClient {
                 copy_file_atomic(&src_disk, &conflict_disk)?;
                 known_paths.insert(conflict_copy_path.clone());
 
-                let uploaded_conflict = match self.upload_file_with_resume(
-                    conflict_copy_path,
-                    None,
-                    None,
-                    chunks_uploaded,
-                    uploads_resumed,
-                )? {
-                    UploadOutcome::Completed(di) => di,
+                let (uploaded_conflict, conflict_plain_override) = match self
+                    .upload_file_with_resume(
+                        conflict_copy_path,
+                        None,
+                        None,
+                        chunks_uploaded,
+                        uploads_resumed,
+                    )? {
+                    UploadOutcome::Completed {
+                        item,
+                        plain_override,
+                    } => (item, plain_override),
                     UploadOutcome::CrashedMidUpload => return Ok(ActionOutcome::Crashed),
                 };
                 let now_ns = current_time_ns();
-                let tracked_conflict = self.drive_item_to_tracked(
+                let tracked_conflict = self.drive_item_to_tracked_with_plain(
                     &uploaded_conflict,
                     conflict_copy_path,
                     PlaceholderState::Hydrated,
                     false,
                     Some(now_ns),
+                    conflict_plain_override,
                 );
                 self.db.upsert_item(&tracked_conflict)?;
 
@@ -1735,26 +2556,54 @@ impl DiskSyncClient {
                     }
                 }
 
-                let remote_di = find_remote_item_by_path(remote_acc, path)
+                let remote_enc_path = self.to_remote_path(path)?;
+                let remote_di = lookup_remote(path)
                     .cloned()
-                    .map_or_else(|| self.graph.get_item_by_path(path), Ok)?;
-                let expected = if remote_hash.is_empty() {
-                    remote_di.quick_xor_hash()
-                } else {
-                    Some(remote_hash.as_str())
-                };
+                    .map_or_else(|| self.graph.get_item_by_path(&remote_enc_path), Ok)?;
                 let dst_disk = resolve_confined_path(&self.config.root_dir, path)?;
-                let _ = self
-                    .graph
-                    .download_item_to_file(&remote_di.id, &dst_disk, expected)?;
-                let tracked_remote = self.drive_item_to_tracked(
+                let remote_plain_override = if self.is_vault_path(path) {
+                    let actual_remote_path = remote_di.relative_path().unwrap_or(remote_enc_path);
+                    let dl = self.download_and_decrypt_vault_file(
+                        path,
+                        &remote_di.id,
+                        &actual_remote_path,
+                        &dst_disk,
+                        remote_di.quick_xor_hash(),
+                        remote_di.etag.as_deref(),
+                        None,
+                    )?;
+                    Some((dl.quickxorhash, dl.bytes_written))
+                } else {
+                    let expected = if remote_hash.is_empty() {
+                        remote_di.quick_xor_hash()
+                    } else {
+                        Some(remote_hash.as_str())
+                    };
+                    let _ = self
+                        .graph
+                        .download_item_to_file(&remote_di.id, &dst_disk, expected)?;
+                    None
+                };
+                let tracked_remote = self.drive_item_to_tracked_with_plain(
                     &remote_di,
                     path,
                     PlaceholderState::Hydrated,
                     false,
                     Some(now_ns),
+                    remote_plain_override,
                 );
                 self.db.upsert_item(&tracked_remote)?;
+                self.db.upsert_conflict(&ConflictRecord {
+                    drive_id: self.db.active_drive_id().to_string(),
+                    original_path: path.clone(),
+                    conflict_copy_path: conflict_copy_path.clone(),
+                    kind: "edit_edit".into(),
+                    local_hash: tracked_conflict.quickxorhash.clone(),
+                    remote_hash: tracked_remote.quickxorhash.clone(),
+                    detected_at_ns: now_ns,
+                    resolved_at_ns: None,
+                    resolution: None,
+                })?;
                 self.db.append_audit(
                     "conflict_edit_edit",
                     Some(path),
@@ -1768,22 +2617,26 @@ impl DiskSyncClient {
                 hash,
             } => match surviving_side {
                 ConflictSide::Local => {
-                    let uploaded = match self.upload_file_with_resume(
+                    let (uploaded, plain_override) = match self.upload_file_with_resume(
                         path,
                         None,
                         crash_after_chunks,
                         chunks_uploaded,
                         uploads_resumed,
                     )? {
-                        UploadOutcome::Completed(di) => di,
+                        UploadOutcome::Completed {
+                            item,
+                            plain_override,
+                        } => (item, plain_override),
                         UploadOutcome::CrashedMidUpload => return Ok(ActionOutcome::Crashed),
                     };
-                    let tracked = self.drive_item_to_tracked(
+                    let tracked = self.drive_item_to_tracked_with_plain(
                         &uploaded,
                         path,
                         PlaceholderState::Hydrated,
                         false,
                         Some(current_time_ns()),
+                        plain_override,
                     );
                     self.db.upsert_item(&tracked)?;
                     self.db.append_audit(
@@ -1794,24 +2647,42 @@ impl DiskSyncClient {
                     )?;
                 }
                 ConflictSide::Remote => {
-                    let remote_di = find_remote_item_by_path(remote_acc, path)
+                    let remote_enc_path = self.to_remote_path(path)?;
+                    let remote_di = lookup_remote(path)
                         .cloned()
-                        .map_or_else(|| self.graph.get_item_by_path(path), Ok)?;
-                    let expected = if hash.is_empty() {
-                        remote_di.quick_xor_hash()
-                    } else {
-                        Some(hash.as_str())
-                    };
+                        .map_or_else(|| self.graph.get_item_by_path(&remote_enc_path), Ok)?;
                     let dst_disk = resolve_confined_path(&self.config.root_dir, path)?;
-                    let _ = self
-                        .graph
-                        .download_item_to_file(&remote_di.id, &dst_disk, expected)?;
-                    let tracked = self.drive_item_to_tracked(
+                    let plain_override = if self.is_vault_path(path) {
+                        let actual_remote_path =
+                            remote_di.relative_path().unwrap_or(remote_enc_path);
+                        let dl = self.download_and_decrypt_vault_file(
+                            path,
+                            &remote_di.id,
+                            &actual_remote_path,
+                            &dst_disk,
+                            remote_di.quick_xor_hash(),
+                            remote_di.etag.as_deref(),
+                            None,
+                        )?;
+                        Some((dl.quickxorhash, dl.bytes_written))
+                    } else {
+                        let expected = if hash.is_empty() {
+                            remote_di.quick_xor_hash()
+                        } else {
+                            Some(hash.as_str())
+                        };
+                        let _ =
+                            self.graph
+                                .download_item_to_file(&remote_di.id, &dst_disk, expected)?;
+                        None
+                    };
+                    let tracked = self.drive_item_to_tracked_with_plain(
                         &remote_di,
                         path,
                         PlaceholderState::Hydrated,
                         false,
                         Some(current_time_ns()),
+                        plain_override,
                     );
                     self.db.upsert_item(&tracked)?;
                     self.db.append_audit(
@@ -1846,37 +2717,71 @@ impl DiskSyncClient {
         copy_file_atomic(&src_disk, &conflict_disk)?;
         let now_ns = current_time_ns();
 
-        if let UploadOutcome::Completed(conflict_di) = self.upload_file_with_resume(
+        let mut local_hash_for_conflict = None;
+        if let UploadOutcome::Completed {
+            item: conflict_di,
+            plain_override,
+        } = self.upload_file_with_resume(
             &conflict_copy,
             None,
             None,
             chunks_uploaded,
             uploads_resumed,
         )? {
-            let tracked_conflict = self.drive_item_to_tracked(
+            let tracked_conflict = self.drive_item_to_tracked_with_plain(
                 &conflict_di,
                 &conflict_copy,
                 PlaceholderState::Hydrated,
                 false,
                 Some(now_ns),
+                plain_override,
             );
+            local_hash_for_conflict = tracked_conflict.quickxorhash.clone();
             self.db.upsert_item(&tracked_conflict)?;
         }
 
-        let remote_di = self.graph.get_item_by_path(path)?;
-        let _ = self.graph.download_item_to_file(
-            &remote_di.id,
-            &src_disk,
-            remote_di.quick_xor_hash(),
-        )?;
-        let tracked_remote = self.drive_item_to_tracked(
+        let remote_enc_path = self.to_remote_path(path)?;
+        let remote_di = self.graph.get_item_by_path(&remote_enc_path)?;
+        let remote_plain_override = if self.is_vault_path(path) {
+            let actual_remote_path = remote_di.relative_path().unwrap_or(remote_enc_path);
+            let dl = self.download_and_decrypt_vault_file(
+                path,
+                &remote_di.id,
+                &actual_remote_path,
+                &src_disk,
+                remote_di.quick_xor_hash(),
+                remote_di.etag.as_deref(),
+                None,
+            )?;
+            Some((dl.quickxorhash, dl.bytes_written))
+        } else {
+            let _ = self.graph.download_item_to_file(
+                &remote_di.id,
+                &src_disk,
+                remote_di.quick_xor_hash(),
+            )?;
+            None
+        };
+        let tracked_remote = self.drive_item_to_tracked_with_plain(
             &remote_di,
             path,
             PlaceholderState::Hydrated,
             false,
             Some(now_ns),
+            remote_plain_override,
         );
         self.db.upsert_item(&tracked_remote)?;
+        self.db.upsert_conflict(&ConflictRecord {
+            drive_id: self.db.active_drive_id().to_string(),
+            original_path: path.to_string(),
+            conflict_copy_path: conflict_copy.clone(),
+            kind: "etag_412".into(),
+            local_hash: local_hash_for_conflict,
+            remote_hash: tracked_remote.quickxorhash.clone(),
+            detected_at_ns: now_ns,
+            resolved_at_ns: None,
+            resolution: None,
+        })?;
         self.db.append_audit(
             "conflict_412",
             Some(path),
@@ -1884,6 +2789,78 @@ impl DiskSyncClient {
             &format!("HTTP 412 eTag conflict resolved; local saved as '{conflict_copy}'"),
         )?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn download_and_decrypt_vault_file(
+        &mut self,
+        _rel_path: &str,
+        item_id: &str,
+        remote_enc_path: &str,
+        local_path: &Path,
+        expected_ct_qxh: Option<&str>,
+        resume_etag: Option<&str>,
+        crash_after_download_bytes: Option<u64>,
+    ) -> Result<ResumableDownloadResult, CoreError> {
+        let ring = self
+            .config
+            .vault_keyring
+            .as_ref()
+            .ok_or_else(|| CoreError::VaultCrypto("vault keyring missing".into()))?
+            .clone();
+
+        if let Some(parent) = local_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file_name = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "vault-file".to_string());
+        let ct_tmp = local_path.with_file_name(format!(".onedrive-rs-tmp-vault-{file_name}"));
+
+        let dl = self.graph.download_item_resumable(
+            item_id,
+            &ct_tmp,
+            expected_ct_qxh,
+            resume_etag,
+            crash_after_download_bytes,
+        )?;
+        let ciphertext = fs::read(&ct_tmp)?;
+        let _ = fs::remove_file(&ct_tmp);
+
+        let plaintext = ring.decrypt_bytes(&ciphertext, remote_enc_path)?;
+        let plain_qxh = quickxorhash_base64(&plaintext);
+        let cipher_qxh = quickxorhash_base64(&ciphertext);
+        let key_id_bytes = VaultKeyRing::inspect_key_id(&ciphertext)?;
+        let mut key_id_hex = String::with_capacity(16);
+        for b in key_id_bytes {
+            key_id_hex.push_str(&format!("{b:02x}"));
+        }
+
+        // Atomically swap decrypted plaintext onto disk without touching target on tamper!
+        let pt_tmp = local_path.with_file_name(format!(".onedrive-rs-tmp-plain-{file_name}"));
+        {
+            let mut f = File::create(&pt_tmp)?;
+            f.write_all(&plaintext)?;
+            f.sync_all()?;
+        }
+        preserve_permissions_before_rename(local_path, &pt_tmp, false)?;
+        fs::rename(&pt_tmp, local_path)?;
+
+        self.db.upsert_vault_item_meta(&VaultItemMeta {
+            item_id: item_id.to_string(),
+            remote_path: remote_enc_path.to_string(),
+            remote_ciphertext_qxh: cipher_qxh,
+            key_id_hex,
+        })?;
+
+        Ok(ResumableDownloadResult {
+            bytes_written: plaintext.len() as u64,
+            quickxorhash: plain_qxh,
+            etag: dl.etag,
+            resumed_from_offset: dl.resumed_from_offset,
+            restarted_due_to_etag_change: dl.restarted_due_to_etag_change,
+        })
     }
 
     fn upload_file_with_resume(
@@ -1902,6 +2879,116 @@ impl DiskSyncClient {
                 reason: "refusing to upload non-regular file or symlink".into(),
             });
         }
+
+        if let Some(ring) = self.config.vault_keyring.clone() {
+            if ring.is_path_in_vault(rel_path) {
+                let plaintext = fs::read(&local_path)?;
+                let plain_size = plaintext.len() as u64;
+                let plain_hash = quickxorhash_base64(&plaintext);
+                let remote_enc_path = ring.encrypt_rel_path(rel_path)?;
+                let ciphertext = ring.encrypt_bytes(&plaintext, &remote_enc_path)?;
+                let cipher_size = ciphertext.len() as u64;
+                let cipher_hash = quickxorhash_base64(&ciphertext);
+
+                let item = if cipher_size <= self.graph.config().simple_upload_max_bytes {
+                    let it = self.graph.simple_upload_bytes(
+                        &remote_enc_path,
+                        &ciphertext,
+                        if_match_etag,
+                    )?;
+                    if let Some(remote_hash) = it.quick_xor_hash() {
+                        if remote_hash != cipher_hash {
+                            return Err(CoreError::HashMismatch {
+                                path: rel_path.to_string(),
+                                expected: cipher_hash,
+                                actual: remote_hash.to_string(),
+                            });
+                        }
+                    }
+                    self.db.append_audit(
+                        "upload_simple",
+                        Some(rel_path),
+                        Some(&it.id),
+                        &format!(
+                            "uploaded vault file ({plain_size} plaintext bytes -> {cipher_size} encrypted bytes)"
+                        ),
+                    )?;
+                    it
+                } else {
+                    let chunk_size = self.graph.config().upload_chunk_size;
+                    let session = self
+                        .graph
+                        .create_upload_session(&remote_enc_path, if_match_etag)?;
+                    let mut session_state = UploadSessionState::start(
+                        remote_enc_path.clone(),
+                        &session,
+                        cipher_size,
+                        chunk_size,
+                        cipher_hash.clone(),
+                    )?;
+                    let mut final_item = None;
+                    while let Some(range) = session_state.next_chunk() {
+                        let start = usize::try_from(range.start).map_err(|_| {
+                            CoreError::InvalidRange("vault chunk offset exceeds usize".into())
+                        })?;
+                        let end = usize::try_from(range.end_inclusive).map_err(|_| {
+                            CoreError::InvalidRange("vault chunk end exceeds usize".into())
+                        })?;
+                        let slice = ciphertext.get(start..=end).ok_or_else(|| {
+                            CoreError::InvalidRange("vault chunk range out of bounds".into())
+                        })?;
+                        let resp = self.graph.upload_chunk(
+                            &session_state.upload_url,
+                            range,
+                            cipher_size,
+                            slice,
+                        )?;
+                        match resp {
+                            UploadChunkResponse::Accepted {
+                                next_expected_ranges,
+                            } => {
+                                session_state.apply_response(UploadChunkResponse::Accepted {
+                                    next_expected_ranges,
+                                })?;
+                            }
+                            UploadChunkResponse::Completed { item } => {
+                                let cloned = (*item).clone();
+                                session_state
+                                    .apply_response(UploadChunkResponse::Completed { item })?;
+                                final_item = Some(cloned);
+                            }
+                        }
+                        *chunks_uploaded += 1;
+                    }
+                    let it = match final_item {
+                        Some(it) => it,
+                        None => self.graph.get_item_by_path(&remote_enc_path)?,
+                    };
+                    self.db.append_audit(
+                        "upload_chunked_complete",
+                        Some(rel_path),
+                        Some(&it.id),
+                        &format!(
+                            "completed chunked vault upload ({plain_size} plaintext -> {cipher_size} encrypted bytes)"
+                        ),
+                    )?;
+                    it
+                };
+
+                self.db.upsert_vault_item_meta(&VaultItemMeta {
+                    item_id: item.id.clone(),
+                    remote_path: remote_enc_path,
+                    remote_ciphertext_qxh: cipher_hash,
+                    key_id_hex: ring.active_key().key_id_hex(),
+                })?;
+
+                return Ok(UploadOutcome::Completed {
+                    item: Box::new(item),
+                    plain_override: Some((plain_hash, plain_size)),
+                });
+            }
+        }
+
         let total_size = meta.len();
         let local_hash = quickxorhash_file(&local_path)?;
 
@@ -1929,7 +3016,10 @@ impl DiskSyncClient {
                 Some(&item.id),
                 &format!("uploaded {total_size} bytes via simple PUT"),
             )?;
-            return Ok(UploadOutcome::Completed(Box::new(item)));
+            return Ok(UploadOutcome::Completed {
+                item: Box::new(item),
+                plain_override: None,
+            });
         }
 
         let chunk_size = self.graph.config().upload_chunk_size;
@@ -2072,7 +3162,10 @@ impl DiskSyncClient {
             Some(&item.id),
             &format!("completed chunked upload ({total_size} bytes, qxh={local_hash})"),
         )?;
-        Ok(UploadOutcome::Completed(Box::new(item)))
+        Ok(UploadOutcome::Completed {
+            item: Box::new(item),
+            plain_override: None,
+        })
     }
 
     fn drive_item_to_tracked(
@@ -2083,20 +3176,43 @@ impl DiskSyncClient {
         preserve_exec: bool,
         last_accessed_ns: Option<i64>,
     ) -> TrackedItem {
+        self.drive_item_to_tracked_with_plain(
+            di,
+            rel_path,
+            placeholder_state,
+            preserve_exec,
+            last_accessed_ns,
+            None,
+        )
+    }
+
+    fn drive_item_to_tracked_with_plain(
+        &self,
+        di: &DriveItem,
+        rel_path: &str,
+        placeholder_state: PlaceholderState,
+        preserve_exec: bool,
+        last_accessed_ns: Option<i64>,
+        plain_override: Option<(String, u64)>,
+    ) -> TrackedItem {
         let (mtime_ns, local_inode, disk_exec) =
             match resolve_confined_path(&self.config.root_dir, rel_path) {
                 Ok(local_path) => read_disk_meta(&local_path),
                 Err(_) => (None, None, false),
             };
         let is_dir = di.folder.is_some() && di.file.is_none();
+        let (qxh, size) = match plain_override {
+            Some((h, s)) => (Some(h), s),
+            None => (di.quick_xor_hash().map(String::from), di.size.unwrap_or(0)),
+        };
         TrackedItem {
             item_id: di.id.clone(),
             path: rel_path.to_string(),
             parent_id: di.parent_reference.as_ref().and_then(|p| p.id.clone()),
             etag: di.etag.clone(),
             ctag: di.ctag.clone(),
-            quickxorhash: di.quick_xor_hash().map(String::from),
-            size: di.size.unwrap_or(0),
+            quickxorhash: qxh,
+            size,
             mtime_ns,
             is_dir,
             placeholder_state,
@@ -2224,7 +3340,10 @@ enum ActionOutcome {
 }
 
 enum UploadOutcome {
-    Completed(Box<DriveItem>),
+    Completed {
+        item: Box<DriveItem>,
+        plain_override: Option<(String, u64)>,
+    },
     CrashedMidUpload,
 }
 
