@@ -1,0 +1,24 @@
+{
+  "repo": "onedrive-rs",
+  "upstream": "Microsoft OneDrive Desktop Sync Client",
+  "passed": 2,
+  "total": 2,
+  "pass_rate_pct": 100.0,
+  "live_oracle": false,
+  "cases": [
+    {
+      "id": "01_clean_bidirectional_sync",
+      "description": "New local file uploaded, new remote file downloaded, unchanged skipped",
+      "passed": true,
+      "elapsed_us": 29,
+      "detail": "actions=[\"upload:local_new.txt\", \"download:remote_new.txt\"]"
+    },
+    {
+      "id": "02_edit_edit_conflict",
+      "description": "Divergent local and remote edits produce conflict copy without data loss",
+      "passed": true,
+      "elapsed_us": 11,
+      "detail": "actions=[\"conflict:budget.xlsx\"]"
+    }
+  ]
+}

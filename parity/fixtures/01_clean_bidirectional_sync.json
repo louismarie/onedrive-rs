@@ -1,0 +1,17 @@
+{
+  "baseline": {
+    "readme.md": "h1"
+  },
+  "local": {
+    "readme.md": "h1",
+    "local_new.txt": "h2"
+  },
+  "remote": {
+    "readme.md": "h1",
+    "remote_new.txt": "h3"
+  },
+  "expected_actions": [
+    "upload:local_new.txt",
+    "download:remote_new.txt"
+  ]
+}

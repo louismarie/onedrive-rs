@@ -1,0 +1,12 @@
+[package]
+name = "onedrive_rs-parity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+onedrive_rs-core = { path = "../onedrive_rs-core" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,17 @@
+{
+  "repo": "onedrive-rs",
+  "upstream": "Microsoft OneDrive Desktop Sync Client",
+  "oracle_cmd": "onedrive-rs sync --dry-run",
+  "cases": [
+    {
+      "id": "01_clean_bidirectional_sync",
+      "description": "New local file uploaded, new remote file downloaded, unchanged skipped",
+      "fixture": "fixtures/01_clean_bidirectional_sync.json"
+    },
+    {
+      "id": "02_edit_edit_conflict",
+      "description": "Divergent local and remote edits produce conflict copy without data loss",
+      "fixture": "fixtures/02_edit_edit_conflict.json"
+    }
+  ]
+}

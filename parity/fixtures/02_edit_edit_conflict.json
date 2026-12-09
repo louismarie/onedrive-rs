@@ -1,0 +1,14 @@
+{
+  "baseline": {
+    "budget.xlsx": "h1"
+  },
+  "local": {
+    "budget.xlsx": "h_local"
+  },
+  "remote": {
+    "budget.xlsx": "h_remote"
+  },
+  "expected_actions": [
+    "conflict:budget.xlsx"
+  ]
+}

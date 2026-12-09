@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/onedrive_rs-core",
+    "crates/onedrive_rs-cli",
+    "crates/onedrive_rs-parity",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/louismarie/onedrive-rs"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+proptest = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
