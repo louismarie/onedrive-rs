@@ -1,0 +1,10 @@
+{
+  "kind": "scale_50000_files_plan_and_guard",
+  "file_count": 50000,
+  "local_modifies": 250,
+  "remote_modifies": 250,
+  "local_renames": 100,
+  "conflicts": 50,
+  "mass_delete_probe_count": 15000,
+  "max_plan_ms": 15000
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "trash_restore_vault_encrypted",
+  "vault_key_hex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+  "vault_folder": "Vault",
+  "file_name": "keys.txt",
+  "secret_body": "top-secret-vault-recovery-payload-2026"
+}

@@ -378,6 +378,15 @@ impl DriveItem {
             .and_then(|h| h.quick_xor_hash.as_deref())
     }
 
+    /// Returns the item's SHA-256 hex hash if present.
+    #[must_use]
+    pub fn sha256_hash(&self) -> Option<&str> {
+        self.file
+            .as_ref()
+            .and_then(|f| f.hashes.as_ref())
+            .and_then(|h| h.sha256_hash.as_deref())
+    }
+
     /// Computes the validated, root-confined drive-relative path from `parentReference.path` and `name`.
     ///
     /// Rejects path traversal (`..`), absolute paths, NUL/control bytes, embedded separators in `name`,
@@ -397,6 +406,74 @@ impl DriveItem {
         // Keep returning None for root, deleted, empty, or unsafe paths.
         None
     }
+}
+
+/// Microsoft Graph `driveItemVersion` resource returned by `GET /items/{id}/versions`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DriveItemVersion {
+    pub id: String,
+    #[serde(
+        rename = "lastModifiedDateTime",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_modified_date_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(
+        rename = "lastModifiedBy",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_modified_by: Option<IdentitySetFacet>,
+    #[serde(rename = "eTag", default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(
+        rename = "quickXorHash",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quick_xor_hash: Option<String>,
+    #[serde(
+        rename = "sha256Hash",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sha256_hash: Option<String>,
+}
+
+/// Microsoft Graph recycle bin item returned by `GET {drive}/recycleBin/items`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrashItem {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "originalPath", default)]
+    pub original_path: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(rename = "isDir", default)]
+    pub is_dir: bool,
+    #[serde(
+        rename = "deletedDateTime",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub deleted_date_time: Option<String>,
+    #[serde(rename = "eTag", default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(
+        rename = "quickXorHash",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quick_xor_hash: Option<String>,
+    #[serde(
+        rename = "sha256Hash",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sha256_hash: Option<String>,
 }
 
 /// Outcome of applying a single `DeltaPage`.

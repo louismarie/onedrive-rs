@@ -1,0 +1,8 @@
+{
+  "kind": "versions_restore_dirty_backup",
+  "path": "docs/contract.txt",
+  "v1_body": "contract-clause-v1",
+  "v2_body": "contract-clause-v2",
+  "dirty_local_body": "unsynced-local-redlines-must-never-be-lost",
+  "expected_backup_path": "docs/contract-laptop-pre-restore.txt"
+}

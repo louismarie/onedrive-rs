@@ -1,0 +1,14 @@
+{
+  "kind": "bandwidth_schedule_midnight_wrap",
+  "spec": "daily@22:00-06:00=unlimited;default=128K/512K",
+  "invalid_specs": [
+    "",
+    "bad-format-no-equals",
+    "funday@09:00-18:00=1M",
+    "mon@25:00-18:00=1M",
+    "mon@10:00-10:00=1M",
+    "mon@09:00-18:00=notanumber"
+  ],
+  "expected_day_upload_bps": 131072,
+  "expected_day_download_bps": 524288
+}

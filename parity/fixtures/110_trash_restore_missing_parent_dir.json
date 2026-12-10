@@ -1,0 +1,6 @@
+{
+  "kind": "trash_restore_missing_parent",
+  "nested_path": "archive/2026/q1.csv",
+  "parent_dir": "archive",
+  "payload": "month,revenue\njan,12000\nfeb,15400\n"
+}

@@ -1,6 +1,8 @@
 use onedrive_rs_core::{
-    normalize_rel_path, percent_decode, quickxorhash_base64, DeletedFacet, DeltaPage, DriveItem,
-    FileFacet, FolderFacet, HashesFacet, ItemReference, UploadSession, UPLOAD_CHUNK_ALIGNMENT,
+    hex_encode, make_restored_copy_path, normalize_rel_path, percent_decode, quickxorhash_base64,
+    sha256, DeletedFacet, DeltaPage, DriveItem, DriveItemVersion, FileFacet, FolderFacet,
+    HashesFacet, IdentityFacet, IdentitySetFacet, ItemReference, TrashItem, UploadSession,
+    UPLOAD_CHUNK_ALIGNMENT,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -12,6 +14,16 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
+struct StoredVersion {
+    id: String,
+    content: Vec<u8>,
+    quickxorhash: String,
+    sha256_hash: String,
+    etag: String,
+    last_modified_date_time: String,
+}
+
+#[derive(Debug, Clone)]
 struct StoredItem {
     drive_id: String,
     id: String,
@@ -19,9 +31,12 @@ struct StoredItem {
     is_dir: bool,
     content: Vec<u8>,
     quickxorhash: Option<String>,
+    sha256_hash: Option<String>,
     etag: String,
     ctag: String,
     deleted: bool,
+    deleted_at: Option<String>,
+    versions: Vec<StoredVersion>,
     last_changed_seq: u64,
 }
 
@@ -72,7 +87,7 @@ impl StoredItem {
                     hashes: Some(HashesFacet {
                         quick_xor_hash: self.quickxorhash.clone(),
                         sha1_hash: None,
-                        sha256_hash: None,
+                        sha256_hash: self.sha256_hash.clone(),
                     }),
                 })
             },
@@ -246,9 +261,12 @@ impl DriveStore {
                     is_dir: true,
                     content: Vec::new(),
                     quickxorhash: None,
+                    sha256_hash: None,
                     etag: format!("\"etag-{id}-v{seq}\""),
                     ctag: format!("\"ctag-{id}-v{seq}\""),
                     deleted: false,
+                    deleted_at: None,
+                    versions: Vec::new(),
                     last_changed_seq: seq,
                 };
                 self.path_index.insert(folded, id.clone());
@@ -307,33 +325,59 @@ impl DriveStore {
 
         let folded = clean.to_lowercase();
         let hash = quickxorhash_base64(&bytes);
+        let sha_hex = hex_encode(&sha256(&bytes));
         let seq = self.next_change_seq();
 
         if let Some(existing_id) = self.path_index.get(&folded).cloned() {
             if let Some(existing) = self.items_by_id.get_mut(&existing_id) {
+                let ver_num = existing.versions.len() + 1;
+                let etag = format!("\"etag-{existing_id}-v{seq}\"");
+                let ts = format!("2026-01-01T00:{:02}:{:02}Z", (seq / 60) % 60, seq % 60);
                 existing.path = clean;
                 existing.is_dir = false;
-                existing.content = bytes;
-                existing.quickxorhash = Some(hash);
-                existing.etag = format!("\"etag-{existing_id}-v{seq}\"");
+                existing.content = bytes.clone();
+                existing.quickxorhash = Some(hash.clone());
+                existing.sha256_hash = Some(sha_hex.clone());
+                existing.etag = etag.clone();
                 existing.ctag = format!("\"ctag-{existing_id}-v{seq}\"");
                 existing.deleted = false;
+                existing.deleted_at = None;
+                existing.versions.push(StoredVersion {
+                    id: format!("{ver_num}.0"),
+                    content: bytes,
+                    quickxorhash: hash,
+                    sha256_hash: sha_hex,
+                    etag,
+                    last_modified_date_time: ts,
+                });
                 existing.last_changed_seq = seq;
                 return Ok((200, existing.to_drive_item()));
             }
         }
 
         let id = self.alloc_item_id();
+        let etag = format!("\"etag-{id}-v{seq}\"");
+        let ts = format!("2026-01-01T00:{:02}:{:02}Z", (seq / 60) % 60, seq % 60);
         let item = StoredItem {
             drive_id: self.drive_id.clone(),
             id: id.clone(),
             path: clean,
             is_dir: false,
-            content: bytes,
-            quickxorhash: Some(hash),
-            etag: format!("\"etag-{id}-v{seq}\""),
+            content: bytes.clone(),
+            quickxorhash: Some(hash.clone()),
+            sha256_hash: Some(sha_hex.clone()),
+            etag: etag.clone(),
             ctag: format!("\"ctag-{id}-v{seq}\""),
             deleted: false,
+            deleted_at: None,
+            versions: vec![StoredVersion {
+                id: "1.0".to_string(),
+                content: bytes,
+                quickxorhash: hash,
+                sha256_hash: sha_hex,
+                etag,
+                last_modified_date_time: ts,
+            }],
             last_changed_seq: seq,
         };
         let drive_item = item.to_drive_item();
@@ -372,9 +416,12 @@ impl DriveStore {
             is_dir: true,
             content: Vec::new(),
             quickxorhash: None,
+            sha256_hash: None,
             etag: format!("\"etag-{id}-v{seq}\""),
             ctag: format!("\"ctag-{id}-v{seq}\""),
             deleted: false,
+            deleted_at: None,
+            versions: Vec::new(),
             last_changed_seq: seq,
         };
         let drive_item = item.to_drive_item();
@@ -665,11 +712,203 @@ impl DriveStore {
             if let Some(it) = self.items_by_id.get_mut(&id) {
                 self.path_index.remove(&it.path.to_lowercase());
                 it.deleted = true;
+                it.deleted_at = Some(format!(
+                    "2026-01-01T00:{:02}:{:02}Z",
+                    (seq / 60) % 60,
+                    seq % 60
+                ));
                 it.etag = format!("\"etag-{id}-v{seq}\"");
                 it.last_changed_seq = seq;
             }
         }
 
+        Ok(())
+    }
+
+    fn list_trash_items(&self) -> Vec<TrashItem> {
+        let mut out: Vec<TrashItem> = self
+            .items_by_id
+            .values()
+            .filter(|it| it.deleted)
+            .map(|it| {
+                let name = it
+                    .path
+                    .rsplit_once('/')
+                    .map(|(_, n)| n)
+                    .unwrap_or(it.path.as_str())
+                    .to_string();
+                TrashItem {
+                    id: it.id.clone(),
+                    name,
+                    original_path: it.path.clone(),
+                    size: it.content.len() as u64,
+                    is_dir: it.is_dir,
+                    deleted_date_time: it.deleted_at.clone(),
+                    etag: Some(it.etag.clone()),
+                    quick_xor_hash: it.quickxorhash.clone(),
+                    sha256_hash: it.sha256_hash.clone(),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.original_path
+                .cmp(&b.original_path)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    fn restore_trash_item(
+        &mut self,
+        item_id: &str,
+        override_name: Option<&str>,
+        conflict_behavior: &str,
+    ) -> Result<DriveItem, (u16, String)> {
+        let existing = self
+            .items_by_id
+            .get(item_id)
+            .filter(|i| i.deleted)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    404,
+                    format!("deleted item '{item_id}' not found in recycle bin"),
+                )
+            })?;
+
+        let desired_path = match override_name {
+            Some(name) if !name.trim().is_empty() => {
+                let clean_name = name.trim().trim_matches('/');
+                match existing.path.rsplit_once('/') {
+                    Some((parent, _)) => format!("{parent}/{clean_name}"),
+                    None => clean_name.to_string(),
+                }
+            }
+            _ => existing.path.clone(),
+        };
+
+        let mut target_path = normalize_rel_path(&desired_path);
+        let folded = target_path.to_lowercase();
+        if self.path_index.contains_key(&folded) {
+            if conflict_behavior.eq_ignore_ascii_case("rename") {
+                let active_paths: BTreeSet<String> = self
+                    .items_by_id
+                    .values()
+                    .filter(|i| !i.deleted)
+                    .map(|i| i.path.clone())
+                    .collect();
+                target_path = make_restored_copy_path(&target_path, &active_paths);
+            } else {
+                return Err((
+                    409,
+                    format!("target path '{target_path}' already exists; cannot restore without disambiguation"),
+                ));
+            }
+        }
+
+        // Re-create any deleted/missing parent folders cleanly!
+        self.ensure_parent_dirs(&target_path);
+
+        let seq = self.next_change_seq();
+        let new_etag = format!("\"etag-{item_id}-v{seq}\"");
+        let new_ctag = format!("\"ctag-{item_id}-v{seq}\"");
+        self.path_index
+            .insert(target_path.to_lowercase(), item_id.to_string());
+        let restored = {
+            let Some(item) = self.items_by_id.get_mut(item_id) else {
+                return Err((404, format!("item '{item_id}' disappeared")));
+            };
+            item.path = target_path;
+            item.deleted = false;
+            item.deleted_at = None;
+            item.etag = new_etag;
+            item.ctag = new_ctag;
+            item.last_changed_seq = seq;
+            item.to_drive_item()
+        };
+        Ok(restored)
+    }
+
+    fn list_item_versions(&self, item_id: &str) -> Result<Vec<DriveItemVersion>, (u16, String)> {
+        let item = self
+            .items_by_id
+            .get(item_id)
+            .filter(|i| !i.deleted)
+            .ok_or_else(|| (404, format!("item '{item_id}' not found")))?;
+        // Newest-first ordering matching Microsoft Graph GET /items/{id}/versions.
+        let versions = item
+            .versions
+            .iter()
+            .rev()
+            .map(|v| DriveItemVersion {
+                id: v.id.clone(),
+                last_modified_date_time: Some(v.last_modified_date_time.clone()),
+                size: Some(v.content.len() as u64),
+                last_modified_by: Some(IdentitySetFacet {
+                    user: Some(IdentityFacet {
+                        id: Some("user-1".to_string()),
+                        display_name: Some("OneDrive User".to_string()),
+                    }),
+                }),
+                etag: Some(v.etag.clone()),
+                quick_xor_hash: Some(v.quickxorhash.clone()),
+                sha256_hash: Some(v.sha256_hash.clone()),
+            })
+            .collect();
+        Ok(versions)
+    }
+
+    fn get_version_content(
+        &self,
+        item_id: &str,
+        version_id: &str,
+    ) -> Result<Vec<u8>, (u16, String)> {
+        let item = self
+            .items_by_id
+            .get(item_id)
+            .filter(|i| !i.deleted)
+            .ok_or_else(|| (404, format!("item '{item_id}' not found")))?;
+        item.versions
+            .iter()
+            .find(|v| v.id == version_id)
+            .map(|v| v.content.clone())
+            .ok_or_else(|| {
+                (
+                    404,
+                    format!("version '{version_id}' not found for item '{item_id}'"),
+                )
+            })
+    }
+
+    fn restore_item_version(
+        &mut self,
+        item_id: &str,
+        version_id: &str,
+    ) -> Result<(), (u16, String)> {
+        let version_bytes = self.get_version_content(item_id, version_id)?;
+        let hash = quickxorhash_base64(&version_bytes);
+        let sha_hex = hex_encode(&sha256(&version_bytes));
+        let seq = self.next_change_seq();
+        let Some(item) = self.items_by_id.get_mut(item_id).filter(|i| !i.deleted) else {
+            return Err((404, format!("item '{item_id}' not found")));
+        };
+        let new_ver_num = item.versions.len() + 1;
+        let etag = format!("\"etag-{item_id}-v{seq}\"");
+        let ts = format!("2026-01-01T00:{:02}:{:02}Z", (seq / 60) % 60, seq % 60);
+        item.content = version_bytes.clone();
+        item.quickxorhash = Some(hash.clone());
+        item.sha256_hash = Some(sha_hex.clone());
+        item.etag = etag.clone();
+        item.ctag = format!("\"ctag-{item_id}-v{seq}\"");
+        item.last_changed_seq = seq;
+        item.versions.push(StoredVersion {
+            id: format!("{new_ver_num}.0"),
+            content: version_bytes,
+            quickxorhash: hash,
+            sha256_hash: sha_hex,
+            etag,
+            last_modified_date_time: ts,
+        });
         Ok(())
     }
 }
@@ -692,6 +931,8 @@ struct MockServerState {
     locked_423_count: u64,
     oauth_refresh_count: u64,
     unauthorized_401_count: u64,
+    trash_restore_count: u64,
+    version_restore_count: u64,
 }
 
 impl MockServerState {
@@ -718,6 +959,8 @@ impl MockServerState {
             locked_423_count: 0,
             oauth_refresh_count: 0,
             unauthorized_401_count: 0,
+            trash_restore_count: 0,
+            version_restore_count: 0,
         }
     }
 
@@ -1393,6 +1636,24 @@ impl LiveMockGraphServer {
             .map(|st| st.unauthorized_401_count)
             .unwrap_or(0)
     }
+
+    /// Total `POST /items/{id}/restore` recycle-bin restore requests served.
+    #[must_use]
+    pub fn trash_restore_count(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|st| st.trash_restore_count)
+            .unwrap_or(0)
+    }
+
+    /// Total `POST /items/{id}/versions/{vid}/restoreVersion` requests served.
+    #[must_use]
+    pub fn version_restore_count(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|st| st.version_restore_count)
+            .unwrap_or(0)
+    }
 }
 
 impl Drop for LiveMockGraphServer {
@@ -1838,6 +2099,15 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
         };
     }
 
+    // 3a-bis. Recycle Bin listing: GET {prefix}/recycleBin/items
+    if req.method == "GET" && sub_path == "/recycleBin/items" {
+        let items = match st.drive_ref(&drive_id) {
+            Ok(drv) => drv.list_trash_items(),
+            Err((code, msg)) => return HttpResponse::error(code, msg),
+        };
+        return HttpResponse::json(200, &json!({ "value": items }));
+    }
+
     // 3b. Create root child folder: POST {prefix}/root/children
     if req.method == "POST" && sub_path == "/root/children" {
         let Ok(body_json) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
@@ -1990,6 +2260,122 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
 
     // 3d. Item-id addressed operations: {prefix}/items/{id}...
     if let Some(after_items) = sub_path.strip_prefix("/items/") {
+        // POST {prefix}/items/{id}/restore (Recycle Bin recovery)
+        if let Some(enc_id) = after_items.strip_suffix("/restore") {
+            if req.method != "POST" {
+                return HttpResponse::error(405, "expected POST for /items/{id}/restore");
+            }
+            let Ok(item_id) = percent_decode(enc_id) else {
+                return HttpResponse::error(400, "invalid item_id encoding");
+            };
+            let body_json: serde_json::Value = if req.body.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(_) => return HttpResponse::error(400, "invalid JSON body for restore"),
+                }
+            };
+            let override_name = body_json.get("name").and_then(serde_json::Value::as_str);
+            let conflict_behavior = body_json
+                .get("@microsoft.graph.conflictBehavior")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("fail");
+            let res = match st.drive_mut(&drive_id) {
+                Ok(drv) => drv.restore_trash_item(&item_id, override_name, conflict_behavior),
+                Err(e) => Err(e),
+            };
+            return match res {
+                Ok(item) => {
+                    st.trash_restore_count += 1;
+                    match serde_json::to_value(item) {
+                        Ok(v) => HttpResponse::json(200, &v),
+                        Err(e) => HttpResponse::error(500, e.to_string()),
+                    }
+                }
+                Err((code, msg)) => HttpResponse::error(code, msg),
+            };
+        }
+
+        // Version History endpoints:
+        // - GET  {prefix}/items/{id}/versions
+        // - GET  {prefix}/items/{id}/versions/{vid}/content
+        // - POST {prefix}/items/{id}/versions/{vid}/restoreVersion
+        if let Some(enc_id) = after_items.strip_suffix("/versions") {
+            if req.method != "GET" {
+                return HttpResponse::error(405, "expected GET for /items/{id}/versions");
+            }
+            let Ok(item_id) = percent_decode(enc_id) else {
+                return HttpResponse::error(400, "invalid item_id encoding");
+            };
+            let res = match st.drive_ref(&drive_id) {
+                Ok(drv) => drv.list_item_versions(&item_id),
+                Err(e) => Err(e),
+            };
+            return match res {
+                Ok(versions) => HttpResponse::json(200, &json!({ "value": versions })),
+                Err((code, msg)) => HttpResponse::error(code, msg),
+            };
+        }
+
+        if let Some((enc_id, rest_versions)) = after_items.split_once("/versions/") {
+            let Ok(item_id) = percent_decode(enc_id) else {
+                return HttpResponse::error(400, "invalid item_id encoding");
+            };
+            if let Some(enc_vid) = rest_versions.strip_suffix("/content") {
+                if req.method != "GET" {
+                    return HttpResponse::error(
+                        405,
+                        "expected GET for /items/{id}/versions/{vid}/content",
+                    );
+                }
+                let Ok(version_id) = percent_decode(enc_vid) else {
+                    return HttpResponse::error(400, "invalid version_id encoding");
+                };
+                let res = match st.drive_ref(&drive_id) {
+                    Ok(drv) => drv.get_version_content(&item_id, &version_id),
+                    Err(e) => Err(e),
+                };
+                return match res {
+                    Ok(bytes) => {
+                        st.content_get_count += 1;
+                        HttpResponse::bytes(200, "application/octet-stream", bytes)
+                    }
+                    Err((code, msg)) => HttpResponse::error(code, msg),
+                };
+            }
+            if let Some(enc_vid) = rest_versions.strip_suffix("/restoreVersion") {
+                if req.method != "POST" {
+                    return HttpResponse::error(
+                        405,
+                        "expected POST for /items/{id}/versions/{vid}/restoreVersion",
+                    );
+                }
+                let Ok(version_id) = percent_decode(enc_vid) else {
+                    return HttpResponse::error(400, "invalid version_id encoding");
+                };
+                if let Some((path, ra)) = st
+                    .drives
+                    .get(&drive_id)
+                    .and_then(|d| d.locked_retry_after_by_id(&item_id))
+                {
+                    st.locked_423_count += 1;
+                    return locked_response(&path, ra);
+                }
+                let res = match st.drive_mut(&drive_id) {
+                    Ok(drv) => drv.restore_item_version(&item_id, &version_id),
+                    Err(e) => Err(e),
+                };
+                return match res {
+                    Ok(()) => {
+                        st.version_restore_count += 1;
+                        HttpResponse::empty(204)
+                    }
+                    Err((code, msg)) => HttpResponse::error(code, msg),
+                };
+            }
+        }
+
         if let Some(enc_id) = after_items.strip_suffix("/children") {
             if req.method != "GET" {
                 return HttpResponse::error(405, "expected GET for /items/{id}/children");

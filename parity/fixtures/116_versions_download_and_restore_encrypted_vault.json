@@ -1,0 +1,8 @@
+{
+  "kind": "versions_vault_download_restore",
+  "vault_key_hex": "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100",
+  "vault_folder": "SecretVault",
+  "file_name": "credentials.txt",
+  "v1_secret": "vault-revision-1-plaintext",
+  "v2_secret": "vault-revision-2-plaintext"
+}

@@ -1,0 +1,5 @@
+{
+  "kind": "mass_delete_threshold_boundaries",
+  "max_delete_percent": 20,
+  "min_files_threshold": 5
+}

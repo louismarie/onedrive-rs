@@ -1,0 +1,10 @@
+{
+  "kind": "scrub_remote_drift_and_vault",
+  "vault_key_hex": "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+  "vault_folder": "Vault",
+  "vault_file": "tax.txt",
+  "vault_secret": "encrypted-tax-return-2026-pristine",
+  "plain_file": "public/readme.txt",
+  "plain_v1": "readme-version-one",
+  "plain_v2_remote": "readme-version-two-updated-remotely"
+}

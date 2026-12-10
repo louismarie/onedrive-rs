@@ -4,11 +4,12 @@ use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
     collect_status_report, load_ignore_rules, quickxorhash_file, redact_secrets,
     render_prometheus_metrics, run_doctor, run_watch_loop, sync_local_with_mock_remote,
-    validate_directory_tree, ConflictResolutionStrategy, ContentAddressedStore, CredentialStore,
-    DiskSyncClient, DiskSyncConfig, DriveTarget, HttpGraphClient, HttpGraphConfig, IgnoreRules,
-    MetricsHttpServer, SyncAction, SyncConfig, SyncDb, SyncList, SyncRunOptions, VaultKey,
-    VaultKeyRing, WatchConfig, WatchShutdownToken, DEFAULT_GRAPH_BASE_URL,
-    DEFAULT_MAX_CONCURRENT_TRANSFERS, STATE_DB_FILENAME,
+    validate_directory_tree, BandwidthSchedule, ConflictResolutionStrategy, ContentAddressedStore,
+    CredentialStore, DiskSyncClient, DiskSyncConfig, DriveTarget, HttpGraphClient, HttpGraphConfig,
+    IgnoreRules, MassDeletePolicy, MetricsHttpServer, ScrubOptions, SyncAction, SyncConfig, SyncDb,
+    SyncList, SyncRunOptions, VaultKey, VaultKeyRing, WatchConfig, WatchShutdownToken,
+    DEFAULT_GRAPH_BASE_URL, DEFAULT_MASS_DELETE_MIN_FILES, DEFAULT_MAX_CONCURRENT_TRANSFERS,
+    STATE_DB_FILENAME,
 };
 use serde::Serialize;
 use std::fs;
@@ -98,9 +99,25 @@ enum Command {
         #[arg(long)]
         max_download_bps: Option<u64>,
 
+        /// Optional quiet-hours bandwidth schedule (e.g. `mon-fri@09:00-18:00=512K/2M;default=unlimited`)
+        #[arg(long)]
+        bandwidth_schedule: Option<String>,
+
         /// Maximum concurrent transfer worker threads
         #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_TRANSFERS)]
         max_concurrent: usize,
+
+        /// Mass-delete safety circuit breaker threshold percentage (0-100); halts sync if planned deletes exceed this %
+        #[arg(long)]
+        max_delete_percent: Option<u8>,
+
+        /// Minimum tracked baseline file count required before --max-delete-percent trips
+        #[arg(long, default_value_t = DEFAULT_MASS_DELETE_MIN_FILES)]
+        mass_delete_min_files: usize,
+
+        /// Explicitly override a tripped mass-delete circuit breaker after reviewing the planned deletions
+        #[arg(long)]
+        allow_mass_delete: bool,
 
         /// Optional selective-sync `sync_list` file (defaults to `<local>/sync_list` if present)
         #[arg(long)]
@@ -313,6 +330,18 @@ enum Command {
         /// Optional download bandwidth limit in bytes/sec
         #[arg(long)]
         max_download_bps: Option<u64>,
+
+        /// Optional quiet-hours bandwidth schedule (e.g. `mon-fri@09:00-18:00=512K/2M;default=unlimited`)
+        #[arg(long)]
+        bandwidth_schedule: Option<String>,
+
+        /// Mass-delete safety circuit breaker threshold percentage (0-100)
+        #[arg(long)]
+        max_delete_percent: Option<u8>,
+
+        /// Minimum tracked baseline file count required before --max-delete-percent trips
+        #[arg(long, default_value_t = DEFAULT_MASS_DELETE_MIN_FILES)]
+        mass_delete_min_files: usize,
 
         /// Maximum concurrent transfer worker threads
         #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_TRANSFERS)]
@@ -548,6 +577,324 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+
+    /// Inspect and restore deleted items from the OneDrive Recycle Bin
+    Trash {
+        #[command(subcommand)]
+        action: TrashCommand,
+    },
+
+    /// Inspect, download, and point-in-time restore OneDrive file version history
+    Versions {
+        #[command(subcommand)]
+        action: VersionsCommand,
+    },
+
+    /// End-to-end QuickXorHash + SHA-256 integrity scrubber detecting bit-rot or truncated files
+    Scrub {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Microsoft Graph API base URL (required for --verify-remote or --repair)
+        #[arg(long, default_value = DEFAULT_GRAPH_BASE_URL)]
+        graph_url: String,
+
+        /// Verify every hydrated file against live remote Microsoft Graph metadata
+        #[arg(long)]
+        verify_remote: bool,
+
+        /// Immediately re-download and repair any corrupted/truncated/missing hydrated files
+        #[arg(long)]
+        repair: bool,
+
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Optional path to a 0600 OAuth2 credential JSON file
+        #[arg(long)]
+        credentials: Option<PathBuf>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Optional client-side vault key for encrypted vault files
+        #[arg(long)]
+        vault_key: Option<String>,
+
+        /// Optional vault subfolder prefix paired with `--vault-key`
+        #[arg(long)]
+        vault_folder: Option<String>,
+
+        /// Optional shared Content-Addressed Block Deduplication Store directory
+        #[arg(long)]
+        cas_dir: Option<PathBuf>,
+
+        /// Output structured JSON scrub report
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TrashCommand {
+    /// List deleted items currently in the OneDrive Recycle Bin
+    List {
+        /// Microsoft Graph API base URL
+        #[arg(long, default_value = DEFAULT_GRAPH_BASE_URL)]
+        graph_url: String,
+
+        /// Optional local sync root (used with --vault-key to decrypt vault paths)
+        #[arg(long)]
+        local: Option<PathBuf>,
+
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Optional path to a 0600 OAuth2 credential JSON file
+        #[arg(long)]
+        credentials: Option<PathBuf>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Optional client-side vault key
+        #[arg(long)]
+        vault_key: Option<String>,
+
+        /// Optional vault subfolder prefix paired with `--vault-key`
+        #[arg(long)]
+        vault_folder: Option<String>,
+
+        /// Output structured JSON list
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Restore a deleted item by ID from the OneDrive Recycle Bin (disambiguating path collisions cleanly)
+    Restore {
+        /// Microsoft Graph item ID to restore from Recycle Bin
+        item_id: String,
+
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Microsoft Graph API base URL
+        #[arg(long, default_value = DEFAULT_GRAPH_BASE_URL)]
+        graph_url: String,
+
+        /// Optional override filename for the restored item
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Optional path to a 0600 OAuth2 credential JSON file
+        #[arg(long)]
+        credentials: Option<PathBuf>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Optional client-side vault key
+        #[arg(long)]
+        vault_key: Option<String>,
+
+        /// Optional vault subfolder prefix paired with `--vault-key`
+        #[arg(long)]
+        vault_folder: Option<String>,
+
+        /// Output structured JSON restore report
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VersionsCommand {
+    /// List version history of a file (newest first)
+    List {
+        /// Drive-relative path or Microsoft Graph item ID
+        target: String,
+
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Microsoft Graph API base URL
+        #[arg(long, default_value = DEFAULT_GRAPH_BASE_URL)]
+        graph_url: String,
+
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Optional path to a 0600 OAuth2 credential JSON file
+        #[arg(long)]
+        credentials: Option<PathBuf>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Optional client-side vault key
+        #[arg(long)]
+        vault_key: Option<String>,
+
+        /// Optional vault subfolder prefix paired with `--vault-key`
+        #[arg(long)]
+        vault_folder: Option<String>,
+
+        /// Output structured JSON version list
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Download a specific historical version to an output file without altering current version
+    Download {
+        /// Drive-relative path or Microsoft Graph item ID
+        target: String,
+
+        /// Version ID to download (e.g. `1.0`)
+        version_id: String,
+
+        /// Local destination file path for the downloaded revision
+        #[arg(long)]
+        output: PathBuf,
+
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Microsoft Graph API base URL
+        #[arg(long, default_value = DEFAULT_GRAPH_BASE_URL)]
+        graph_url: String,
+
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Optional path to a 0600 OAuth2 credential JSON file
+        #[arg(long)]
+        credentials: Option<PathBuf>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Optional client-side vault key
+        #[arg(long)]
+        vault_key: Option<String>,
+
+        /// Optional vault subfolder prefix paired with `--vault-key`
+        #[arg(long)]
+        vault_folder: Option<String>,
+
+        /// Output structured JSON download report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Point-in-time restore an older version (safely backing up dirty local modifications first)
+    Restore {
+        /// Drive-relative path or Microsoft Graph item ID
+        target: String,
+
+        /// Version ID to restore (e.g. `1.0`)
+        version_id: String,
+
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Microsoft Graph API base URL
+        #[arg(long, default_value = DEFAULT_GRAPH_BASE_URL)]
+        graph_url: String,
+
+        /// Host label used for deterministic pre-restore backup filenames
+        #[arg(long, default_value = "local")]
+        host: String,
+
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Optional path to a 0600 OAuth2 credential JSON file
+        #[arg(long)]
+        credentials: Option<PathBuf>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Optional client-side vault key
+        #[arg(long)]
+        vault_key: Option<String>,
+
+        /// Optional vault subfolder prefix paired with `--vault-key`
+        #[arg(long)]
+        vault_folder: Option<String>,
+
+        /// Output structured JSON restore report
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -684,7 +1031,11 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             files_on_demand,
             max_upload_bps,
             max_download_bps,
+            bandwidth_schedule,
             max_concurrent,
+            max_delete_percent,
+            mass_delete_min_files,
+            allow_mass_delete,
             sync_list,
             vault_key,
             vault_folder,
@@ -729,7 +1080,13 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
                 cfg.graph_config.max_upload_bps = max_upload_bps;
                 cfg.graph_config.max_download_bps = max_download_bps;
+                if let Some(spec) = bandwidth_schedule {
+                    cfg.graph_config.bandwidth_schedule = Some(BandwidthSchedule::parse(&spec)?);
+                }
                 cfg.graph_config.max_concurrent_transfers = max_concurrent;
+                if let Some(pct) = max_delete_percent {
+                    cfg.mass_delete_policy = MassDeletePolicy::enabled(pct, mass_delete_min_files);
+                }
                 cfg.files_on_demand = files_on_demand;
                 cfg.sync_config.sync_list = explicit_sync_list;
                 cfg.cas_dir = cas_dir;
@@ -741,6 +1098,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let mut client = DiskSyncClient::open(cfg)?;
                 let report = client.sync_once_with_options(SyncRunOptions {
                     dry_run,
+                    allow_mass_delete,
                     ..SyncRunOptions::default()
                 })?;
                 if json {
@@ -943,6 +1301,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             files_on_demand,
             max_upload_bps,
             max_download_bps,
+            bandwidth_schedule,
+            max_delete_percent,
+            mass_delete_min_files,
             max_concurrent,
             sync_list,
             vault_key,
@@ -958,6 +1319,12 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
             cfg.graph_config.max_upload_bps = max_upload_bps;
             cfg.graph_config.max_download_bps = max_download_bps;
+            if let Some(spec) = bandwidth_schedule {
+                cfg.graph_config.bandwidth_schedule = Some(BandwidthSchedule::parse(&spec)?);
+            }
+            if let Some(pct) = max_delete_percent {
+                cfg.mass_delete_policy = MassDeletePolicy::enabled(pct, mass_delete_min_files);
+            }
             cfg.graph_config.max_concurrent_transfers = max_concurrent;
             cfg.files_on_demand = files_on_demand;
             apply_credentials(&mut cfg, token, credentials)?;
@@ -1268,9 +1635,268 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Some(Command::Trash { action }) => match action {
+            TrashCommand::List {
+                graph_url,
+                local,
+                token,
+                credentials,
+                db,
+                drive_id,
+                site_id,
+                vault_key,
+                vault_folder,
+                json,
+            } => {
+                let items = if let Some(local_dir) = local {
+                    let mut cfg = DiskSyncConfig::new(&local_dir, "local", graph_url);
+                    cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
+                    apply_credentials(&mut cfg, token, credentials)?;
+                    apply_vault(&mut cfg, vault_key, vault_folder)?;
+                    if let Some(db_path) = db {
+                        cfg.db_path = db_path;
+                    }
+                    let client = DiskSyncClient::open(cfg)?;
+                    client.list_trash()?
+                } else {
+                    let mut graph_cfg = HttpGraphConfig::with_base_url(graph_url);
+                    graph_cfg.drive_target = build_drive_target(site_id, drive_id)?;
+                    if let Some(cred_path) = credentials {
+                        let loaded = CredentialStore::load_token(&cred_path, true)?;
+                        graph_cfg.access_token = Some(loaded.access_token);
+                        graph_cfg.refresh_token = loaded.refresh_token;
+                    }
+                    if let Some(tok) = token {
+                        graph_cfg.access_token = Some(tok);
+                    }
+                    let client = HttpGraphClient::new(graph_cfg)?;
+                    client.list_trash_items()?
+                };
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&items)?);
+                } else if items.is_empty() {
+                    println!("Recycle bin is empty.");
+                } else {
+                    for it in &items {
+                        println!(
+                            "  [{}] {} ({} bytes, deleted={})",
+                            it.id,
+                            it.original_path,
+                            it.size,
+                            it.deleted_date_time.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            TrashCommand::Restore {
+                item_id,
+                local,
+                graph_url,
+                name,
+                token,
+                credentials,
+                db,
+                drive_id,
+                site_id,
+                vault_key,
+                vault_folder,
+                json,
+            } => {
+                let mut cfg = DiskSyncConfig::new(&local, "local", graph_url);
+                cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
+                apply_credentials(&mut cfg, token, credentials)?;
+                apply_vault(&mut cfg, vault_key, vault_folder)?;
+                if let Some(db_path) = db {
+                    cfg.db_path = db_path;
+                }
+                let mut client = DiskSyncClient::open(cfg)?;
+                let report = client.restore_trash_item(&item_id, name.as_deref())?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "[TRASH-RESTORED] id='{}' original='{}' restored='{}' disambiguated={} bytes={}",
+                        report.item_id,
+                        report.original_path,
+                        report.restored_path,
+                        report.disambiguated,
+                        report.bytes_restored
+                    );
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Some(Command::Versions { action }) => match action {
+            VersionsCommand::List {
+                target,
+                local,
+                graph_url,
+                token,
+                credentials,
+                db,
+                drive_id,
+                site_id,
+                vault_key,
+                vault_folder,
+                json,
+            } => {
+                let mut cfg = DiskSyncConfig::new(&local, "local", graph_url);
+                cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
+                apply_credentials(&mut cfg, token, credentials)?;
+                apply_vault(&mut cfg, vault_key, vault_folder)?;
+                if let Some(db_path) = db {
+                    cfg.db_path = db_path;
+                }
+                let client = DiskSyncClient::open(cfg)?;
+                let versions = client.list_versions(&target)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&versions)?);
+                } else {
+                    for v in &versions {
+                        println!(
+                            "  [v{}] size={}B modified={}",
+                            v.id,
+                            v.size.unwrap_or(0),
+                            v.last_modified_date_time.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            VersionsCommand::Download {
+                target,
+                version_id,
+                output,
+                local,
+                graph_url,
+                token,
+                credentials,
+                db,
+                drive_id,
+                site_id,
+                vault_key,
+                vault_folder,
+                json,
+            } => {
+                let mut cfg = DiskSyncConfig::new(&local, "local", graph_url);
+                cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
+                apply_credentials(&mut cfg, token, credentials)?;
+                apply_vault(&mut cfg, vault_key, vault_folder)?;
+                if let Some(db_path) = db {
+                    cfg.db_path = db_path;
+                }
+                let client = DiskSyncClient::open(cfg)?;
+                let report = client.download_version(&target, &version_id, &output)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "[VERSION-DOWNLOADED] path='{}' version='{}' output='{}' bytes={} qxh={}",
+                        report.path,
+                        report.version_id,
+                        report.output_path,
+                        report.bytes_written,
+                        report.quickxorhash
+                    );
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            VersionsCommand::Restore {
+                target,
+                version_id,
+                local,
+                graph_url,
+                host,
+                token,
+                credentials,
+                db,
+                drive_id,
+                site_id,
+                vault_key,
+                vault_folder,
+                json,
+            } => {
+                let mut cfg = DiskSyncConfig::new(&local, host, graph_url);
+                cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
+                apply_credentials(&mut cfg, token, credentials)?;
+                apply_vault(&mut cfg, vault_key, vault_folder)?;
+                if let Some(db_path) = db {
+                    cfg.db_path = db_path;
+                }
+                let mut client = DiskSyncClient::open(cfg)?;
+                let report = client.restore_version(&target, &version_id)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "[VERSION-RESTORED] path='{}' version='{}' bytes={} backup={:?}",
+                        report.path,
+                        report.restored_version_id,
+                        report.bytes_restored,
+                        report.dirty_local_backup_path
+                    );
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Some(Command::Scrub {
+            local,
+            graph_url,
+            verify_remote,
+            repair,
+            token,
+            credentials,
+            db,
+            drive_id,
+            site_id,
+            vault_key,
+            vault_folder,
+            cas_dir,
+            json,
+        }) => {
+            let mut cfg = DiskSyncConfig::new(&local, "local", graph_url);
+            cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
+            cfg.cas_dir = cas_dir;
+            apply_credentials(&mut cfg, token, credentials)?;
+            apply_vault(&mut cfg, vault_key, vault_folder)?;
+            if let Some(db_path) = db {
+                cfg.db_path = db_path;
+            }
+            let mut client = DiskSyncClient::open(cfg)?;
+            let report = client.scrub(ScrubOptions {
+                verify_remote,
+                repair,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let status = if report.is_healthy() {
+                    "CLEAN"
+                } else {
+                    "CORRUPTED"
+                };
+                println!(
+                    "[SCRUB:{status}] drive='{}' scanned={} ok={} cloud_only_skipped={} remote_checked={} corrupted={} queued={} repaired={}",
+                    report.drive_id,
+                    report.files_scanned,
+                    report.files_verified_ok,
+                    report.cloud_only_skipped,
+                    report.remote_checked,
+                    report.corrupted_count,
+                    report.queued_redownloads,
+                    report.repaired_count
+                );
+            }
+            if report.is_healthy() {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
         None => {
             println!(
-                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync`, `hydrate`, `dehydrate`, `pin`, `unpin`, `watch`, `conflicts`, `resolve`, `status`, `doctor`, `metrics`, `cas-stats`, `cas-gc`, `shared`, `locked` (use `--help` for details).",
+                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync`, `hydrate`, `dehydrate`, `pin`, `unpin`, `watch`, `conflicts`, `resolve`, `status`, `doctor`, `metrics`, `cas-stats`, `cas-gc`, `shared`, `locked`, `trash`, `versions`, `scrub` (use `--help` for details).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(ExitCode::SUCCESS)

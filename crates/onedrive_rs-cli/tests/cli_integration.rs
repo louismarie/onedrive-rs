@@ -298,3 +298,52 @@ fn cli_exposes_vault_conflicts_resolve_status_doctor_and_metrics() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_exposes_mass_delete_trash_versions_scrub_and_bandwidth_schedule() {
+    let sync_help = Command::new(bin())
+        .args(["sync", "--help"])
+        .output()
+        .expect("sync help");
+    assert!(sync_help.status.success());
+    let s_txt = String::from_utf8(sync_help.stdout).expect("utf8");
+    for flag in [
+        "--max-delete-percent",
+        "--mass-delete-min-files",
+        "--allow-mass-delete",
+        "--bandwidth-schedule",
+    ] {
+        assert!(s_txt.contains(flag), "missing sync flag {flag}");
+    }
+
+    let trash_help = Command::new(bin())
+        .args(["trash", "--help"])
+        .output()
+        .expect("trash help");
+    assert!(trash_help.status.success());
+    let t_txt = String::from_utf8(trash_help.stdout).expect("utf8");
+    assert!(t_txt.contains("list"));
+    assert!(t_txt.contains("restore"));
+
+    let ver_help = Command::new(bin())
+        .args(["versions", "--help"])
+        .output()
+        .expect("versions help");
+    assert!(ver_help.status.success());
+    let v_txt = String::from_utf8(ver_help.stdout).expect("utf8");
+    assert!(v_txt.contains("list"));
+    assert!(v_txt.contains("download"));
+    assert!(v_txt.contains("restore"));
+
+    let dir = temp_dir("scrub-cli");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let sc = Command::new(bin())
+        .args(["scrub", "--local", dir.to_str().expect("utf8"), "--json"])
+        .output()
+        .expect("scrub");
+    assert!(sc.status.success());
+    let sc_json: serde_json::Value = serde_json::from_slice(&sc.stdout).expect("scrub json");
+    assert_eq!(sc_json["corrupted_count"].as_u64(), Some(0));
+
+    let _ = fs::remove_dir_all(&dir);
+}

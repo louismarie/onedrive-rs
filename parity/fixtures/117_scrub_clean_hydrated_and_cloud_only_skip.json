@@ -1,0 +1,11 @@
+{
+  "kind": "scrub_clean_and_cloud_only",
+  "hydrated_files": {
+    "docs/pinned.md": "always-keep-pinned-content",
+    "docs/active.md": "hydrated-active-content"
+  },
+  "cloud_only_files": {
+    "media/archive1.bin": "cloud-only-large-blob-1",
+    "media/archive2.bin": "cloud-only-large-blob-2"
+  }
+}

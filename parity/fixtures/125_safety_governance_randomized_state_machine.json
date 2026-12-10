@@ -1,0 +1,6 @@
+{
+  "kind": "governance_randomized_state_machine",
+  "seed": 7072026,
+  "initial_files": 8,
+  "steps": 24
+}

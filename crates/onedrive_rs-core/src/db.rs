@@ -1,4 +1,5 @@
 use crate::auth::redact_secrets;
+use crate::safety::{ItemDigestRecord, ScrubRepairQueueRecord};
 use crate::sync_engine::{EntryKind, SyncEntry, TreeSnapshot};
 use crate::CoreError;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -13,10 +14,9 @@ pub const STATE_DB_FILENAME: &str = ".onedrive-rs-state.db";
 /// Default drive identifier for personal OneDrive (`/me/drive`) in the multi-drive SQLite schema.
 pub const DEFAULT_DRIVE_ID: &str = "me";
 
-/// Current SQLite schema version (v5 adds content-addressed deduplication blob/ref tables,
-/// `sharedWithMe` remote mount points, HTTP 423 Locked co-authoring deferral queue, and
-/// persistent POSIX VFS projection inodes & pending writeback operations).
-pub const DB_SCHEMA_VERSION: u32 = 5;
+/// Current SQLite schema version (v6 adds dual-hash `item_digests` for end-to-end QuickXorHash +
+/// SHA-256 integrity scrubbing and persistent `scrub_repair_queue` for safe clean re-downloads).
+pub const DB_SCHEMA_VERSION: u32 = 6;
 
 /// Files On-Demand placeholder hydration state persisted per tracked item.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -560,6 +560,32 @@ impl SyncDb {
             );
             CREATE INDEX IF NOT EXISTS idx_vfs_pending_ops_drive
                 ON vfs_pending_ops(drive_id, op_id);
+
+            CREATE TABLE IF NOT EXISTS item_digests (
+                drive_id       TEXT NOT NULL DEFAULT 'me',
+                item_id        TEXT NOT NULL,
+                path           TEXT NOT NULL,
+                quickxorhash   TEXT,
+                sha256_hex     TEXT NOT NULL,
+                size           INTEGER NOT NULL DEFAULT 0,
+                verified_at_ns INTEGER NOT NULL,
+                PRIMARY KEY (drive_id, item_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_item_digests_drive_path
+                ON item_digests(drive_id, path);
+
+            CREATE TABLE IF NOT EXISTS scrub_repair_queue (
+                drive_id        TEXT NOT NULL DEFAULT 'me',
+                path            TEXT NOT NULL,
+                item_id         TEXT NOT NULL,
+                reason          TEXT NOT NULL,
+                expected_qxh    TEXT,
+                actual_qxh      TEXT,
+                expected_sha256 TEXT,
+                actual_sha256   TEXT,
+                detected_at_ns  INTEGER NOT NULL,
+                PRIMARY KEY (drive_id, path)
+            );
             ",
         )?;
 
@@ -2372,6 +2398,177 @@ impl SyncDb {
         tx.commit()?;
         Ok(affected)
     }
+
+    // -----------------------------------------------------------------------
+    // SQLite WAL v6: Dual-hash item_digests & scrub_repair_queue
+    // -----------------------------------------------------------------------
+
+    /// Upserts a persisted `(QuickXorHash, SHA-256)` integrity digest for a tracked item in the active drive.
+    pub fn upsert_item_digest(
+        &mut self,
+        item_id: &str,
+        path: &str,
+        quickxorhash: Option<&str>,
+        sha256_hex: &str,
+        size: u64,
+    ) -> Result<(), CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO item_digests (
+                drive_id, item_id, path, quickxorhash, sha256_hex, size, verified_at_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(drive_id, item_id) DO UPDATE SET
+                path = excluded.path,
+                quickxorhash = excluded.quickxorhash,
+                sha256_hex = excluded.sha256_hex,
+                size = excluded.size,
+                verified_at_ns = excluded.verified_at_ns",
+            params![
+                self.active_drive_id,
+                item_id,
+                path,
+                quickxorhash,
+                sha256_hex,
+                u64_to_i64(size),
+                current_time_ns(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Fetches the persisted dual-hash digest for `item_id` in the active drive.
+    pub fn get_item_digest_by_id(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<ItemDigestRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT drive_id, item_id, path, quickxorhash, sha256_hex, size, verified_at_ns
+             FROM item_digests WHERE drive_id = ?1 AND item_id = ?2",
+        )?;
+        let row = stmt
+            .query_row(params![self.active_drive_id, item_id], row_to_item_digest)
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists all persisted dual-hash digests in deterministic path order for the active drive.
+    pub fn list_item_digests(&self) -> Result<Vec<ItemDigestRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT drive_id, item_id, path, quickxorhash, sha256_hex, size, verified_at_ns
+             FROM item_digests WHERE drive_id = ?1 ORDER BY path ASC, item_id ASC",
+        )?;
+        let rows = stmt.query_map(params![self.active_drive_id], row_to_item_digest)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a persisted dual-hash digest for `item_id` in the active drive.
+    pub fn delete_item_digest(&mut self, item_id: &str) -> Result<bool, CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let affected = tx.execute(
+            "DELETE FROM item_digests WHERE drive_id = ?1 AND item_id = ?2",
+            params![self.active_drive_id, item_id],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Enqueues a corrupted/truncated/missing item for clean re-download so the next sync or
+    /// `scrub --repair` restores pristine remote bytes instead of uploading bit-rot.
+    pub fn enqueue_scrub_repair(&mut self, rec: &ScrubRepairQueueRecord) -> Result<(), CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO scrub_repair_queue (
+                drive_id, path, item_id, reason, expected_qxh, actual_qxh,
+                expected_sha256, actual_sha256, detected_at_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(drive_id, path) DO UPDATE SET
+                item_id = excluded.item_id,
+                reason = excluded.reason,
+                expected_qxh = excluded.expected_qxh,
+                actual_qxh = excluded.actual_qxh,
+                expected_sha256 = excluded.expected_sha256,
+                actual_sha256 = excluded.actual_sha256,
+                detected_at_ns = excluded.detected_at_ns",
+            params![
+                self.active_drive_id,
+                rec.path,
+                rec.item_id,
+                rec.reason,
+                rec.expected_qxh,
+                rec.actual_qxh,
+                rec.expected_sha256,
+                rec.actual_sha256,
+                rec.detected_at_ns,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lists all queued scrub repair re-downloads for the active drive in deterministic path order.
+    pub fn list_scrub_repairs(&self) -> Result<Vec<ScrubRepairQueueRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT drive_id, path, item_id, reason, expected_qxh, actual_qxh,
+                    expected_sha256, actual_sha256, detected_at_ns
+             FROM scrub_repair_queue WHERE drive_id = ?1 ORDER BY path ASC",
+        )?;
+        let rows = stmt.query_map(params![self.active_drive_id], row_to_scrub_repair)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Removes a completed scrub repair queue entry by drive-relative `path`.
+    pub fn remove_scrub_repair(&mut self, path: &str) -> Result<bool, CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let affected = tx.execute(
+            "DELETE FROM scrub_repair_queue WHERE drive_id = ?1 AND path = ?2",
+            params![self.active_drive_id, path],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+}
+
+fn row_to_item_digest(row: &rusqlite::Row<'_>) -> rusqlite::Result<ItemDigestRecord> {
+    Ok(ItemDigestRecord {
+        drive_id: row.get(0)?,
+        item_id: row.get(1)?,
+        path: row.get(2)?,
+        quickxorhash: row.get(3)?,
+        sha256_hex: row.get(4)?,
+        size: i64_to_u64(row.get(5)?),
+        verified_at_ns: row.get(6)?,
+    })
+}
+
+fn row_to_scrub_repair(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScrubRepairQueueRecord> {
+    Ok(ScrubRepairQueueRecord {
+        drive_id: row.get(0)?,
+        path: row.get(1)?,
+        item_id: row.get(2)?,
+        reason: row.get(3)?,
+        expected_qxh: row.get(4)?,
+        actual_qxh: row.get(5)?,
+        expected_sha256: row.get(6)?,
+        actual_sha256: row.get(7)?,
+        detected_at_ns: row.get(8)?,
+    })
 }
 
 fn row_to_cas_blob(row: &rusqlite::Row<'_>) -> rusqlite::Result<CasBlobRow> {

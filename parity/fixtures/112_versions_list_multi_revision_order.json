@@ -1,0 +1,9 @@
+{
+  "kind": "versions_list_and_download",
+  "path": "specs/architecture.md",
+  "revisions": [
+    "# Architecture v1\nInitial draft.",
+    "# Architecture v2\nAdded SQLite WAL state machine.",
+    "# Architecture v3\nAdded version history and integrity scrubber."
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "kind": "scrub_bitrot_detect_and_repair",
+  "path": "assets/firmware.bin",
+  "clean_payload": "pristine-binary-firmware-payload-0123456789abcdef-verified",
+  "flip_offset": 17
+}

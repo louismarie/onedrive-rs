@@ -1,0 +1,7 @@
+{
+  "kind": "scrub_queue_prevents_bad_upload",
+  "trunc_path": "data/ledger.csv",
+  "trunc_body": "id,amount\n1,1000\n2,2500\n3,4200\n",
+  "missing_path": "data/index.json",
+  "missing_body": "{\"status\":\"ok\",\"records\":42}"
+}

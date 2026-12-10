@@ -1,0 +1,5 @@
+{
+  "kind": "cli_pass7_e2e_v6_migration",
+  "file_count": 8,
+  "bandwidth_schedule": "mon-fri@09:00-18:00=10M/20M;default=unlimited"
+}

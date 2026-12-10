@@ -1,0 +1,6 @@
+{
+  "kind": "mass_delete_dry_run_preview",
+  "file_count": 10,
+  "delete_count": 4,
+  "max_delete_percent": 20
+}

@@ -1,0 +1,6 @@
+{
+  "kind": "mass_delete_allow_override",
+  "file_count": 10,
+  "delete_count": 5,
+  "max_delete_percent": 20
+}

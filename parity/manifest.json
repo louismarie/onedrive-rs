@@ -614,6 +614,150 @@
       "category": "vfs-posix",
       "description": "Deterministic 150-step randomized POSIX VFS operation trace verified step-by-step against reference in-memory filesystem model + live HTTP Graph convergence",
       "fixture": "fixtures/102_vfs_randomized_posix_model_equivalence.json"
+    },
+    {
+      "id": "103_mass_delete_breaker_trips_local_wipe",
+      "category": "mass-delete-safety",
+      "description": "Mass-delete safety circuit breaker trips before sending any remote DELETE when >20% of local synced files vanish (unmounted volume / rogue script simulation)",
+      "fixture": "fixtures/103_mass_delete_breaker_trips_local_wipe.json"
+    },
+    {
+      "id": "104_mass_delete_breaker_trips_remote_wipe",
+      "category": "mass-delete-safety",
+      "description": "Mass-delete safety circuit breaker trips before unlinking any local files when remote deletions exceed --max-delete-percent",
+      "fixture": "fixtures/104_mass_delete_breaker_trips_remote_wipe.json"
+    },
+    {
+      "id": "105_mass_delete_breaker_min_threshold_and_boundary",
+      "category": "mass-delete-safety",
+      "description": "Exact integer boundary check: deletes below min_files_threshold or at exactly 20% do not trip; 30% (>20%) trips cleanly",
+      "fixture": "fixtures/105_mass_delete_breaker_min_threshold_and_boundary.json"
+    },
+    {
+      "id": "106_mass_delete_breaker_allow_override",
+      "category": "mass-delete-safety",
+      "description": "Explicit --allow-mass-delete confirmation overrides a tripped circuit breaker, logs audit trail, and converges deletions cleanly",
+      "fixture": "fixtures/106_mass_delete_breaker_allow_override.json"
+    },
+    {
+      "id": "107_mass_delete_breaker_dry_run_preview",
+      "category": "mass-delete-safety",
+      "description": "Running --dry-run with --max-delete-percent returns structured MassDeleteAlert preview without mutating disk or remote state",
+      "fixture": "fixtures/107_mass_delete_breaker_dry_run_preview.json"
+    },
+    {
+      "id": "108_trash_list_and_restore_original_path",
+      "category": "recycle-bin",
+      "description": "Recycle Bin GET /recycleBin/items + POST /items/{id}/restore recovers deleted file to original path with QuickXorHash check and 2-client convergence",
+      "fixture": "fixtures/108_trash_list_and_restore_original_path.json"
+    },
+    {
+      "id": "109_trash_restore_collision_disambiguation",
+      "category": "recycle-bin",
+      "description": "Restoring deleted items when another file occupies the original path disambiguates cleanly (-restored, -restored-2) without overwriting the active occupant",
+      "fixture": "fixtures/109_trash_restore_collision_disambiguation.json"
+    },
+    {
+      "id": "110_trash_restore_missing_parent_dir",
+      "category": "recycle-bin",
+      "description": "Restoring a deleted file whose parent folder was also deleted recreates missing parent hierarchy cleanly on remote and local disk",
+      "fixture": "fixtures/110_trash_restore_missing_parent_dir.json"
+    },
+    {
+      "id": "111_trash_restore_vault_encrypted_item",
+      "category": "recycle-bin",
+      "description": "Recycle Bin list and restore on an AES-256-GCM encrypted vault file preserves zero-knowledge remote ciphertext while transparently decrypting locally",
+      "fixture": "fixtures/111_trash_restore_vault_encrypted_item.json"
+    },
+    {
+      "id": "112_versions_list_multi_revision_order",
+      "category": "version-history",
+      "description": "GET /items/{id}/versions returns newest-first revisions and GET /items/{id}/versions/{vid}/content downloads exact historical bytes without altering current version",
+      "fixture": "fixtures/112_versions_list_multi_revision_order.json"
+    },
+    {
+      "id": "113_versions_restore_point_in_time_and_convergence",
+      "category": "version-history",
+      "description": "POST /items/{id}/versions/{vid}/restoreVersion restores historical version as new top revision preserving full history and converges across 2 clients",
+      "fixture": "fixtures/113_versions_restore_point_in_time_and_convergence.json"
+    },
+    {
+      "id": "114_versions_restore_dirty_local_backup_protection",
+      "category": "version-history",
+      "description": "Point-in-time version restore safely backs up unsynced dirty local edits to deterministic *-pre-restore* copy before overwriting local working copy",
+      "fixture": "fixtures/114_versions_restore_dirty_local_backup_protection.json"
+    },
+    {
+      "id": "115_versions_restore_423_locked_graceful_error",
+      "category": "version-history",
+      "description": "Attempting version restore on an HTTP 423 Locked file fails cleanly with ItemLocked while leaving local dirty modifications untouched",
+      "fixture": "fixtures/115_versions_restore_423_locked_graceful_error.json"
+    },
+    {
+      "id": "116_versions_download_and_restore_encrypted_vault",
+      "category": "version-history",
+      "description": "Historical version download and restore on AES-256-GCM encrypted vault files transparently decrypts revisions while server stores only ODV1 ciphertext",
+      "fixture": "fixtures/116_versions_download_and_restore_encrypted_vault.json"
+    },
+    {
+      "id": "117_scrub_clean_hydrated_and_cloud_only_skip",
+      "category": "integrity-scrub",
+      "description": "Integrity scrubber verifies QuickXorHash + SHA-256 against SQLite WAL and remote Graph metadata while skipping CloudOnly placeholders",
+      "fixture": "fixtures/117_scrub_clean_hydrated_and_cloud_only_skip.json"
+    },
+    {
+      "id": "118_scrub_bitrot_detection_and_auto_repair",
+      "category": "integrity-scrub",
+      "description": "Scrubber detects 1-byte silent bit-rot (same file size) via QuickXorHash + SHA-256, queues clean re-download, and auto-repairs cleanly with --repair",
+      "fixture": "fixtures/118_scrub_bitrot_detection_and_auto_repair.json"
+    },
+    {
+      "id": "119_scrub_truncated_and_missing_prevents_bad_upload",
+      "category": "integrity-scrub",
+      "description": "Scrubber detects truncated and missing hydrated files, queues clean re-downloads in SQLite WAL, and subsequent sync restores pristine copies instead of uploading corruption",
+      "fixture": "fixtures/119_scrub_truncated_and_missing_prevents_bad_upload.json"
+    },
+    {
+      "id": "120_scrub_remote_drift_and_vault_integrity",
+      "category": "integrity-scrub",
+      "description": "Scrubber --verify-remote --repair detects both encrypted vault local bit-rot and silent remote metadata drift and repairs both cleanly",
+      "fixture": "fixtures/120_scrub_remote_drift_and_vault_integrity.json"
+    },
+    {
+      "id": "121_bandwidth_schedule_work_hours_vs_off_peak",
+      "category": "bandwidth-schedule",
+      "description": "Deterministic work-hours bandwidth schedule throttles Mon-Fri 09:00-18:00 and lifts limits off-peak and on weekends",
+      "fixture": "fixtures/121_bandwidth_schedule_work_hours_vs_off_peak.json"
+    },
+    {
+      "id": "122_bandwidth_schedule_overnight_midnight_wrap",
+      "category": "bandwidth-schedule",
+      "description": "Midnight-wrapping quiet-hours window (22:00-06:00 unlimited vs daytime throttle) evaluates accurately across midnight boundaries and rejects malformed specs",
+      "fixture": "fixtures/122_bandwidth_schedule_overnight_midnight_wrap.json"
+    },
+    {
+      "id": "123_bandwidth_schedule_live_http_transfer_shaping",
+      "category": "bandwidth-schedule",
+      "description": "Live HttpGraphClient dynamically switches token-bucket rate limits between throttled work-hours and unlimited off-peak windows",
+      "fixture": "fixtures/123_bandwidth_schedule_live_http_transfer_shaping.json"
+    },
+    {
+      "id": "124_cli_mass_delete_trash_versions_scrub_v6_migration",
+      "category": "cli",
+      "description": "End-to-end CLI workflow exercising sync --max-delete-percent + --allow-mass-delete, --bandwidth-schedule, versions list/restore, scrub --verify-remote --repair, trash list/restore, and non-destructive SQLite WAL v5 -> v6 migration",
+      "fixture": "fixtures/124_cli_mass_delete_trash_versions_scrub_v6_migration.json"
+    },
+    {
+      "id": "125_safety_governance_randomized_state_machine",
+      "category": "governance",
+      "description": "Deterministic 24-step randomized governance trace interleaving file edits, version restores, bit-rot injections + scrub repairs, trash restores, and mass-delete circuit breaker trips",
+      "fixture": "fixtures/125_safety_governance_randomized_state_machine.json"
+    },
+    {
+      "id": "126_scale_50000_files_three_way_plan_and_mass_delete",
+      "category": "scale",
+      "description": "50,000-file three-way sync planning (modifies, renames, conflicts, path validation) plus mass-delete safety circuit breaker evaluation over 50k entries",
+      "fixture": "fixtures/126_scale_50000_files_three_way_plan_and_mass_delete.json"
     }
   ]
 }

@@ -1,0 +1,6 @@
+{
+  "kind": "bandwidth_schedule_work_hours",
+  "spec": "mon-fri@09:00-18:00=256K/1M;default=unlimited",
+  "expected_work_upload_bps": 262144,
+  "expected_work_download_bps": 1048576
+}

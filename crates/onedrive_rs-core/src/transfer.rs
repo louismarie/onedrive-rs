@@ -1,8 +1,9 @@
+use crate::CoreError;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const NANOS_PER_SEC: u128 = 1_000_000_000;
 
@@ -92,6 +93,30 @@ impl TokenBucket {
         Duration::from_nanos(wait_ns)
     }
 
+    /// Dynamically updates the steady-state rate (e.g. when a quiet-hours bandwidth schedule
+    /// transitions between peak work-hours throttle and off-peak unlimited speed).
+    ///
+    /// Preserves cumulative byte/wait/throttle accounting while clamping burst tokens safely.
+    pub fn set_rate_bytes_per_sec(&mut self, rate_bytes_per_sec: u64) {
+        self.rate_bytes_per_sec = rate_bytes_per_sec;
+        if rate_bytes_per_sec == 0 {
+            self.burst_bytes = 0;
+            self.capacity_scaled = 0;
+            self.tokens_scaled = 0;
+        } else {
+            let burst = rate_bytes_per_sec.max(1);
+            let capacity_scaled = u128::from(burst).saturating_mul(NANOS_PER_SEC);
+            self.burst_bytes = burst;
+            self.capacity_scaled = capacity_scaled;
+            // Start the new rate window with a clean 1-second burst capacity (or clamped existing tokens).
+            self.tokens_scaled = if self.tokens_scaled == 0 {
+                capacity_scaled
+            } else {
+                self.tokens_scaled.min(capacity_scaled)
+            };
+        }
+    }
+
     /// Returns cumulative metrics for this token bucket.
     #[must_use]
     pub fn stats(&self) -> RateLimiterStats {
@@ -162,6 +187,15 @@ impl RateLimiter {
             thread::sleep(delay);
         }
         delay
+    }
+
+    /// Dynamically updates the live rate cap in bytes/sec (`0` = unlimited).
+    pub fn set_rate_bytes_per_sec(&self, rate_bytes_per_sec: u64) {
+        let mut guard = match self.bucket.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.set_rate_bytes_per_sec(rate_bytes_per_sec);
     }
 
     /// Returns cumulative rate-limiter metrics.
@@ -254,4 +288,449 @@ impl TransferPool {
         collected.sort_by_key(|(idx, _)| *idx);
         collected.into_iter().map(|(_, r)| r).collect()
     }
+}
+
+/// Day of week used by deterministic bandwidth quiet-hours scheduling.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+impl Weekday {
+    /// All seven weekdays in canonical Monday..Sunday order.
+    pub const ALL: [Self; 7] = [
+        Self::Mon,
+        Self::Tue,
+        Self::Wed,
+        Self::Thu,
+        Self::Fri,
+        Self::Sat,
+        Self::Sun,
+    ];
+
+    /// Standard Monday–Friday workweek.
+    #[must_use]
+    pub fn workdays() -> BTreeSet<Self> {
+        [Self::Mon, Self::Tue, Self::Wed, Self::Thu, Self::Fri]
+            .into_iter()
+            .collect()
+    }
+
+    /// Weekend days (Saturday & Sunday).
+    #[must_use]
+    pub fn weekend() -> BTreeSet<Self> {
+        [Self::Sat, Self::Sun].into_iter().collect()
+    }
+
+    /// Zero-based index where Monday = `0` and Sunday = `6`.
+    #[must_use]
+    pub const fn index(self) -> u8 {
+        match self {
+            Self::Mon => 0,
+            Self::Tue => 1,
+            Self::Wed => 2,
+            Self::Thu => 3,
+            Self::Fri => 4,
+            Self::Sat => 5,
+            Self::Sun => 6,
+        }
+    }
+
+    /// Converts a zero-based Monday..Sunday index (`0..=6`) into a `Weekday`.
+    #[must_use]
+    pub const fn from_index(idx: u8) -> Option<Self> {
+        match idx {
+            0 => Some(Self::Mon),
+            1 => Some(Self::Tue),
+            2 => Some(Self::Wed),
+            3 => Some(Self::Thu),
+            4 => Some(Self::Fri),
+            5 => Some(Self::Sat),
+            6 => Some(Self::Sun),
+            _ => None,
+        }
+    }
+
+    /// Returns the previous weekday (used when checking midnight-wrapping windows).
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Mon => Self::Sun,
+            Self::Tue => Self::Mon,
+            Self::Wed => Self::Tue,
+            Self::Thu => Self::Wed,
+            Self::Fri => Self::Thu,
+            Self::Sat => Self::Fri,
+            Self::Sun => Self::Sat,
+        }
+    }
+
+    /// Parses a short or full English weekday name (`mon`, `monday`, etc.).
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mon" | "monday" => Ok(Self::Mon),
+            "tue" | "tues" | "tuesday" => Ok(Self::Tue),
+            "wed" | "wednesday" => Ok(Self::Wed),
+            "thu" | "thur" | "thurs" | "thursday" => Ok(Self::Thu),
+            "fri" | "friday" => Ok(Self::Fri),
+            "sat" | "saturday" => Ok(Self::Sat),
+            "sun" | "sunday" => Ok(Self::Sun),
+            other => Err(CoreError::InvalidSchedule(format!(
+                "unknown weekday '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Minutes in a 24-hour day.
+pub const MINUTES_PER_DAY: u16 = 24 * 60;
+
+/// A single deterministic time-of-day bandwidth window (supports both same-day and midnight-wrapping ranges).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BandwidthWindow {
+    /// Human-readable rule label (e.g. `"work_hours"` or `"overnight"`).
+    pub name: String,
+    /// Active weekdays (empty means every day of the week).
+    #[serde(default)]
+    pub days: BTreeSet<Weekday>,
+    /// Inclusive start minute of day (`0..1440`, e.g. `09:00` = `540`).
+    pub start_minute: u16,
+    /// Exclusive end minute of day (`0..=1440`; when `end_minute < start_minute`, wraps past midnight
+    /// into the following day; when `start_minute == 0 && end_minute == 1440`, matches the full day).
+    pub end_minute: u16,
+    /// Optional upload cap in bytes/sec (`None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_upload_bps: Option<u64>,
+    /// Optional download cap in bytes/sec (`None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_download_bps: Option<u64>,
+}
+
+impl BandwidthWindow {
+    /// Validates window bounds (`start_minute < 1440`, `end_minute <= 1440`, non-zero span).
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.start_minute >= MINUTES_PER_DAY {
+            return Err(CoreError::InvalidSchedule(format!(
+                "window '{}' start_minute {} must be < {MINUTES_PER_DAY}",
+                self.name, self.start_minute
+            )));
+        }
+        if self.end_minute > MINUTES_PER_DAY {
+            return Err(CoreError::InvalidSchedule(format!(
+                "window '{}' end_minute {} must be <= {MINUTES_PER_DAY}",
+                self.name, self.end_minute
+            )));
+        }
+        if self.start_minute == self.end_minute {
+            return Err(CoreError::InvalidSchedule(format!(
+                "window '{}' has empty time range ({} == {})",
+                self.name, self.start_minute, self.end_minute
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if `(day, minute_of_day)` falls within this window.
+    ///
+    /// For midnight-wrapping windows (e.g. `22:00-06:00` on `mon-fri`), minutes `22:00..24:00`
+    /// check `day`, while post-midnight minutes `00:00..06:00` check `day.prev()`.
+    #[must_use]
+    pub fn matches(&self, day: Weekday, minute_of_day: u16) -> bool {
+        if minute_of_day >= MINUTES_PER_DAY {
+            return false;
+        }
+        let day_ok = |d: Weekday| self.days.is_empty() || self.days.contains(&d);
+        if self.start_minute < self.end_minute {
+            day_ok(day) && minute_of_day >= self.start_minute && minute_of_day < self.end_minute
+        } else {
+            // Midnight-wrapping window: [start_minute, 1440) on `day`, OR [0, end_minute) continuing from `day.prev()`.
+            (day_ok(day) && minute_of_day >= self.start_minute)
+                || (day_ok(day.prev()) && minute_of_day < self.end_minute)
+        }
+    }
+}
+
+/// Resolved effective upload/download caps at a specific point in time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EffectiveBandwidthLimit {
+    /// Name of the matching `BandwidthWindow`, or `"default"` when no window matched.
+    pub matched_window: String,
+    /// Active upload cap in bytes/sec (`None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_bps: Option<u64>,
+    /// Active download cap in bytes/sec (`None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_bps: Option<u64>,
+}
+
+/// Deterministic bandwidth quiet-hours scheduler (e.g. work-hours throttle vs off-peak full speed).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct BandwidthSchedule {
+    /// Fallback upload cap when no scheduled window matches (`None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_upload_bps: Option<u64>,
+    /// Fallback download cap when no scheduled window matches (`None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_download_bps: Option<u64>,
+    /// Ordered schedule windows; the first matching window determines the active bandwidth caps.
+    #[serde(default)]
+    pub windows: Vec<BandwidthWindow>,
+}
+
+impl BandwidthSchedule {
+    /// Convenience constructor for a standard work-hours throttle profile:
+    /// Monday–Friday `09:00–18:00` capped at `(work_upload_bps, work_download_bps)`,
+    /// evenings & weekends unlimited (`None`).
+    #[must_use]
+    pub fn work_hours_preset(work_upload_bps: u64, work_download_bps: u64) -> Self {
+        Self {
+            default_upload_bps: None,
+            default_download_bps: None,
+            windows: vec![BandwidthWindow {
+                name: "work_hours".to_string(),
+                days: Weekday::workdays(),
+                start_minute: 9 * 60,
+                end_minute: 18 * 60,
+                max_upload_bps: (work_upload_bps > 0).then_some(work_upload_bps),
+                max_download_bps: (work_download_bps > 0).then_some(work_download_bps),
+            }],
+        }
+    }
+
+    /// Validates all windows in this schedule.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        for w in &self.windows {
+            w.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Resolves the effective bandwidth limit at `(day, minute_of_day)`.
+    #[must_use]
+    pub fn resolve_at(&self, day: Weekday, minute_of_day: u16) -> EffectiveBandwidthLimit {
+        for w in &self.windows {
+            if w.matches(day, minute_of_day) {
+                return EffectiveBandwidthLimit {
+                    matched_window: w.name.clone(),
+                    upload_bps: w.max_upload_bps.filter(|&v| v > 0),
+                    download_bps: w.max_download_bps.filter(|&v| v > 0),
+                };
+            }
+        }
+        EffectiveBandwidthLimit {
+            matched_window: "default".to_string(),
+            upload_bps: self.default_upload_bps.filter(|&v| v > 0),
+            download_bps: self.default_download_bps.filter(|&v| v > 0),
+        }
+    }
+
+    /// Resolves the effective bandwidth limit for a UTC Unix timestamp in seconds.
+    ///
+    /// Unix epoch (`1970-01-01 00:00:00 UTC`) was a Thursday (`Weekday::Thu`, index 3).
+    #[must_use]
+    pub fn resolve_unix_utc_secs(&self, unix_secs: u64) -> EffectiveBandwidthLimit {
+        let days_since_epoch = unix_secs / 86_400;
+        let secs_in_day = unix_secs % 86_400;
+        let minute_of_day = u16::try_from(secs_in_day / 60).unwrap_or(0);
+        // 1970-01-01 was Thursday (index 3 in Mon=0..Sun=6).
+        let day_idx = ((days_since_epoch + 3) % 7) as u8;
+        let day = Weekday::from_index(day_idx).unwrap_or(Weekday::Thu);
+        self.resolve_at(day, minute_of_day)
+    }
+
+    /// Resolves the effective bandwidth limit at the current wall-clock UTC time.
+    #[must_use]
+    pub fn resolve_now_utc(&self) -> EffectiveBandwidthLimit {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.resolve_unix_utc_secs(secs)
+    }
+
+    /// Parses a concise CLI bandwidth schedule specification, e.g.:
+    /// - `"mon-fri@09:00-18:00=512K/2M;default=unlimited"`
+    /// - `"daily@22:00-06:00=unlimited;default=256K/1M"`
+    /// - `"mon,wed,fri@08:30-17:30=1M/4M;sat-sun@00:00-24:00=unlimited"`
+    ///
+    /// Rate pairs are `<upload>/<download>` (or a single value applying to both), where values
+    /// accept `unlimited` / `0`, plain bytes/sec, or `K` / `M` / `G` binary suffixes (`1024`-based).
+    pub fn parse(spec: &str) -> Result<Self, CoreError> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidSchedule(
+                "bandwidth schedule specification cannot be empty".into(),
+            ));
+        }
+
+        let mut schedule = Self::default();
+        let mut window_idx = 0usize;
+
+        for raw_entry in trimmed.split(';') {
+            let entry = raw_entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let Some((lhs, rhs)) = entry.split_once('=') else {
+                return Err(CoreError::InvalidSchedule(format!(
+                    "expected '<window>=<rate>' entry, got '{entry}'"
+                )));
+            };
+            let lhs = lhs.trim();
+            let (up_bps, down_bps) = parse_rate_pair(rhs.trim())?;
+
+            if lhs.eq_ignore_ascii_case("default") {
+                schedule.default_upload_bps = up_bps;
+                schedule.default_download_bps = down_bps;
+                continue;
+            }
+
+            let (days, time_range_str) = match lhs.split_once('@') {
+                Some((day_spec, time_spec)) => (parse_day_spec(day_spec.trim())?, time_spec.trim()),
+                None => (BTreeSet::new(), lhs),
+            };
+
+            let Some((start_str, end_str)) = time_range_str.split_once('-') else {
+                return Err(CoreError::InvalidSchedule(format!(
+                    "expected 'HH:MM-HH:MM' time range, got '{time_range_str}'"
+                )));
+            };
+            let start_minute = parse_hhmm(start_str.trim(), false)?;
+            let end_minute = parse_hhmm(end_str.trim(), true)?;
+            window_idx += 1;
+
+            let window = BandwidthWindow {
+                name: format!("window_{window_idx}"),
+                days,
+                start_minute,
+                end_minute,
+                max_upload_bps: up_bps,
+                max_download_bps: down_bps,
+            };
+            window.validate()?;
+            schedule.windows.push(window);
+        }
+
+        schedule.validate()?;
+        Ok(schedule)
+    }
+}
+
+fn parse_day_spec(spec: &str) -> Result<BTreeSet<Weekday>, CoreError> {
+    if spec.is_empty() || spec.eq_ignore_ascii_case("daily") || spec == "*" {
+        return Ok(BTreeSet::new());
+    }
+    if spec.eq_ignore_ascii_case("weekdays") || spec.eq_ignore_ascii_case("workdays") {
+        return Ok(Weekday::workdays());
+    }
+    if spec.eq_ignore_ascii_case("weekend") || spec.eq_ignore_ascii_case("weekends") {
+        return Ok(Weekday::weekend());
+    }
+
+    let mut out = BTreeSet::new();
+    for part in spec.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = p.split_once('-') {
+            let start = Weekday::parse(start_s)?;
+            let end = Weekday::parse(end_s)?;
+            let mut cur = start.index();
+            let target = end.index();
+            loop {
+                if let Some(d) = Weekday::from_index(cur) {
+                    out.insert(d);
+                }
+                if cur == target {
+                    break;
+                }
+                cur = (cur + 1) % 7;
+            }
+        } else {
+            out.insert(Weekday::parse(p)?);
+        }
+    }
+    if out.is_empty() {
+        return Err(CoreError::InvalidSchedule(format!(
+            "empty weekday specification '{spec}'"
+        )));
+    }
+    Ok(out)
+}
+
+fn parse_hhmm(raw: &str, allow_2400: bool) -> Result<u16, CoreError> {
+    let Some((h_str, m_str)) = raw.split_once(':') else {
+        return Err(CoreError::InvalidSchedule(format!(
+            "expected HH:MM time, got '{raw}'"
+        )));
+    };
+    let h: u16 = h_str
+        .parse()
+        .map_err(|_| CoreError::InvalidSchedule(format!("invalid hour in '{raw}'")))?;
+    let m: u16 = m_str
+        .parse()
+        .map_err(|_| CoreError::InvalidSchedule(format!("invalid minute in '{raw}'")))?;
+    if allow_2400 && h == 24 && m == 0 {
+        return Ok(MINUTES_PER_DAY);
+    }
+    if h >= 24 || m >= 60 {
+        return Err(CoreError::InvalidSchedule(format!(
+            "time '{raw}' out of range"
+        )));
+    }
+    Ok(h * 60 + m)
+}
+
+fn parse_rate_pair(raw: &str) -> Result<(Option<u64>, Option<u64>), CoreError> {
+    if let Some((up_s, down_s)) = raw.split_once('/') {
+        Ok((
+            parse_single_rate(up_s.trim())?,
+            parse_single_rate(down_s.trim())?,
+        ))
+    } else {
+        let single = parse_single_rate(raw)?;
+        Ok((single, single))
+    }
+}
+
+fn parse_single_rate(raw: &str) -> Result<Option<u64>, CoreError> {
+    let clean = raw.trim();
+    if clean.eq_ignore_ascii_case("unlimited") || clean.eq_ignore_ascii_case("none") || clean == "0"
+    {
+        return Ok(None);
+    }
+    let upper = clean.to_ascii_uppercase();
+    let (num_str, mult) = if let Some(n) = upper.strip_suffix("GB") {
+        (n, 1024u64 * 1024 * 1024)
+    } else if let Some(n) = upper.strip_suffix("MB") {
+        (n, 1024u64 * 1024)
+    } else if let Some(n) = upper.strip_suffix("KB") {
+        (n, 1024u64)
+    } else if let Some(n) = upper.strip_suffix('G') {
+        (n, 1024u64 * 1024 * 1024)
+    } else if let Some(n) = upper.strip_suffix('M') {
+        (n, 1024u64 * 1024)
+    } else if let Some(n) = upper.strip_suffix('K') {
+        (n, 1024u64)
+    } else if let Some(n) = upper.strip_suffix('B') {
+        (n, 1u64)
+    } else {
+        (upper.as_str(), 1u64)
+    };
+    let val: u64 = num_str
+        .trim()
+        .parse()
+        .map_err(|_| CoreError::InvalidSchedule(format!("invalid bandwidth rate '{raw}'")))?;
+    let total = val
+        .checked_mul(mult)
+        .ok_or_else(|| CoreError::InvalidSchedule(format!("bandwidth rate overflow '{raw}'")))?;
+    Ok((total > 0).then_some(total))
 }

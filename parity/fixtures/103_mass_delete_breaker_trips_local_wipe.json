@@ -1,0 +1,7 @@
+{
+  "kind": "mass_delete_local_wipe_trip",
+  "file_count": 10,
+  "delete_count": 7,
+  "max_delete_percent": 20,
+  "min_files_threshold": 5
+}

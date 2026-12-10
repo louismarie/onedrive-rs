@@ -4,13 +4,16 @@ use crate::auth::{
 };
 use crate::db::DEFAULT_DRIVE_ID;
 use crate::graph::{
-    ByteRange, DeltaAccumulator, DeltaPage, DeltaPageStatus, DriveItem, SharedDriveItem,
-    SharedWithMeItem, UploadChunkResponse, UploadSession, DEFAULT_UPLOAD_CHUNK_SIZE,
-    UPLOAD_CHUNK_ALIGNMENT,
+    ByteRange, DeltaAccumulator, DeltaPage, DeltaPageStatus, DriveItem, DriveItemVersion,
+    SharedDriveItem, SharedWithMeItem, TrashItem, UploadChunkResponse, UploadSession,
+    DEFAULT_UPLOAD_CHUNK_SIZE, UPLOAD_CHUNK_ALIGNMENT,
 };
 use crate::quickxorhash::{quickxorhash_file, QuickXorHash};
 use crate::security::preserve_permissions_before_rename;
-use crate::transfer::{RateLimiter, RateLimiterStats, DEFAULT_MAX_CONCURRENT_TRANSFERS};
+use crate::transfer::{
+    BandwidthSchedule, EffectiveBandwidthLimit, RateLimiter, RateLimiterStats, Weekday,
+    DEFAULT_MAX_CONCURRENT_TRANSFERS,
+};
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -108,6 +111,18 @@ struct ChildrenListResponse {
     value: Vec<DriveItem>,
 }
 
+#[derive(Deserialize)]
+struct TrashListResponse {
+    #[serde(default)]
+    value: Vec<TrashItem>,
+}
+
+#[derive(Deserialize)]
+struct VersionsListResponse {
+    #[serde(default)]
+    value: Vec<DriveItemVersion>,
+}
+
 fn default_max_concurrent_transfers() -> usize {
     DEFAULT_MAX_CONCURRENT_TRANSFERS
 }
@@ -150,6 +165,9 @@ pub struct HttpGraphConfig {
     /// Optional download bandwidth cap in bytes/sec (token-bucket rate limiter).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_download_bps: Option<u64>,
+    /// Optional deterministic time-of-day / day-of-week bandwidth quiet-hours schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_schedule: Option<BandwidthSchedule>,
     /// Bounded concurrent transfer worker pool size for multi-file sync.
     #[serde(default = "default_max_concurrent_transfers")]
     pub max_concurrent_transfers: usize,
@@ -178,6 +196,7 @@ impl fmt::Debug for HttpGraphConfig {
             .field("upload_chunk_size", &self.upload_chunk_size)
             .field("max_upload_bps", &self.max_upload_bps)
             .field("max_download_bps", &self.max_download_bps)
+            .field("bandwidth_schedule", &self.bandwidth_schedule)
             .field("max_concurrent_transfers", &self.max_concurrent_transfers)
             .finish()
     }
@@ -200,6 +219,7 @@ impl Default for HttpGraphConfig {
             upload_chunk_size: DEFAULT_UPLOAD_CHUNK_SIZE,
             max_upload_bps: None,
             max_download_bps: None,
+            bandwidth_schedule: None,
             max_concurrent_transfers: DEFAULT_MAX_CONCURRENT_TRANSFERS,
         }
     }
@@ -306,14 +326,21 @@ impl HttpGraphClient {
             initial_token,
             config.oauth2_refresh.clone(),
         ));
-        let upload_limiter = config
-            .max_upload_bps
-            .filter(|&bps| bps > 0)
-            .map(|bps| Arc::new(RateLimiter::new(bps, None)));
-        let download_limiter = config
-            .max_download_bps
-            .filter(|&bps| bps > 0)
-            .map(|bps| Arc::new(RateLimiter::new(bps, None)));
+        let (init_up, init_down) = if let Some(ref sched) = config.bandwidth_schedule {
+            sched.validate()?;
+            let eff = sched.resolve_now_utc();
+            (
+                Some(eff.upload_bps.unwrap_or(0)),
+                Some(eff.download_bps.unwrap_or(0)),
+            )
+        } else {
+            (
+                config.max_upload_bps.filter(|&bps| bps > 0),
+                config.max_download_bps.filter(|&bps| bps > 0),
+            )
+        };
+        let upload_limiter = init_up.map(|bps| Arc::new(RateLimiter::new(bps, None)));
+        let download_limiter = init_down.map(|bps| Arc::new(RateLimiter::new(bps, None)));
         Self::with_shared_state(config, token_manager, upload_limiter, download_limiter)
     }
 
@@ -396,6 +423,42 @@ impl HttpGraphClient {
                 .map(|l| l.stats())
                 .unwrap_or_default(),
         }
+    }
+
+    /// Evaluates the configured `bandwidth_schedule` at `(day, minute_of_day)` and dynamically
+    /// updates the live upload/download `RateLimiter` token buckets.
+    ///
+    /// Returns `None` if no `bandwidth_schedule` is configured on this client.
+    #[must_use]
+    pub fn apply_bandwidth_schedule_at(
+        &self,
+        day: Weekday,
+        minute_of_day: u16,
+    ) -> Option<EffectiveBandwidthLimit> {
+        let sched = self.config.bandwidth_schedule.as_ref()?;
+        let eff = sched.resolve_at(day, minute_of_day);
+        if let Some(ref up) = self.upload_limiter {
+            up.set_rate_bytes_per_sec(eff.upload_bps.unwrap_or(0));
+        }
+        if let Some(ref down) = self.download_limiter {
+            down.set_rate_bytes_per_sec(eff.download_bps.unwrap_or(0));
+        }
+        Some(eff)
+    }
+
+    /// Evaluates the configured `bandwidth_schedule` at the current UTC wall-clock time and updates
+    /// live rate limiters accordingly.
+    #[must_use]
+    pub fn apply_bandwidth_schedule_now(&self) -> Option<EffectiveBandwidthLimit> {
+        let sched = self.config.bandwidth_schedule.as_ref()?;
+        let eff = sched.resolve_now_utc();
+        if let Some(ref up) = self.upload_limiter {
+            up.set_rate_bytes_per_sec(eff.upload_bps.unwrap_or(0));
+        }
+        if let Some(ref down) = self.download_limiter {
+            down.set_rate_bytes_per_sec(eff.download_bps.unwrap_or(0));
+        }
+        Some(eff)
     }
 
     fn drive_base_url(&self) -> String {
@@ -1123,6 +1186,154 @@ impl HttpGraphClient {
         }
 
         Ok(out)
+    }
+
+    /// Lists deleted items currently in the OneDrive Recycle Bin (`GET {drive}/recycleBin/items`).
+    pub fn list_trash_items(&self) -> Result<Vec<TrashItem>, CoreError> {
+        let url = format!("{}/recycleBin/items", self.drive_base_url());
+        let resp = self.execute_with_retry("recycleBin/items", |token| {
+            self.auth_request("GET", &url, token)
+                .call()
+                .map_err(Box::new)
+        })?;
+        let body = resp.into_string()?;
+        let parsed: TrashListResponse = serde_json::from_str(&body)?;
+        let mut items = parsed.value;
+        items.sort_by(|a, b| {
+            a.original_path
+                .cmp(&b.original_path)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(items)
+    }
+
+    /// Restores a deleted item from the OneDrive Recycle Bin (`POST {drive}/items/{id}/restore`).
+    ///
+    /// Accepts optional override `new_name` and `@microsoft.graph.conflictBehavior` (`"rename"` or `"fail"`).
+    pub fn restore_trash_item(
+        &self,
+        item_id: &str,
+        new_name: Option<&str>,
+        conflict_behavior: Option<&str>,
+    ) -> Result<DriveItem, CoreError> {
+        let encoded = percent_encode_segment(item_id);
+        let url = format!("{}/items/{encoded}/restore", self.drive_base_url());
+        let mut payload = serde_json::Map::new();
+        if let Some(name) = new_name {
+            payload.insert("name".into(), serde_json::Value::String(name.to_string()));
+        }
+        if let Some(behavior) = conflict_behavior {
+            payload.insert(
+                "@microsoft.graph.conflictBehavior".into(),
+                serde_json::Value::String(behavior.to_string()),
+            );
+        }
+        let body_bytes = serde_json::to_vec(&serde_json::Value::Object(payload))?;
+        let resp = self.execute_with_retry(item_id, |token| {
+            self.auth_request("POST", &url, token)
+                .set("Content-Type", "application/json")
+                .send_bytes(&body_bytes)
+                .map_err(Box::new)
+        })?;
+        let body = resp.into_string()?;
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    /// Lists historical versions of a file (`GET {drive}/items/{id}/versions`), newest first.
+    pub fn list_item_versions(&self, item_id: &str) -> Result<Vec<DriveItemVersion>, CoreError> {
+        let encoded = percent_encode_segment(item_id);
+        let url = format!("{}/items/{encoded}/versions", self.drive_base_url());
+        let resp = self.execute_with_retry(item_id, |token| {
+            self.auth_request("GET", &url, token)
+                .call()
+                .map_err(Box::new)
+        })?;
+        let body = resp.into_string()?;
+        let parsed: VersionsListResponse = serde_json::from_str(&body)?;
+        Ok(parsed.value)
+    }
+
+    /// Downloads the raw bytes of a specific historical file version
+    /// (`GET {drive}/items/{id}/versions/{vid}/content`).
+    pub fn download_item_version_bytes(
+        &self,
+        item_id: &str,
+        version_id: &str,
+    ) -> Result<Vec<u8>, CoreError> {
+        let enc_item = percent_encode_segment(item_id);
+        let enc_ver = percent_encode_segment(version_id);
+        let url = format!(
+            "{}/items/{enc_item}/versions/{enc_ver}/content",
+            self.drive_base_url()
+        );
+        let label = format!("{item_id}@{version_id}");
+        let resp = self.execute_with_retry(&label, |token| {
+            self.auth_request("GET", &url, token)
+                .call()
+                .map_err(Box::new)
+        })?;
+        let mut reader = resp.into_reader();
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            self.pace_download(n as u64);
+            let slice = buf
+                .get(..n)
+                .ok_or_else(|| CoreError::Io(std::io::Error::other("read length exceeded")))?;
+            out.extend_from_slice(slice);
+        }
+        Ok(out)
+    }
+
+    /// Streams a specific historical file version atomically to `dest_path`
+    /// (`GET {drive}/items/{id}/versions/{vid}/content`).
+    pub fn download_item_version_to_file(
+        &self,
+        item_id: &str,
+        version_id: &str,
+        dest_path: &Path,
+    ) -> Result<DownloadResult, CoreError> {
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let bytes = self.download_item_version_bytes(item_id, version_id)?;
+        let part_path = download_part_path(dest_path);
+        let mut f = File::create(&part_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        let qxh = quickxorhash_file(&part_path)?;
+        preserve_permissions_before_rename(dest_path, &part_path, false)?;
+        fs::rename(&part_path, dest_path)?;
+        Ok(DownloadResult {
+            bytes_written: bytes.len() as u64,
+            quickxorhash: qxh,
+        })
+    }
+
+    /// Restores a previous file version as the new current version on OneDrive
+    /// (`POST {drive}/items/{id}/versions/{vid}/restoreVersion`).
+    pub fn restore_item_version(&self, item_id: &str, version_id: &str) -> Result<(), CoreError> {
+        let enc_item = percent_encode_segment(item_id);
+        let enc_ver = percent_encode_segment(version_id);
+        let url = format!(
+            "{}/items/{enc_item}/versions/{enc_ver}/restoreVersion",
+            self.drive_base_url()
+        );
+        let label = format!("{item_id}@{version_id}");
+        let _ = self.execute_with_retry(&label, |token| {
+            self.auth_request("POST", &url, token)
+                .set("Content-Length", "0")
+                .call()
+                .map_err(Box::new)
+        })?;
+        Ok(())
     }
 
     /// Renames and/or moves a remote item (`PATCH {drive}/items/{id}`).

@@ -5,8 +5,8 @@ use crate::db::{
     PlaceholderState, SharedMountRecord, SyncDb, TrackedItem, VaultItemMeta, STATE_DB_FILENAME,
 };
 use crate::graph::{
-    DeltaAccumulator, DriveItem, FileFacet, FolderFacet, HashesFacet, ItemReference,
-    SharedWithMeItem, UploadChunkResponse, UploadSessionState,
+    DeltaAccumulator, DriveItem, DriveItemVersion, FileFacet, FolderFacet, HashesFacet,
+    ItemReference, SharedWithMeItem, TrashItem, UploadChunkResponse, UploadSessionState,
 };
 use crate::http_graph::{
     download_part_path, DownloadResult, DriveTarget, HttpGraphClient, HttpGraphConfig,
@@ -16,6 +16,12 @@ use crate::local_sync::{load_ignore_rules, load_sync_list, scan_directory_tree_w
 use crate::observability::{collect_status_report, run_doctor, DoctorReport, SyncStatusReport};
 use crate::policy::{normalize_rel_path, SyncList};
 use crate::quickxorhash::{quickxorhash_base64, quickxorhash_file};
+use crate::safety::{
+    evaluate_mass_delete_guard, make_restored_copy_path, make_version_backup_path, sha256_file,
+    MassDeleteAlert, MassDeletePolicy, ScrubFinding, ScrubIssueKind, ScrubOptions,
+    ScrubRepairQueueRecord, ScrubReport, TrashRestoreReport, VersionDownloadReport,
+    VersionRestoreReport,
+};
 use crate::security::{
     apply_executable_bit, is_file_executable, preserve_permissions_before_rename,
     resolve_confined_path, SkippedLocalEntry,
@@ -24,7 +30,7 @@ use crate::sync_engine::{
     make_conflict_copy_path, plan_three_way_sync, ConflictSide, EntryKind, SyncAction, SyncConfig,
     SyncPlan,
 };
-use crate::transfer::{RateLimiter, TransferPool};
+use crate::transfer::{EffectiveBandwidthLimit, RateLimiter, TransferPool, Weekday};
 use crate::vault::{VaultKey, VaultKeyRing};
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
@@ -58,6 +64,9 @@ pub struct DiskSyncConfig {
     /// When set, hydrated/downloaded/uploaded files are deduplicated by `(QuickXorHash, SHA-256)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cas_dir: Option<PathBuf>,
+    /// Mass-Delete Safety Circuit Breaker policy (trips when planned deletions exceed threshold).
+    #[serde(default)]
+    pub mass_delete_policy: MassDeletePolicy,
 }
 
 impl DiskSyncConfig {
@@ -81,6 +90,7 @@ impl DiskSyncConfig {
             files_on_demand: false,
             vault_keyring: None,
             cas_dir: None,
+            mass_delete_policy: MassDeletePolicy::default(),
         }
     }
 
@@ -107,6 +117,7 @@ impl DiskSyncConfig {
             files_on_demand: false,
             vault_keyring: None,
             cas_dir: None,
+            mass_delete_policy: MassDeletePolicy::default(),
         }
     }
 
@@ -121,6 +132,18 @@ impl DiskSyncConfig {
     #[must_use]
     pub fn with_cas_dir(mut self, cas_dir: impl Into<PathBuf>) -> Self {
         self.cas_dir = Some(cas_dir.into());
+        self
+    }
+
+    /// Configures the Mass-Delete Safety Circuit Breaker (`max_delete_percent` and minimum baseline files).
+    #[must_use]
+    pub fn with_mass_delete_policy(
+        mut self,
+        max_delete_percent: u8,
+        min_files_threshold: usize,
+    ) -> Self {
+        self.mass_delete_policy =
+            MassDeletePolicy::enabled(max_delete_percent, min_files_threshold);
         self
     }
 }
@@ -200,6 +223,9 @@ pub struct SyncRunOptions {
     /// When `true`, retry deferred `HTTP 423 Locked` items immediately regardless of `next_retry_at_ns`.
     #[serde(default)]
     pub force_retry_locked: bool,
+    /// Explicit confirmation overriding a tripped Mass-Delete Safety Circuit Breaker (`--allow-mass-delete`).
+    #[serde(default)]
+    pub allow_mass_delete: bool,
 }
 
 /// Report returned by `DiskSyncClient::sync_shared_mounts`.
@@ -253,6 +279,16 @@ pub struct DiskSyncReport {
     pub selective_sync_evicted: usize,
     #[serde(default)]
     pub skipped_special_entries: Vec<SkippedLocalEntry>,
+    /// Populated when a mass-delete threshold was exceeded (either in `--dry-run` preview or when
+    /// explicitly overridden via `--allow-mass-delete`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_delete_alert: Option<MassDeleteAlert>,
+    /// `true` if the user explicitly overrode a tripped Mass-Delete Safety Circuit Breaker.
+    #[serde(default)]
+    pub mass_delete_override_used: bool,
+    /// Number of queued integrity-scrub clean re-downloads applied prior to planning this cycle.
+    #[serde(default)]
+    pub scrub_repairs_applied: usize,
     pub crashed: bool,
 }
 
@@ -694,6 +730,804 @@ impl DiskSyncClient {
         &self.config
     }
 
+    /// Updates the Mass-Delete Safety Circuit Breaker policy for subsequent sync cycles.
+    pub fn set_mass_delete_policy(&mut self, policy: MassDeletePolicy) {
+        self.config.mass_delete_policy = policy;
+    }
+
+    /// Evaluates the configured quiet-hours bandwidth schedule at `(day, minute_of_day)` and
+    /// dynamically updates the live upload/download token-bucket rate limiters.
+    #[must_use]
+    pub fn apply_bandwidth_schedule_at(
+        &self,
+        day: Weekday,
+        minute_of_day: u16,
+    ) -> Option<EffectiveBandwidthLimit> {
+        self.graph.apply_bandwidth_schedule_at(day, minute_of_day)
+    }
+
+    /// Evaluates the configured quiet-hours bandwidth schedule at the current UTC wall-clock time.
+    #[must_use]
+    pub fn apply_bandwidth_schedule_now(&self) -> Option<EffectiveBandwidthLimit> {
+        self.graph.apply_bandwidth_schedule_now()
+    }
+
+    /// Lists deleted items in the OneDrive Recycle Bin (`GET {drive}/recycleBin/items`),
+    /// transparently decrypting vault paths when a `VaultKeyRing` is configured.
+    pub fn list_trash(&self) -> Result<Vec<TrashItem>, CoreError> {
+        let mut items = self.graph.list_trash_items()?;
+        if let Some(ref ring) = self.config.vault_keyring {
+            for item in &mut items {
+                if ring.is_path_in_vault(&item.original_path) {
+                    if let Ok(plain) = ring.decrypt_rel_path(&item.original_path) {
+                        item.original_path = plain.clone();
+                        if let Some((_, name)) = plain.rsplit_once('/') {
+                            item.name = name.to_string();
+                        } else {
+                            item.name = plain;
+                        }
+                    }
+                }
+            }
+        }
+        items.sort_by(|a, b| {
+            a.original_path
+                .cmp(&b.original_path)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(items)
+    }
+
+    /// Restores a deleted item from the OneDrive Recycle Bin (`POST {drive}/items/{id}/restore`),
+    /// preserving its original path or cleanly disambiguating (`<stem>-restored.<ext>`) if another
+    /// file now occupies that path locally or remotely.
+    pub fn restore_trash_item(
+        &mut self,
+        item_id: &str,
+        custom_name: Option<&str>,
+    ) -> Result<TrashRestoreReport, CoreError> {
+        let drive_id = self.db.active_drive_id().to_string();
+        let trash_items = self.graph.list_trash_items()?;
+        let Some(trash_item) = trash_items.into_iter().find(|t| t.id == item_id) else {
+            return Err(CoreError::TrashRestore {
+                item_id: item_id.to_string(),
+                reason: "item not found in recycle bin".to_string(),
+            });
+        };
+
+        let raw_original = normalize_rel_path(&trash_item.original_path);
+        let in_vault = self
+            .config
+            .vault_keyring
+            .as_ref()
+            .is_some_and(|ring| ring.is_path_in_vault(&raw_original));
+        let plain_original = if let Some(ref ring) = self.config.vault_keyring {
+            if in_vault {
+                ring.decrypt_rel_path(&raw_original)?
+            } else {
+                raw_original.clone()
+            }
+        } else {
+            raw_original.clone()
+        };
+
+        let desired_plain = match custom_name {
+            Some(name) if !name.trim().is_empty() => {
+                let clean_name = name.trim().trim_matches('/');
+                match plain_original.rsplit_once('/') {
+                    Some((parent, _)) => format!("{parent}/{clean_name}"),
+                    None => clean_name.to_string(),
+                }
+            }
+            _ => plain_original.clone(),
+        };
+
+        // Gather all locally tracked paths to avoid any local or case-insensitive collision.
+        let mut occupied: BTreeSet<String> =
+            self.db.list_items()?.into_iter().map(|t| t.path).collect();
+
+        let mut candidate_plain = desired_plain.clone();
+        let mut disambiguated = false;
+
+        // Loop until we find a path that is free both locally on disk and remotely on Graph.
+        for _attempt in 0..64usize {
+            let local_candidate = resolve_confined_path(&self.config.root_dir, &candidate_plain)?;
+            let local_occupied = local_candidate.exists()
+                || occupied
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&candidate_plain));
+            let remote_candidate = self.to_remote_path(&candidate_plain)?;
+            let remote_occupied = self.graph.get_item_by_path(&remote_candidate).is_ok();
+
+            if !local_occupied && !remote_occupied {
+                break;
+            }
+            occupied.insert(candidate_plain.clone());
+            candidate_plain = make_restored_copy_path(&desired_plain, &occupied);
+            disambiguated = true;
+        }
+
+        let restored_di = loop {
+            let override_remote_name = if candidate_plain != plain_original || custom_name.is_some()
+            {
+                let remote_target = self.to_remote_path(&candidate_plain)?;
+                let (_, fname) = split_parent_name(&remote_target);
+                Some(fname.to_string())
+            } else {
+                None
+            };
+            match self.graph.restore_trash_item(
+                item_id,
+                override_remote_name.as_deref(),
+                Some("fail"),
+            ) {
+                Ok(di) => break di,
+                Err(CoreError::GraphApi { status: 409, .. }) => {
+                    occupied.insert(candidate_plain.clone());
+                    candidate_plain = make_restored_copy_path(&desired_plain, &occupied);
+                    disambiguated = true;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+
+        let local_disk = resolve_confined_path(&self.config.root_dir, &candidate_plain)?;
+        let now_ns = current_time_ns();
+
+        if trash_item.is_dir {
+            fs::create_dir_all(&local_disk)?;
+            let tracked = self.drive_item_to_tracked(
+                &restored_di,
+                &candidate_plain,
+                PlaceholderState::Hydrated,
+                false,
+                Some(now_ns),
+            );
+            self.db.upsert_item(&tracked)?;
+            self.db.append_audit(
+                "trash_item_restored",
+                Some(&candidate_plain),
+                Some(&restored_di.id),
+                &format!(
+                    "restored folder from recycle bin (original='{plain_original}', disambiguated={disambiguated})"
+                ),
+            )?;
+            return Ok(TrashRestoreReport {
+                drive_id,
+                item_id: restored_di.id,
+                original_path: plain_original,
+                restored_path: candidate_plain,
+                disambiguated,
+                is_dir: true,
+                bytes_restored: 0,
+                quickxorhash: None,
+                etag: restored_di.etag,
+            });
+        }
+
+        let (plain_override, bytes_restored, restored_qxh) = if self.is_vault_path(&candidate_plain)
+        {
+            let remote_enc_path = restored_di
+                .relative_path()
+                .unwrap_or(self.to_remote_path(&candidate_plain)?);
+            let dl = self.download_and_decrypt_vault_file(
+                &candidate_plain,
+                &restored_di.id,
+                &remote_enc_path,
+                &local_disk,
+                restored_di.quick_xor_hash(),
+                restored_di.etag.as_deref(),
+                None,
+            )?;
+            (
+                Some((dl.quickxorhash.clone(), dl.bytes_written)),
+                dl.bytes_written,
+                Some(dl.quickxorhash),
+            )
+        } else {
+            let dl = self.graph.download_item_to_file(
+                &restored_di.id,
+                &local_disk,
+                restored_di.quick_xor_hash(),
+            )?;
+            (None, dl.bytes_written, Some(dl.quickxorhash))
+        };
+
+        let tracked = self.drive_item_to_tracked_with_plain(
+            &restored_di,
+            &candidate_plain,
+            PlaceholderState::Hydrated,
+            false,
+            Some(now_ns),
+            plain_override,
+        );
+        self.db.upsert_item(&tracked)?;
+        self.record_cas_file(&candidate_plain, &local_disk)?;
+        let sha256_hex = sha256_file(&local_disk)?;
+        self.db.upsert_item_digest(
+            &tracked.item_id,
+            &candidate_plain,
+            tracked.quickxorhash.as_deref(),
+            &sha256_hex,
+            bytes_restored,
+        )?;
+        self.db.append_audit(
+            "trash_item_restored",
+            Some(&candidate_plain),
+            Some(&restored_di.id),
+            &format!(
+                "restored {bytes_restored} bytes from recycle bin (original='{plain_original}', disambiguated={disambiguated})"
+            ),
+        )?;
+
+        Ok(TrashRestoreReport {
+            drive_id,
+            item_id: restored_di.id,
+            original_path: plain_original,
+            restored_path: candidate_plain,
+            disambiguated,
+            is_dir: false,
+            bytes_restored,
+            quickxorhash: restored_qxh,
+            etag: restored_di.etag,
+        })
+    }
+
+    /// Lists historical versions of a file identified by drive-relative path or `item_id`
+    /// (`GET {drive}/items/{id}/versions`).
+    pub fn list_versions(&self, path_or_id: &str) -> Result<Vec<DriveItemVersion>, CoreError> {
+        let (item_id, _) = self.resolve_item_id_and_path(path_or_id)?;
+        self.graph.list_item_versions(&item_id)
+    }
+
+    /// Downloads a specific historical version (`GET {drive}/items/{id}/versions/{vid}/content`)
+    /// to `dest_path`, transparently decrypting vault files when configured.
+    pub fn download_version(
+        &self,
+        path_or_id: &str,
+        version_id: &str,
+        dest_path: &Path,
+    ) -> Result<VersionDownloadReport, CoreError> {
+        let drive_id = self.db.active_drive_id().to_string();
+        let (item_id, plain_rel_path) = self.resolve_item_id_and_path(path_or_id)?;
+        let raw_bytes = self
+            .graph
+            .download_item_version_bytes(&item_id, version_id)?;
+
+        let final_bytes = if self.is_vault_path(&plain_rel_path) {
+            let ring = self
+                .config
+                .vault_keyring
+                .as_ref()
+                .ok_or_else(|| CoreError::VaultCrypto("vault keyring missing".into()))?;
+            let remote_enc_path = self.to_remote_path(&plain_rel_path)?;
+            ring.decrypt_bytes(&raw_bytes, &remote_enc_path)?
+        } else {
+            raw_bytes
+        };
+
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let part_path = download_part_path(dest_path);
+        {
+            let mut f = File::create(&part_path)?;
+            f.write_all(&final_bytes)?;
+            f.sync_all()?;
+        }
+        preserve_permissions_before_rename(dest_path, &part_path, false)?;
+        fs::rename(&part_path, dest_path)?;
+
+        let qxh = quickxorhash_file(dest_path)?;
+        let sha256_hex = sha256_file(dest_path)?;
+
+        Ok(VersionDownloadReport {
+            drive_id,
+            item_id,
+            path: plain_rel_path,
+            version_id: version_id.to_string(),
+            output_path: dest_path.display().to_string(),
+            bytes_written: final_bytes.len() as u64,
+            quickxorhash: qxh,
+            sha256_hex,
+        })
+    }
+
+    /// Restores a previous file version (`POST {drive}/items/{id}/versions/{vid}/restoreVersion`)
+    /// and updates the local working copy, **safely backing up any unsynced dirty local edits**
+    /// to `<stem>-<host>-pre-restore.<ext>` before overwriting the local file!
+    pub fn restore_version(
+        &mut self,
+        path_or_id: &str,
+        version_id: &str,
+    ) -> Result<VersionRestoreReport, CoreError> {
+        let drive_id = self.db.active_drive_id().to_string();
+        let (item_id, plain_rel_path) = self.resolve_item_id_and_path(path_or_id)?;
+        let local_disk = resolve_confined_path(&self.config.root_dir, &plain_rel_path)?;
+        let tracked_before = self.db.get_item_by_id(&item_id)?;
+
+        // Detect whether the local working copy has unsynced dirty modifications BEFORE mutating anything.
+        let is_local_dirty = if local_disk.is_file() {
+            let current_qxh = quickxorhash_file(&local_disk)?;
+            match tracked_before
+                .as_ref()
+                .and_then(|t| t.quickxorhash.as_deref())
+            {
+                Some(tracked_qxh) => current_qxh != tracked_qxh,
+                None => true,
+            }
+        } else {
+            false
+        };
+
+        // Execute remote point-in-time version restore first: if remote returns 423 Locked or 404,
+        // local disk and dirty edits remain completely untouched!
+        self.graph.restore_item_version(&item_id, version_id)?;
+
+        // Before overwriting local disk with the restored older version, atomically back up any
+        // dirty local modifications so user work is NEVER silently lost!
+        let mut dirty_local_backup_path = None;
+        if is_local_dirty && local_disk.is_file() {
+            let mut occupied: BTreeSet<String> =
+                self.db.list_items()?.into_iter().map(|t| t.path).collect();
+            occupied.insert(plain_rel_path.clone());
+            if let Some(parent_dir) = local_disk.parent() {
+                let rel_parent = plain_rel_path
+                    .rsplit_once('/')
+                    .map(|(p, _)| p)
+                    .unwrap_or("");
+                if let Ok(entries) = fs::read_dir(parent_dir) {
+                    for ent in entries.flatten() {
+                        if let Some(name) = ent.file_name().to_str() {
+                            let full_rel = if rel_parent.is_empty() {
+                                name.to_string()
+                            } else {
+                                format!("{rel_parent}/{name}")
+                            };
+                            occupied.insert(full_rel);
+                        }
+                    }
+                }
+            }
+            let backup_rel = make_version_backup_path(
+                &plain_rel_path,
+                &self.config.sync_config.host_name,
+                &occupied,
+            );
+            let backup_disk = resolve_confined_path(&self.config.root_dir, &backup_rel)?;
+            copy_file_atomic(&local_disk, &backup_disk)?;
+            self.db.append_audit(
+                "version_restore_dirty_backup",
+                Some(&plain_rel_path),
+                Some(&item_id),
+                &format!(
+                    "backed up dirty local modifications to '{backup_rel}' before restoring version '{version_id}'"
+                ),
+            )?;
+            dirty_local_backup_path = Some(backup_rel);
+        }
+
+        // Fetch updated DriveItem metadata and cleanly download the restored revision.
+        let updated_di = self.graph.get_item_by_id(&item_id)?;
+        let now_ns = current_time_ns();
+        let (plain_override, bytes_restored, restored_qxh) = if self.is_vault_path(&plain_rel_path)
+        {
+            let remote_enc_path = updated_di
+                .relative_path()
+                .unwrap_or(self.to_remote_path(&plain_rel_path)?);
+            let dl = self.download_and_decrypt_vault_file(
+                &plain_rel_path,
+                &updated_di.id,
+                &remote_enc_path,
+                &local_disk,
+                updated_di.quick_xor_hash(),
+                updated_di.etag.as_deref(),
+                None,
+            )?;
+            (
+                Some((dl.quickxorhash.clone(), dl.bytes_written)),
+                dl.bytes_written,
+                dl.quickxorhash,
+            )
+        } else {
+            let dl = self.graph.download_item_to_file(
+                &updated_di.id,
+                &local_disk,
+                updated_di.quick_xor_hash(),
+            )?;
+            (None, dl.bytes_written, dl.quickxorhash)
+        };
+
+        let preserve_exec = tracked_before.as_ref().is_some_and(|t| t.is_executable);
+        let tracked = self.drive_item_to_tracked_with_plain(
+            &updated_di,
+            &plain_rel_path,
+            PlaceholderState::Hydrated,
+            preserve_exec,
+            Some(now_ns),
+            plain_override,
+        );
+        self.db.upsert_item(&tracked)?;
+        self.record_cas_file(&plain_rel_path, &local_disk)?;
+        let sha256_hex = sha256_file(&local_disk)?;
+        self.db.upsert_item_digest(
+            &tracked.item_id,
+            &plain_rel_path,
+            Some(&restored_qxh),
+            &sha256_hex,
+            bytes_restored,
+        )?;
+        let _ = self.db.remove_scrub_repair(&plain_rel_path)?;
+        self.db.append_audit(
+            "version_restored",
+            Some(&plain_rel_path),
+            Some(&item_id),
+            &format!(
+                "restored version '{version_id}' ({bytes_restored} bytes, backup={:?})",
+                dirty_local_backup_path
+            ),
+        )?;
+
+        Ok(VersionRestoreReport {
+            drive_id,
+            item_id,
+            path: plain_rel_path,
+            restored_version_id: version_id.to_string(),
+            new_etag: updated_di.etag,
+            bytes_restored,
+            quickxorhash: restored_qxh,
+            sha256_hex,
+            dirty_local_backup_path,
+        })
+    }
+
+    /// Runs an End-to-End Integrity Scrub (`onedrive-rs scrub [--verify-remote] [--repair]`),
+    /// verifying every local hydrated file's QuickXorHash + SHA-256 against SQLite WAL (and live
+    /// Microsoft Graph metadata when `opts.verify_remote` is true), detecting silent bit-rot,
+    /// truncated files, or missing files and queueing clean re-downloads (or immediately repairing
+    /// when `opts.repair` is true).
+    pub fn scrub(&mut self, opts: ScrubOptions) -> Result<ScrubReport, CoreError> {
+        let drive_id = self.db.active_drive_id().to_string();
+        let tracked_items = self.db.list_items()?;
+
+        let mut files_scanned = 0usize;
+        let mut files_verified_ok = 0usize;
+        let mut cloud_only_skipped = 0usize;
+        let mut remote_checked = 0usize;
+        let mut corrupted_count = 0usize;
+        let mut queued_redownloads = 0usize;
+        let mut repaired_count = 0usize;
+        let mut findings = Vec::new();
+
+        for item in tracked_items {
+            if item.is_dir {
+                continue;
+            }
+            if item.placeholder_state.is_cloud_only() {
+                cloud_only_skipped += 1;
+                continue;
+            }
+            files_scanned += 1;
+
+            let local_disk = resolve_confined_path(&self.config.root_dir, &item.path)?;
+            let digest_rec = self.db.get_item_digest_by_id(&item.item_id)?;
+            let expected_qxh = item.quickxorhash.clone();
+            let expected_sha256 = digest_rec.as_ref().map(|d| d.sha256_hex.clone());
+            let expected_size = item.size;
+            let in_vault = self.is_vault_path(&item.path);
+
+            let remote_di = if opts.verify_remote {
+                remote_checked += 1;
+                match self.graph.get_item_by_id(&item.item_id) {
+                    Ok(di) => Some(di),
+                    Err(CoreError::GraphApi { status: 404, .. }) => None,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+
+            let mut issue: Option<(ScrubIssueKind, String)> = None;
+            let mut actual_size = 0u64;
+            let mut actual_qxh: Option<String> = None;
+            let mut actual_sha256: Option<String> = None;
+
+            if !local_disk.is_file() {
+                issue = Some((
+                    ScrubIssueKind::MissingOnDisk,
+                    format!(
+                        "hydrated file '{}' is missing on local disk (expected {} bytes)",
+                        item.path, expected_size
+                    ),
+                ));
+            } else {
+                actual_size = fs::metadata(&local_disk)?.len();
+                let qxh = quickxorhash_file(&local_disk)?;
+                let sha = sha256_file(&local_disk)?;
+                actual_qxh = Some(qxh.clone());
+                actual_sha256 = Some(sha.clone());
+
+                let qxh_mismatch = expected_qxh.as_deref().is_some_and(|e| e != qxh);
+                let sha_mismatch = expected_sha256
+                    .as_deref()
+                    .is_some_and(|e| !e.eq_ignore_ascii_case(&sha));
+
+                if actual_size < expected_size {
+                    issue = Some((
+                        ScrubIssueKind::Truncated,
+                        format!(
+                            "truncated local file '{}': on-disk {} bytes < expected {} bytes",
+                            item.path, actual_size, expected_size
+                        ),
+                    ));
+                } else if qxh_mismatch || sha_mismatch || actual_size != expected_size {
+                    let kind = if actual_size == expected_size {
+                        ScrubIssueKind::BitRot
+                    } else {
+                        ScrubIssueKind::Truncated
+                    };
+                    issue = Some((
+                        kind,
+                        format!(
+                            "integrity mismatch for '{}': size={actual_size}/{expected_size}, qxh_mismatch={qxh_mismatch}, sha256_mismatch={sha_mismatch}",
+                            item.path
+                        ),
+                    ));
+                } else if let Some(ref rdi) = remote_di {
+                    if in_vault {
+                        let stored_ct_qxh = self
+                            .db
+                            .get_vault_item_meta(&item.item_id)?
+                            .map(|vm| vm.remote_ciphertext_qxh);
+                        if stored_ct_qxh
+                            .as_deref()
+                            .is_some_and(|c| rdi.quick_xor_hash() != Some(c))
+                        {
+                            issue = Some((
+                                ScrubIssueKind::RemoteMetadataMismatch,
+                                format!(
+                                    "remote encrypted vault ciphertext hash drifted for '{}'",
+                                    item.path
+                                ),
+                            ));
+                        }
+                    } else {
+                        let remote_qxh_diff =
+                            rdi.quick_xor_hash().is_some_and(|rq| rq != qxh.as_str());
+                        let remote_sha_diff = rdi
+                            .sha256_hash()
+                            .is_some_and(|rs| !rs.eq_ignore_ascii_case(&sha));
+                        let remote_size_diff = rdi.size.is_some_and(|rsz| rsz != actual_size);
+                        if remote_qxh_diff || remote_sha_diff || remote_size_diff {
+                            issue = Some((
+                                ScrubIssueKind::RemoteMetadataMismatch,
+                                format!(
+                                    "remote Graph metadata mismatch for '{}': remote_qxh_diff={remote_qxh_diff}, remote_sha256_diff={remote_sha_diff}, remote_size_diff={remote_size_diff}",
+                                    item.path
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if let Some((issue_kind, detail)) = issue {
+                corrupted_count += 1;
+                self.db.append_audit(
+                    "scrub_corruption_detected",
+                    Some(&item.path),
+                    Some(&item.item_id),
+                    &detail,
+                )?;
+
+                let mut queued = false;
+                let mut repaired = false;
+
+                if opts.repair {
+                    self.repair_single_item(&item, remote_di.as_ref())?;
+                    repaired = true;
+                    repaired_count += 1;
+                } else {
+                    self.db.enqueue_scrub_repair(&ScrubRepairQueueRecord {
+                        drive_id: drive_id.clone(),
+                        path: item.path.clone(),
+                        item_id: item.item_id.clone(),
+                        reason: detail.clone(),
+                        expected_qxh: expected_qxh.clone(),
+                        actual_qxh: actual_qxh.clone(),
+                        expected_sha256: expected_sha256.clone(),
+                        actual_sha256: actual_sha256.clone(),
+                        detected_at_ns: current_time_ns(),
+                    })?;
+                    queued = true;
+                    queued_redownloads += 1;
+                }
+
+                findings.push(ScrubFinding {
+                    path: item.path,
+                    item_id: item.item_id,
+                    issue: issue_kind,
+                    expected_quickxorhash: expected_qxh,
+                    actual_quickxorhash: actual_qxh,
+                    expected_sha256,
+                    actual_sha256,
+                    expected_size,
+                    actual_size,
+                    queued_for_redownload: queued,
+                    repaired,
+                    detail,
+                });
+            } else {
+                files_verified_ok += 1;
+                if let Some(ref sha) = actual_sha256 {
+                    self.db.upsert_item_digest(
+                        &item.item_id,
+                        &item.path,
+                        actual_qxh.as_deref(),
+                        sha,
+                        actual_size,
+                    )?;
+                }
+            }
+        }
+
+        Ok(ScrubReport {
+            drive_id,
+            verify_remote: opts.verify_remote,
+            repair_requested: opts.repair,
+            files_scanned,
+            files_verified_ok,
+            cloud_only_skipped,
+            remote_checked,
+            corrupted_count,
+            queued_redownloads,
+            repaired_count,
+            findings,
+        })
+    }
+
+    fn apply_pending_scrub_repairs(&mut self) -> Result<usize, CoreError> {
+        let queued = self.db.list_scrub_repairs()?;
+        let mut applied = 0usize;
+        for rec in queued {
+            if let Some(tracked) = self.db.get_item_by_id(&rec.item_id)? {
+                self.repair_single_item(&tracked, None)?;
+                applied += 1;
+            } else {
+                let _ = self.db.remove_scrub_repair(&rec.path)?;
+            }
+        }
+        Ok(applied)
+    }
+
+    fn repair_single_item(
+        &mut self,
+        tracked: &TrackedItem,
+        known_remote_di: Option<&DriveItem>,
+    ) -> Result<(), CoreError> {
+        let local_disk = resolve_confined_path(&self.config.root_dir, &tracked.path)?;
+        let remote_di = match known_remote_di {
+            Some(di) => di.clone(),
+            None => self.graph.get_item_by_id(&tracked.item_id)?,
+        };
+        let now_ns = current_time_ns();
+        let (plain_override, bytes_written, restored_qxh) = if self.is_vault_path(&tracked.path) {
+            let remote_enc_path = remote_di
+                .relative_path()
+                .unwrap_or(self.to_remote_path(&tracked.path)?);
+            let dl = self.download_and_decrypt_vault_file(
+                &tracked.path,
+                &remote_di.id,
+                &remote_enc_path,
+                &local_disk,
+                remote_di.quick_xor_hash(),
+                remote_di.etag.as_deref(),
+                None,
+            )?;
+            (
+                Some((dl.quickxorhash.clone(), dl.bytes_written)),
+                dl.bytes_written,
+                dl.quickxorhash,
+            )
+        } else {
+            let dl = self.graph.download_item_to_file(
+                &remote_di.id,
+                &local_disk,
+                remote_di.quick_xor_hash(),
+            )?;
+            (None, dl.bytes_written, dl.quickxorhash)
+        };
+        apply_executable_bit(&local_disk, tracked.is_executable)?;
+        let updated = self.drive_item_to_tracked_with_plain(
+            &remote_di,
+            &tracked.path,
+            tracked.placeholder_state,
+            tracked.is_executable,
+            Some(now_ns),
+            plain_override,
+        );
+        self.db.upsert_item(&updated)?;
+        self.record_cas_file(&tracked.path, &local_disk)?;
+        let sha256_hex = sha256_file(&local_disk)?;
+        self.db.upsert_item_digest(
+            &updated.item_id,
+            &tracked.path,
+            Some(&restored_qxh),
+            &sha256_hex,
+            bytes_written,
+        )?;
+        let _ = self.db.remove_scrub_repair(&tracked.path)?;
+        self.db.append_audit(
+            "scrub_item_repaired",
+            Some(&tracked.path),
+            Some(&updated.item_id),
+            &format!("cleanly re-downloaded {bytes_written} bytes (qxh={restored_qxh})"),
+        )?;
+        Ok(())
+    }
+
+    fn refresh_hydrated_item_digests(&mut self) -> Result<(), CoreError> {
+        let items = self.db.list_items()?;
+        for item in items {
+            if item.is_dir || item.placeholder_state.is_cloud_only() {
+                continue;
+            }
+            let existing = self.db.get_item_digest_by_id(&item.item_id)?;
+            let already_fresh = existing.as_ref().is_some_and(|d| {
+                d.path == item.path && d.quickxorhash == item.quickxorhash && d.size == item.size
+            });
+            if already_fresh {
+                continue;
+            }
+            if let Ok(local_disk) = resolve_confined_path(&self.config.root_dir, &item.path) {
+                if local_disk.is_file() {
+                    if let Ok(sha) = sha256_file(&local_disk) {
+                        let _ = self.db.upsert_item_digest(
+                            &item.item_id,
+                            &item.path,
+                            item.quickxorhash.as_deref(),
+                            &sha,
+                            item.size,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_item_id_and_path(&self, path_or_id: &str) -> Result<(String, String), CoreError> {
+        let norm = normalize_rel_path(path_or_id);
+        if !norm.is_empty() {
+            if let Some(tracked) = self.db.get_item_by_path(&norm)? {
+                return Ok((tracked.item_id, tracked.path));
+            }
+        }
+        if let Some(tracked) = self.db.get_item_by_id(path_or_id)? {
+            return Ok((tracked.item_id, tracked.path));
+        }
+        if !norm.is_empty() {
+            let remote_path = self.to_remote_path(&norm)?;
+            if let Ok(di) = self.graph.get_item_by_path(&remote_path) {
+                return Ok((di.id, norm));
+            }
+        }
+        let di = self.graph.get_item_by_id(path_or_id)?;
+        let raw_rel = di.relative_path().unwrap_or_else(|| di.name.clone());
+        let plain_rel = if let Some(ref ring) = self.config.vault_keyring {
+            if ring.is_path_in_vault(&raw_rel) {
+                ring.decrypt_rel_path(&raw_rel)?
+            } else {
+                raw_rel
+            }
+        } else {
+            raw_rel
+        };
+        Ok((di.id, plain_rel))
+    }
+
     /// Updates the in-memory selective-sync `SyncList` rules for subsequent sync cycles.
     pub fn set_sync_list(&mut self, sync_list: SyncList) {
         self.config.sync_config.sync_list = sync_list;
@@ -1026,6 +1860,13 @@ impl DiskSyncClient {
                 self.evict_deselected_local_items(&effective_config.sync_list)?;
         }
 
+        // 0b. Honor any pending integrity-scrub clean re-downloads BEFORE scanning local disk so
+        //     corrupted/truncated bit-rot files are cleanly restored instead of uploaded to OneDrive!
+        let mut scrub_repairs_applied = 0usize;
+        if !opts.dry_run {
+            scrub_repairs_applied = self.apply_pending_scrub_repairs()?;
+        }
+
         // 1. Load persisted baseline & delta cursor from SQLite WAL DB (isolated per drive_id).
         let tracked_items = self.db.list_items()?;
         let saved_delta_link = self.db.get_delta_link()?;
@@ -1186,6 +2027,10 @@ impl DiskSyncClient {
         // 4. Plan deterministic three-way sync actions.
         let plan = plan_three_way_sync(&baseline, &local_snap, &remote_snap, &effective_config);
 
+        // 4b. Evaluate Mass-Delete Safety Circuit Breaker BEFORE mutating disk or remote Graph.
+        let mass_delete_alert =
+            evaluate_mass_delete_guard(&plan, &baseline, &self.config.mass_delete_policy);
+
         if opts.dry_run {
             return Ok(DiskSyncReport {
                 root_dir: self.config.root_dir.display().to_string(),
@@ -1207,8 +2052,46 @@ impl DiskSyncClient {
                 resync_410_recovered,
                 selective_sync_evicted,
                 skipped_special_entries,
+                mass_delete_alert,
+                mass_delete_override_used: false,
+                scrub_repairs_applied: 0,
                 crashed: false,
             });
+        }
+
+        let mut mass_delete_override_used = false;
+        if let Some(alert) = mass_delete_alert.clone() {
+            if !opts.allow_mass_delete {
+                self.db.append_audit(
+                    "mass_delete_circuit_breaker_tripped",
+                    None,
+                    None,
+                    &format!(
+                        "drive={drive_id} direction={} planned_remote_deletes={} planned_local_deletes={} baseline_files={} max_delete_percent={}% ratio={}% sample={:?}",
+                        alert.direction.as_str(),
+                        alert.planned_remote_deletes,
+                        alert.planned_local_deletes,
+                        alert.baseline_files,
+                        alert.max_delete_percent,
+                        alert.dominant_percent_display(),
+                        alert.sample_paths
+                    ),
+                )?;
+                return Err(alert.into_error());
+            }
+            mass_delete_override_used = true;
+            self.db.append_audit(
+                "mass_delete_circuit_breaker_overridden",
+                None,
+                None,
+                &format!(
+                    "drive={drive_id} direction={} planned_remote_deletes={} planned_local_deletes={} baseline_files={} override=--allow-mass-delete",
+                    alert.direction.as_str(),
+                    alert.planned_remote_deletes,
+                    alert.planned_local_deletes,
+                    alert.baseline_files
+                ),
+            )?;
         }
 
         for skipped in &skipped_special_entries {
@@ -1397,6 +2280,9 @@ impl DiskSyncClient {
                 }
             }
 
+            // Refresh dual-hash (QuickXorHash + SHA-256) integrity digests for hydrated items.
+            self.refresh_hydrated_item_digests()?;
+
             // Persist the pre-mutation delta_link & sync_list fingerprint atomically ONLY after clean completion!
             self.db.set_delta_link(Some(&delta_summary.delta_link))?;
             self.db.set_sync_list_fingerprint(Some(&sync_list_fp))?;
@@ -1405,7 +2291,7 @@ impl DiskSyncClient {
                 None,
                 None,
                 &format!(
-                    "drive={drive_id} applied={applied_actions} chunks={chunks_uploaded} uploads_resumed={uploads_resumed} downloads_resumed={downloads_resumed} etag_restarted={downloads_etag_restarted} concurrent={concurrent_transfers} cloud_only={cloud_only_placeholders_created} conflicts_412={conflicts_412_resolved} resync_410={resync_410_recovered} evicted={selective_sync_evicted}"
+                    "drive={drive_id} applied={applied_actions} chunks={chunks_uploaded} uploads_resumed={uploads_resumed} downloads_resumed={downloads_resumed} etag_restarted={downloads_etag_restarted} concurrent={concurrent_transfers} cloud_only={cloud_only_placeholders_created} conflicts_412={conflicts_412_resolved} resync_410={resync_410_recovered} evicted={selective_sync_evicted} scrub_repairs={scrub_repairs_applied}"
                 ),
             )?;
         }
@@ -1430,6 +2316,9 @@ impl DiskSyncClient {
             resync_410_recovered,
             selective_sync_evicted,
             skipped_special_entries,
+            mass_delete_alert,
+            mass_delete_override_used,
+            scrub_repairs_applied,
             crashed,
         })
     }

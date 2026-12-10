@@ -1,0 +1,7 @@
+{
+  "kind": "mass_delete_remote_wipe_trip",
+  "file_count": 10,
+  "remote_delete_count": 6,
+  "max_delete_percent": 20,
+  "min_files_threshold": 5
+}

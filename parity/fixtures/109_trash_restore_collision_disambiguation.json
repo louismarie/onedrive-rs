@@ -1,0 +1,8 @@
+{
+  "kind": "trash_restore_collision_disambig",
+  "path": "docs/budget.xlsx",
+  "original_body": "original-deleted-budget-v1",
+  "occupant_body": "brand-new-active-budget-v3",
+  "expected_disambiguated_1": "docs/budget-restored.xlsx",
+  "expected_disambiguated_2": "docs/budget-restored-2.xlsx"
+}

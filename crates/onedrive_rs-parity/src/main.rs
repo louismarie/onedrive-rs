@@ -3,6 +3,7 @@
 mod pass4_eval;
 mod pass5_eval;
 mod pass6_eval;
+mod pass7_eval;
 
 use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
@@ -130,9 +131,12 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
             Some(res) => res,
             None => match pass5_eval::eval_pass5_fixture(other, fixture.clone()) {
                 Some(res) => res,
-                None => match pass6_eval::eval_pass6_fixture(other, fixture) {
+                None => match pass6_eval::eval_pass6_fixture(other, fixture.clone()) {
                     Some(res) => res,
-                    None => Err(format!("unknown parity fixture kind '{other}'").into()),
+                    None => match pass7_eval::eval_pass7_fixture(other, fixture) {
+                        Some(res) => res,
+                        None => Err(format!("unknown parity fixture kind '{other}'").into()),
+                    },
                 },
             },
         },
@@ -2406,6 +2410,22 @@ fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "20,000-file real-disk + SQLite WAL sync: total={} ms (scan={} ms, sqlite_write={} ms, sqlite_read={} ms, plan={} ms, actions={})",
         r20k.total_ms, r20k.scan_ms, r20k.sqlite_write_ms, r20k.sqlite_read_ms, r20k.plan_ms, r20k.actions
+    );
+
+    // 3c. 50,000-file three-way sync planning + mass-delete circuit breaker benchmark
+    let scale50k = pass7_eval::Scale50000Fixture {
+        file_count: 50_000,
+        local_modifies: 250,
+        remote_modifies: 250,
+        local_renames: 100,
+        conflicts: 50,
+        mass_delete_probe_count: 15_000,
+        max_plan_ms: 15_000,
+    };
+    let r50k = pass7_eval::run_scale_50000_plan_and_guard(&scale50k);
+    println!(
+        "50,000-file three-way sync plan + mass-delete guard: plan={} ms, guard={} ms (build={} ms, actions={}, breaker_tripped={})",
+        r50k.plan_ms, r50k.guard_ms, r50k.build_ms, r50k.actions, r50k.mass_delete_tripped
     );
 
     // 4. Full parity corpus (3 iterations)

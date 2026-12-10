@@ -1,0 +1,11 @@
+{
+  "kind": "versions_restore_and_converge",
+  "path": "notes/roadmap.md",
+  "revisions": [
+    "roadmap-v1-stable",
+    "roadmap-v2-experimental",
+    "roadmap-v3-broken"
+  ],
+  "restore_version_id": "1.0",
+  "expected_restored_body": "roadmap-v1-stable"
+}

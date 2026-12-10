@@ -16,6 +16,7 @@ pub mod local_sync;
 pub mod observability;
 pub mod policy;
 pub mod quickxorhash;
+pub mod safety;
 pub mod security;
 pub mod simulator;
 pub mod sync_engine;
@@ -45,11 +46,11 @@ pub use disk_sync::{
 };
 pub use error::CoreError;
 pub use graph::{
-    ByteRange, DeletedFacet, DeltaAccumulator, DeltaPage, DeltaPageStatus, DriveItem, FileFacet,
-    FolderFacet, HashesFacet, IdentityFacet, IdentitySetFacet, ItemReference, PermissionFacet,
-    RemoteItemFacet, SharedDriveItem, SharedFacet, SharedPermission, SharedWithMeItem,
-    UploadChunkResponse, UploadSession, UploadSessionPlanner, UploadSessionState,
-    DEFAULT_UPLOAD_CHUNK_SIZE, UPLOAD_CHUNK_ALIGNMENT,
+    ByteRange, DeletedFacet, DeltaAccumulator, DeltaPage, DeltaPageStatus, DriveItem,
+    DriveItemVersion, FileFacet, FolderFacet, HashesFacet, IdentityFacet, IdentitySetFacet,
+    ItemReference, PermissionFacet, RemoteItemFacet, SharedDriveItem, SharedFacet,
+    SharedPermission, SharedWithMeItem, TrashItem, UploadChunkResponse, UploadSession,
+    UploadSessionPlanner, UploadSessionState, DEFAULT_UPLOAD_CHUNK_SIZE, UPLOAD_CHUNK_ALIGNMENT,
 };
 pub use http_graph::{
     compute_retry_delay, download_part_path, encode_graph_path_segments, percent_decode,
@@ -79,6 +80,12 @@ pub use quickxorhash::{
     quickxorhash_hex, quickxorhash_reader, QuickXorHash, QUICKXOR_DIGEST_BYTES, QUICKXOR_SHIFT,
     QUICKXOR_WIDTH_BITS,
 };
+pub use safety::{
+    evaluate_mass_delete_guard, make_restored_copy_path, make_version_backup_path, sha256_file,
+    ItemDigestRecord, MassDeleteAlert, MassDeleteDirection, MassDeletePolicy, ScrubFinding,
+    ScrubIssueKind, ScrubOptions, ScrubRepairQueueRecord, ScrubReport, TrashRestoreReport,
+    VersionDownloadReport, VersionRestoreReport, DEFAULT_MASS_DELETE_MIN_FILES,
+};
 pub use security::{
     apply_executable_bit, classify_non_regular_entry, is_file_executable,
     preserve_permissions_before_rename, resolve_confined_path, validate_confined_rel_path,
@@ -91,8 +98,9 @@ pub use sync_engine::{
     SyncConfig, SyncEntry, SyncPlan, SyncState, TreeSnapshot,
 };
 pub use transfer::{
-    RateLimiter, RateLimiterStats, TokenBucket, TransferPool, DEFAULT_MAX_CONCURRENT_TRANSFERS,
-    MAX_CONCURRENT_TRANSFERS_LIMIT,
+    BandwidthSchedule, BandwidthWindow, EffectiveBandwidthLimit, RateLimiter, RateLimiterStats,
+    TokenBucket, TransferPool, Weekday, DEFAULT_MAX_CONCURRENT_TRANSFERS,
+    MAX_CONCURRENT_TRANSFERS_LIMIT, MINUTES_PER_DAY,
 };
 pub use vault::{
     aes256_gcm_decrypt, aes256_gcm_encrypt, base32_decode, base32_encode_lower, hkdf_sha256_32,

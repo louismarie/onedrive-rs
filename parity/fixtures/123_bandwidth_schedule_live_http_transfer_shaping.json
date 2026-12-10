@@ -1,0 +1,5 @@
+{
+  "kind": "bandwidth_schedule_live_http",
+  "schedule_spec": "mon-fri@09:00-18:00=128K/128K;default=unlimited",
+  "payload_bytes": 163840
+}

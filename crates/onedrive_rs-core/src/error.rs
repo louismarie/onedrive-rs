@@ -102,4 +102,32 @@ pub enum CoreError {
         path: String,
         reason: String,
     },
+
+    #[error("mass-delete circuit breaker tripped ({direction}): planned {planned_deletes}/{baseline_files} file deletions ({delete_percent_display}% exceeds max {max_delete_percent}%); re-run with --allow-mass-delete to override")]
+    MassDeleteTripped {
+        direction: String,
+        planned_deletes: usize,
+        planned_remote_deletes: usize,
+        planned_local_deletes: usize,
+        baseline_files: usize,
+        max_delete_percent: u8,
+        delete_percent_display: String,
+        sample_paths: Vec<String>,
+    },
+
+    #[error("recycle bin restore error for item '{item_id}': {reason}")]
+    TrashRestore { item_id: String, reason: String },
+
+    #[error("version history error for '{path}' (version '{version_id}'): {reason}")]
+    VersionHistory {
+        path: String,
+        version_id: String,
+        reason: String,
+    },
+
+    #[error("integrity scrub error for '{path}': {reason}")]
+    ScrubError { path: String, reason: String },
+
+    #[error("invalid bandwidth schedule: {0}")]
+    InvalidSchedule(String),
 }
