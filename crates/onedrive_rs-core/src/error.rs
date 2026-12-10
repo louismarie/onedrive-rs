@@ -136,4 +136,34 @@ pub enum CoreError {
 
     #[error("multi-account configuration error: {0}")]
     AccountConfig(String),
+
+    #[error("semantic 3-way merge error for '{path}': {reason}")]
+    SemanticMerge { path: String, reason: String },
+
+    #[error("storage mode migration error: {reason}")]
+    MigrationError { reason: String },
+
+    #[error(
+        "storage mode migration interrupted after {completed_files}/{total_files} files: {reason}"
+    )]
+    MigrationInterrupted {
+        completed_files: usize,
+        total_files: usize,
+        reason: String,
+    },
+
+    #[error("SharePoint item '{path}' is checked out by '{checked_out_by}'")]
+    CheckedOutByOther {
+        path: String,
+        checked_out_by: String,
+    },
+
+    #[error(
+        "SharePoint item '{path}' is protected by retention/hold label '{label_name}': {reason}"
+    )]
+    RetentionLocked {
+        path: String,
+        label_name: String,
+        reason: String,
+    },
 }

@@ -1,18 +1,24 @@
 use crate::auth::TokenManager;
 use crate::cas::ContentAddressedStore;
+use crate::conflict_merge::{
+    is_office_lock_or_temp_file, three_way_semantic_merge, SemanticMergeOptions,
+    SemanticMergeOutcome,
+};
 use crate::db::{
     current_time_ns, ConflictRecord, DriveRecord, LockedItemRecord, PendingDownload, PendingUpload,
     PlaceholderState, SharedMountRecord, SyncDb, TrackedItem, VaultItemMeta, STATE_DB_FILENAME,
 };
 use crate::graph::{
     DeltaAccumulator, DriveItem, DriveItemVersion, FileFacet, FolderFacet, HashesFacet,
-    ItemReference, SharedWithMeItem, TrashItem, UploadChunkResponse, UploadSessionState,
+    IdentityFacet, IdentitySetFacet, ItemReference, PublicationFacet, RetentionLabelFacet,
+    RetentionLabelSettings, SharedWithMeItem, TrashItem, UploadChunkResponse, UploadSessionState,
 };
 use crate::http_graph::{
     download_part_path, DownloadResult, DriveTarget, HttpGraphClient, HttpGraphConfig,
     ResumableDownloadResult,
 };
 use crate::local_sync::{load_ignore_rules, load_sync_list, scan_directory_tree_with_report};
+use crate::migrate::{run_mode_migration, MigrationOptions, MigrationReport, SyncStorageMode};
 use crate::observability::{collect_status_report, run_doctor, DoctorReport, SyncStatusReport};
 use crate::policy::{normalize_rel_path, SyncList};
 use crate::quickxorhash::{quickxorhash_base64, quickxorhash_file};
@@ -26,9 +32,10 @@ use crate::security::{
     apply_executable_bit, is_file_executable, preserve_permissions_before_rename,
     resolve_confined_path, SkippedLocalEntry,
 };
+use crate::sharepoint::governance_from_drive_item;
 use crate::sync_engine::{
     make_conflict_copy_path, plan_three_way_sync, ConflictSide, EntryKind, SyncAction, SyncConfig,
-    SyncPlan,
+    SyncEntry, SyncPlan,
 };
 use crate::transfer::{EffectiveBandwidthLimit, RateLimiter, TransferPool, Weekday};
 use crate::unicode_norm::{to_nfc_cow, unicode_canonical_eq};
@@ -68,6 +75,30 @@ pub struct DiskSyncConfig {
     /// Mass-Delete Safety Circuit Breaker policy (trips when planned deletions exceed threshold).
     #[serde(default)]
     pub mass_delete_policy: MassDeletePolicy,
+    /// When `true`, automatically runs 3-way semantic conflict merging (JSON, CSV, Markdown/text)
+    /// on concurrent edit-edit conflicts before falling back to `-<host>-conflict` copies.
+    #[serde(default)]
+    pub semantic_merge: bool,
+    /// Options controlling semantic 3-way conflict auto-merging.
+    #[serde(default)]
+    pub semantic_merge_options: SemanticMergeOptions,
+    /// When `true`, detects Microsoft Office / LibreOffice temporary lock files (`~$*.docx`,
+    /// `~$*.xlsx`, `~$*.pptx`, `.~lock.*#`, `*.tmp`) and defers syncing/conflicting paired documents.
+    #[serde(default)]
+    pub defer_office_locks: bool,
+    /// Optional authenticated user ID / email used for SharePoint Check-Out lock ownership checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_user_id: Option<String>,
+    /// Enforce SharePoint Check-Out lock protection (never overwrite files checked out by another user).
+    #[serde(default = "default_true_flag")]
+    pub enforce_checkout_locks: bool,
+    /// Enforce SharePoint Retention / Hold Label protection (never delete/purge retention-locked items).
+    #[serde(default = "default_true_flag")]
+    pub enforce_retention_labels: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
 }
 
 impl DiskSyncConfig {
@@ -92,6 +123,12 @@ impl DiskSyncConfig {
             vault_keyring: None,
             cas_dir: None,
             mass_delete_policy: MassDeletePolicy::default(),
+            semantic_merge: false,
+            semantic_merge_options: SemanticMergeOptions::default(),
+            defer_office_locks: false,
+            current_user_id: None,
+            enforce_checkout_locks: true,
+            enforce_retention_labels: true,
         }
     }
 
@@ -119,6 +156,12 @@ impl DiskSyncConfig {
             vault_keyring: None,
             cas_dir: None,
             mass_delete_policy: MassDeletePolicy::default(),
+            semantic_merge: false,
+            semantic_merge_options: SemanticMergeOptions::default(),
+            defer_office_locks: false,
+            current_user_id: None,
+            enforce_checkout_locks: true,
+            enforce_retention_labels: true,
         }
     }
 
@@ -290,6 +333,21 @@ pub struct DiskSyncReport {
     /// Number of queued integrity-scrub clean re-downloads applied prior to planning this cycle.
     #[serde(default)]
     pub scrub_repairs_applied: usize,
+    /// Number of edit-edit conflicts automatically resolved via 3-way semantic merge (JSON/CSV/Markdown).
+    #[serde(default)]
+    pub semantic_merges: usize,
+    /// Number of target documents gracefully deferred due to active Office/LibreOffice lock files.
+    #[serde(default)]
+    pub office_lock_deferrals: usize,
+    /// Relative paths deferred during this cycle because of an active Office lock file.
+    #[serde(default)]
+    pub office_deferred_paths: Vec<String>,
+    /// Relative paths whose overwrite/delete/rename was blocked by another user's SharePoint Check-Out lock.
+    #[serde(default)]
+    pub checked_out_deferred_paths: Vec<String>,
+    /// Relative paths whose delete/purge/overwrite was blocked by a SharePoint Retention / Hold Label.
+    #[serde(default)]
+    pub retention_locked_paths: Vec<String>,
     pub crashed: bool,
 }
 
@@ -315,14 +373,21 @@ pub struct DiskSyncClient {
 
 impl DiskSyncClient {
     /// Opens (or initializes) a `DiskSyncClient` backed by a real directory and SQLite WAL DB.
-    pub fn open(config: DiskSyncConfig) -> Result<Self, CoreError> {
+    pub fn open(mut config: DiskSyncConfig) -> Result<Self, CoreError> {
         fs::create_dir_all(&config.root_dir)?;
+        if config.graph_config.current_user_id.is_none() {
+            config.graph_config.current_user_id = config.current_user_id.clone();
+        }
         let drive_id = config.graph_config.drive_target.db_drive_id();
         let mut db = SyncDb::open_for_drive(&config.db_path, &drive_id)?;
         register_config_drive(&mut db, &config, &drive_id)?;
         let graph = HttpGraphClient::new(config.graph_config.clone())?;
         let cas_store = match &config.cas_dir {
             Some(dir) => Some(Arc::new(ContentAddressedStore::open(dir, &config.db_path)?)),
+            None if config.semantic_merge => Some(Arc::new(ContentAddressedStore::open(
+                config.root_dir.join(".onedrive-rs-cas"),
+                &config.db_path,
+            )?)),
             None => None,
         };
         Ok(Self {
@@ -356,13 +421,26 @@ impl DiskSyncClient {
 
     /// Opens a `DiskSyncClient` sharing credentials, bandwidth limiters, and an explicit shared `ContentAddressedStore`.
     pub fn open_with_shared_cas(
-        config: DiskSyncConfig,
+        mut config: DiskSyncConfig,
         token_manager: Arc<TokenManager>,
         upload_limiter: Option<Arc<RateLimiter>>,
         download_limiter: Option<Arc<RateLimiter>>,
-        cas_store: Option<Arc<ContentAddressedStore>>,
+        mut cas_store: Option<Arc<ContentAddressedStore>>,
     ) -> Result<Self, CoreError> {
         fs::create_dir_all(&config.root_dir)?;
+        if config.graph_config.current_user_id.is_none() {
+            config.graph_config.current_user_id = config.current_user_id.clone();
+        }
+        if cas_store.is_none() && config.semantic_merge {
+            let cas_root = config
+                .cas_dir
+                .clone()
+                .unwrap_or_else(|| config.root_dir.join(".onedrive-rs-cas"));
+            cas_store = Some(Arc::new(ContentAddressedStore::open(
+                cas_root,
+                config.db_path.clone(),
+            )?));
+        }
         let drive_id = config.graph_config.drive_target.db_drive_id();
         let mut db = SyncDb::open_for_drive(&config.db_path, &drive_id)?;
         register_config_drive(&mut db, &config, &drive_id)?;
@@ -378,6 +456,35 @@ impl DiskSyncClient {
             graph,
             cas_store,
         })
+    }
+
+    /// Transactionally migrates this sync root between full local `Mirror` mode and
+    /// FastCDC CAS-backed `Files On-Demand` placeholder mode with crash-recovery replay.
+    pub fn migrate_mode(&mut self, opts: &MigrationOptions) -> Result<MigrationReport, CoreError> {
+        let cas = if let Some(ref existing) = self.cas_store {
+            Arc::clone(existing)
+        } else {
+            let cas_root = self
+                .config
+                .cas_dir
+                .clone()
+                .unwrap_or_else(|| self.config.root_dir.join(".onedrive-rs-cas"));
+            let opened = Arc::new(ContentAddressedStore::open(
+                cas_root,
+                self.config.db_path.clone(),
+            )?);
+            self.cas_store = Some(Arc::clone(&opened));
+            opened
+        };
+        let report = run_mode_migration(
+            &self.config.root_dir,
+            &mut self.db,
+            &cas,
+            Some(&self.graph),
+            opts,
+        )?;
+        self.config.files_on_demand = opts.target_mode == SyncStorageMode::OnDemand;
+        Ok(report)
     }
 
     /// Returns a reference to the attached Content-Addressed Block Deduplication Store, if configured.
@@ -1851,6 +1958,13 @@ impl DiskSyncClient {
             ignore_rules: effective_ignore,
             sync_list: effective_sync_list,
             validate_paths: self.config.sync_config.validate_paths,
+            defer_office_locks: self.config.defer_office_locks
+                || self.config.sync_config.defer_office_locks,
+            current_user: self
+                .config
+                .current_user_id
+                .clone()
+                .or_else(|| self.config.sync_config.current_user.clone()),
         };
 
         // 0. Selective-sync deselection: if previously tracked items are now excluded by `sync_list`,
@@ -1895,8 +2009,45 @@ impl DiskSyncClient {
 
         let mut remote_acc = DeltaAccumulator::new();
         if effective_delta_cursor.is_some() {
+            let gov_by_id: BTreeMap<String, crate::db::SharePointGovernanceRecord> = self
+                .db
+                .list_sharepoint_governance()?
+                .into_iter()
+                .map(|g| (g.item_id.clone(), g))
+                .collect();
             for item in &tracked_items {
                 let mut di = tracked_to_drive_item(item);
+                if let Some(gov) = gov_by_id.get(&item.item_id) {
+                    if gov.checked_out_by_id.is_some() || gov.checked_out_by_name.is_some() {
+                        di.publication = Some(PublicationFacet {
+                            level: Some("checkout".to_string()),
+                            version_id: None,
+                            checked_out_by: Some(IdentitySetFacet {
+                                user: Some(IdentityFacet {
+                                    id: gov.checked_out_by_id.clone(),
+                                    display_name: gov.checked_out_by_name.clone(),
+                                }),
+                            }),
+                        });
+                    }
+                    if gov.retention_label_name.is_some()
+                        || gov.retention_delete_blocked
+                        || gov.is_record_locked
+                    {
+                        di.retention_label = Some(RetentionLabelFacet {
+                            name: gov.retention_label_name.clone(),
+                            label_applied_date_time: None,
+                            retention_settings: Some(RetentionLabelSettings {
+                                is_record_locked: gov.is_record_locked,
+                                is_delete_allowed: Some(!gov.retention_delete_blocked),
+                                is_content_update_allowed: Some(
+                                    !gov.retention_content_update_blocked,
+                                ),
+                                behavior_during_retention_period: gov.hold_reason.clone(),
+                            }),
+                        });
+                    }
+                }
                 let vault_remote_path = vault_meta_by_id
                     .get(&item.item_id)
                     .map(|vm| {
@@ -1959,8 +2110,30 @@ impl DiskSyncClient {
             Err(e) => return Err(e),
         };
         let raw_remote_snap = remote_acc.to_tree_snapshot_checked()?;
+        // Persist SharePoint governance metadata (Check-Out locks & Retention/Hold Labels) into SQLite WAL v7.
+        if !opts.dry_run {
+            let mut active_gov_ids: BTreeSet<String> = BTreeSet::new();
+            for item in remote_acc.items_by_id.values() {
+                if item.is_deleted() || item.is_root() {
+                    continue;
+                }
+                if let Some(rel_p) = item.relative_path() {
+                    if let Some(gov) = governance_from_drive_item(&drive_id, &rel_p, item) {
+                        active_gov_ids.insert(item.id.clone());
+                        self.db.upsert_sharepoint_governance(&gov)?;
+                    }
+                }
+            }
+            for existing_gov in self.db.list_sharepoint_governance()? {
+                if !active_gov_ids.contains(&existing_gov.item_id) {
+                    let _ = self
+                        .db
+                        .remove_sharepoint_governance(&existing_gov.item_id)?;
+                }
+            }
+        }
         let mut remote_item_by_plain: BTreeMap<String, String> = BTreeMap::new();
-        let remote_snap = if let Some(ring) = &self.config.vault_keyring {
+        let mut remote_snap = if let Some(ring) = &self.config.vault_keyring {
             let mut decoded_snap = BTreeMap::new();
             for (raw_path, mut entry) in raw_remote_snap {
                 if ring.is_path_in_vault(&raw_path) {
@@ -2007,6 +2180,18 @@ impl DiskSyncClient {
             }
             raw_remote_snap
         };
+        if !self.config.enforce_checkout_locks || !self.config.enforce_retention_labels {
+            for entry in remote_snap.values_mut() {
+                if !self.config.enforce_checkout_locks {
+                    entry.checked_out_by = None;
+                }
+                if !self.config.enforce_retention_labels {
+                    entry.retention_label = None;
+                    entry.retention_locked = false;
+                    entry.record_locked = false;
+                }
+            }
+        }
 
         // 3. Scan local directory tree on disk (skipping escaping symlinks, FIFOs, sockets, devices)
         //    and project CloudOnly / Dehydrated placeholders so they are never misclassified as local deletions.
@@ -2015,6 +2200,13 @@ impl DiskSyncClient {
             &effective_config.ignore_rules,
             &effective_config.sync_list,
         )?;
+        if effective_config.defer_office_locks {
+            for lock_rel in scan_office_lock_files(&self.config.root_dir) {
+                local_snap
+                    .entry(lock_rel.clone())
+                    .or_insert_with(|| SyncEntry::file(lock_rel, String::new(), 0));
+            }
+        }
         for item in &tracked_items {
             if !item.is_dir
                 && item.placeholder_state.is_cloud_only()
@@ -2056,6 +2248,11 @@ impl DiskSyncClient {
                 mass_delete_alert,
                 mass_delete_override_used: false,
                 scrub_repairs_applied: 0,
+                semantic_merges: 0,
+                office_lock_deferrals: 0,
+                office_deferred_paths: Vec::new(),
+                checked_out_deferred_paths: Vec::new(),
+                retention_locked_paths: Vec::new(),
                 crashed: false,
             });
         }
@@ -2126,6 +2323,11 @@ impl DiskSyncClient {
         let mut conflicts_412_resolved = 0usize;
         let mut deferred_423_locked = 0usize;
         let mut locked_items_recovered = 0usize;
+        let mut semantic_merges = 0usize;
+        let mut office_lock_deferrals = 0usize;
+        let mut office_deferred_paths: Vec<String> = Vec::new();
+        let mut checked_out_deferred_paths: Vec<String> = Vec::new();
+        let mut retention_locked_paths: Vec<String> = Vec::new();
         let mut crashed = false;
 
         let mut known_paths: BTreeSet<String> = BTreeSet::new();
@@ -2138,7 +2340,9 @@ impl DiskSyncClient {
             && opts.crash_after_chunks.is_none()
             && opts.crash_after_download_bytes.is_none()
             && !self.config.files_on_demand
-            && self.config.vault_keyring.is_none();
+            && self.config.vault_keyring.is_none()
+            && !self.config.semantic_merge
+            && self.config.current_user_id.is_none();
 
         let mut idx = 0usize;
         while idx < plan.actions.len() {
@@ -2207,6 +2411,11 @@ impl DiskSyncClient {
                 &mut conflicts_412_resolved,
                 &mut deferred_423_locked,
                 &mut locked_items_recovered,
+                &mut semantic_merges,
+                &mut office_lock_deferrals,
+                &mut office_deferred_paths,
+                &mut checked_out_deferred_paths,
+                &mut retention_locked_paths,
             )?;
 
             if step_outcome == ActionOutcome::Crashed {
@@ -2297,6 +2506,13 @@ impl DiskSyncClient {
             )?;
         }
 
+        office_deferred_paths.sort();
+        office_deferred_paths.dedup();
+        checked_out_deferred_paths.sort();
+        checked_out_deferred_paths.dedup();
+        retention_locked_paths.sort();
+        retention_locked_paths.dedup();
+
         Ok(DiskSyncReport {
             root_dir: self.config.root_dir.display().to_string(),
             drive_id,
@@ -2320,6 +2536,11 @@ impl DiskSyncClient {
             mass_delete_alert,
             mass_delete_override_used,
             scrub_repairs_applied,
+            semantic_merges,
+            office_lock_deferrals,
+            office_deferred_paths,
+            checked_out_deferred_paths,
+            retention_locked_paths,
             crashed,
         })
     }
@@ -3125,6 +3346,11 @@ impl DiskSyncClient {
         conflicts_412_resolved: &mut usize,
         deferred_423_locked: &mut usize,
         locked_items_recovered: &mut usize,
+        semantic_merges: &mut usize,
+        office_lock_deferrals: &mut usize,
+        office_deferred_paths: &mut Vec<String>,
+        checked_out_deferred_paths: &mut Vec<String>,
+        retention_locked_paths: &mut Vec<String>,
     ) -> Result<ActionOutcome, CoreError> {
         let lookup_remote = |plain_path: &str| -> Option<&DriveItem> {
             remote_item_by_plain
@@ -3258,15 +3484,57 @@ impl DiskSyncClient {
                         return Ok(ActionOutcome::Crashed);
                     }
                     Err(CoreError::PreconditionFailed { .. }) => {
-                        self.resolve_412_conflict(
-                            path,
-                            known_paths,
-                            host_name,
-                            chunks_uploaded,
-                            uploads_resumed,
-                        )?;
+                        let merged = if self.config.semantic_merge && !self.is_vault_path(path) {
+                            let remote_enc_path = self.to_remote_path(path)?;
+                            if let Ok(remote_di) = self.graph.get_item_by_path(&remote_enc_path) {
+                                self.try_semantic_merge_conflict(
+                                    path,
+                                    path,
+                                    &remote_di,
+                                    chunks_uploaded,
+                                    uploads_resumed,
+                                )?
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if merged {
+                            *semantic_merges += 1;
+                        } else {
+                            self.resolve_412_conflict(
+                                path,
+                                known_paths,
+                                host_name,
+                                chunks_uploaded,
+                                uploads_resumed,
+                            )?;
+                            *conflicts_412_resolved += 1;
+                        }
                         let _ = self.clear_locked_item_if_present(path)?;
-                        *conflicts_412_resolved += 1;
+                    }
+                    Err(CoreError::CheckedOutByOther { checked_out_by, .. }) => {
+                        checked_out_deferred_paths.push(path.clone());
+                        self.db.append_audit(
+                            "sharepoint_checkout_blocked",
+                            Some(path),
+                            existing_tracked.as_ref().map(|t| t.item_id.as_str()),
+                            &format!("blocked overwrite of file checked out by '{checked_out_by}'"),
+                        )?;
+                    }
+                    Err(CoreError::RetentionLocked {
+                        label_name, reason, ..
+                    }) => {
+                        retention_locked_paths.push(path.clone());
+                        self.db.append_audit(
+                            "sharepoint_retention_locked",
+                            Some(path),
+                            existing_tracked.as_ref().map(|t| t.item_id.as_str()),
+                            &format!(
+                                "retention/record label '{label_name}' blocked overwrite: {reason}"
+                            ),
+                        )?;
                     }
                     Err(CoreError::ItemLocked {
                         retry_after_secs,
@@ -3674,6 +3942,30 @@ impl DiskSyncClient {
                                 &format!("{from} -> {to} (case_only={case_only})"),
                             )?;
                         }
+                        Err(CoreError::CheckedOutByOther { checked_out_by, .. }) => {
+                            checked_out_deferred_paths.push(from.clone());
+                            self.db.append_audit(
+                                "sharepoint_checkout_blocked",
+                                Some(from),
+                                Some(&id),
+                                &format!(
+                                    "blocked remote rename of file checked out by '{checked_out_by}'"
+                                ),
+                            )?;
+                        }
+                        Err(CoreError::RetentionLocked {
+                            label_name, reason, ..
+                        }) => {
+                            retention_locked_paths.push(from.clone());
+                            self.db.append_audit(
+                                "sharepoint_retention_locked",
+                                Some(from),
+                                Some(&id),
+                                &format!(
+                                    "retention label '{label_name}' blocked remote rename: {reason}"
+                                ),
+                            )?;
+                        }
                         Err(CoreError::ItemLocked {
                             retry_after_secs,
                             message,
@@ -3812,6 +4104,30 @@ impl DiskSyncClient {
                                 &format!("{from} -> {to}"),
                             )?;
                         }
+                        Err(CoreError::CheckedOutByOther { checked_out_by, .. }) => {
+                            checked_out_deferred_paths.push(from.clone());
+                            self.db.append_audit(
+                                "sharepoint_checkout_blocked",
+                                Some(from),
+                                Some(&id),
+                                &format!(
+                                    "blocked remote move of file checked out by '{checked_out_by}'"
+                                ),
+                            )?;
+                        }
+                        Err(CoreError::RetentionLocked {
+                            label_name, reason, ..
+                        }) => {
+                            retention_locked_paths.push(from.clone());
+                            self.db.append_audit(
+                                "sharepoint_retention_locked",
+                                Some(from),
+                                Some(&id),
+                                &format!(
+                                    "retention label '{label_name}' blocked remote move: {reason}"
+                                ),
+                            )?;
+                        }
                         Err(CoreError::ItemLocked {
                             retry_after_secs,
                             message,
@@ -3899,6 +4215,30 @@ impl DiskSyncClient {
                                 "deleted remote item",
                             )?;
                         }
+                        Err(CoreError::CheckedOutByOther { checked_out_by, .. }) => {
+                            checked_out_deferred_paths.push(path.clone());
+                            self.db.append_audit(
+                                "sharepoint_checkout_blocked",
+                                Some(path),
+                                Some(&id_str),
+                                &format!(
+                                    "blocked remote delete of file checked out by '{checked_out_by}'"
+                                ),
+                            )?;
+                        }
+                        Err(CoreError::RetentionLocked {
+                            label_name, reason, ..
+                        }) => {
+                            retention_locked_paths.push(path.clone());
+                            self.db.append_audit(
+                                "sharepoint_retention_locked",
+                                Some(path),
+                                Some(&id_str),
+                                &format!(
+                                    "server HTTP 403 retention label '{label_name}' blocked remote delete: {reason}"
+                                ),
+                            )?;
+                        }
                         Err(CoreError::ItemLocked {
                             retry_after_secs,
                             message,
@@ -3971,6 +4311,30 @@ impl DiskSyncClient {
             } => {
                 let src_rel = local_source_path.as_deref().unwrap_or(path);
                 let src_disk = resolve_confined_path(&self.config.root_dir, src_rel)?;
+
+                // Pass 9: Attempt 3-way semantic auto-merge (JSON/CSV/Markdown) before creating conflict copies!
+                if self.config.semantic_merge && !self.is_vault_path(path) {
+                    let remote_enc_path = self.to_remote_path(path)?;
+                    let remote_di = lookup_remote(path)
+                        .cloned()
+                        .map_or_else(|| self.graph.get_item_by_path(&remote_enc_path), Ok)?;
+                    if self.try_semantic_merge_conflict(
+                        path,
+                        src_rel,
+                        &remote_di,
+                        chunks_uploaded,
+                        uploads_resumed,
+                    )? {
+                        if let Some(old_src) = local_source_path {
+                            if old_src != path && src_disk.exists() {
+                                let _ = fs::remove_file(&src_disk);
+                            }
+                        }
+                        *semantic_merges += 1;
+                        return Ok(ActionOutcome::Completed);
+                    }
+                }
+
                 let conflict_disk =
                     resolve_confined_path(&self.config.root_dir, conflict_copy_path)?;
 
@@ -4199,12 +4563,168 @@ impl DiskSyncClient {
                     UploadOutcome::CrashedMidUpload => return Ok(ActionOutcome::Crashed),
                 }
             }
+            SyncAction::DeferOfficeLocked { path, lock_file } => {
+                *office_lock_deferrals += 1;
+                office_deferred_paths.push(path.clone());
+                self.db.append_audit(
+                    "office_lock_deferred",
+                    Some(path),
+                    None,
+                    &format!("deferred sync while Office lock '{lock_file}' is active"),
+                )?;
+            }
+            SyncAction::CheckedOutByOther {
+                path,
+                item_id,
+                checked_out_by,
+                attempted_operation,
+            } => {
+                checked_out_deferred_paths.push(path.clone());
+                self.db.append_audit(
+                    "sharepoint_checkout_blocked",
+                    Some(path),
+                    item_id.as_deref(),
+                    &format!(
+                        "blocked {attempted_operation} because SharePoint item is checked out by '{checked_out_by}'"
+                    ),
+                )?;
+            }
+            SyncAction::RetentionLocked {
+                path,
+                item_id,
+                label_name,
+                attempted_operation,
+                reason,
+            } => {
+                retention_locked_paths.push(path.clone());
+                self.db.append_audit(
+                    "sharepoint_retention_locked",
+                    Some(path),
+                    item_id.as_deref(),
+                    &format!(
+                        "blocked {attempted_operation} due to SharePoint retention label '{label_name}': {reason}"
+                    ),
+                )?;
+            }
             SyncAction::RejectInvalidPath { path, reason } => {
                 self.db
                     .append_audit("reject_invalid_path", Some(path), None, reason)?;
             }
         }
         Ok(ActionOutcome::Completed)
+    }
+
+    fn try_semantic_merge_conflict(
+        &mut self,
+        target_path: &str,
+        local_source_path: &str,
+        remote_di: &DriveItem,
+        chunks_uploaded: &mut usize,
+        uploads_resumed: &mut usize,
+    ) -> Result<bool, CoreError> {
+        let Some(ref cas) = self.cas_store else {
+            return Ok(false);
+        };
+        let drive_id = self.db.active_drive_id().to_string();
+        let Some(base_key) = cas.lookup_ref(&drive_id, target_path)? else {
+            return Ok(false);
+        };
+        let Ok(base_bytes) = cas.get_bytes(&base_key) else {
+            return Ok(false);
+        };
+        let src_disk = resolve_confined_path(&self.config.root_dir, local_source_path)?;
+        let local_bytes = fs::read(&src_disk)?;
+        let remote_bytes = self
+            .graph
+            .download_item_bytes(&remote_di.id, remote_di.quick_xor_hash())?;
+
+        match three_way_semantic_merge(
+            target_path,
+            &base_bytes,
+            &local_bytes,
+            &remote_bytes,
+            &self.config.semantic_merge_options,
+        ) {
+            SemanticMergeOutcome::Merged {
+                merged_bytes,
+                format,
+                stats,
+            } => {
+                let dst_disk = resolve_confined_path(&self.config.root_dir, target_path)?;
+                if let Some(parent) = dst_disk.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let file_name = dst_disk
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "merged".to_string());
+                let tmp_path = dst_disk.with_file_name(format!(
+                    ".onedrive-rs-tmp-merge-{}-{file_name}",
+                    std::process::id()
+                ));
+                {
+                    let mut f = File::create(&tmp_path)?;
+                    f.write_all(&merged_bytes)?;
+                    f.sync_all()?;
+                }
+                preserve_permissions_before_rename(&dst_disk, &tmp_path, false)?;
+                fs::rename(&tmp_path, &dst_disk)?;
+
+                let uploaded = match self.upload_file_with_resume(
+                    target_path,
+                    remote_di.etag.as_deref(),
+                    None,
+                    chunks_uploaded,
+                    uploads_resumed,
+                )? {
+                    UploadOutcome::Completed { item, .. } => item,
+                    UploadOutcome::CrashedMidUpload => return Ok(false),
+                };
+
+                let now_ns = current_time_ns();
+                let tracked = self.drive_item_to_tracked(
+                    &uploaded,
+                    target_path,
+                    PlaceholderState::Hydrated,
+                    false,
+                    Some(now_ns),
+                );
+                self.db.upsert_item(&tracked)?;
+                self.record_cas_file(target_path, &dst_disk)?;
+                self.db.append_audit(
+                    "semantic_merge_resolved",
+                    Some(target_path),
+                    Some(&tracked.item_id),
+                    &format!(
+                        "auto-merged {} conflict cleanly (local_edits={} remote_edits={} converged={} qxh={})",
+                        format.as_str(),
+                        stats.local_edits_applied,
+                        stats.remote_edits_applied,
+                        stats.identical_edits_converged,
+                        stats.merged_quickxorhash
+                    ),
+                )?;
+                Ok(true)
+            }
+            SemanticMergeOutcome::Conflict {
+                format,
+                conflicts,
+                reason,
+            } => {
+                self.db.append_audit(
+                    "semantic_merge_conflict_fallback",
+                    Some(target_path),
+                    Some(&remote_di.id),
+                    &format!(
+                        "{} semantic merge detected {} true overlapping conflict(s) ({reason}); falling back to conflict copy",
+                        format.as_str(),
+                        conflicts.len()
+                    ),
+                )?;
+                Ok(false)
+            }
+            SemanticMergeOutcome::NotSupported { .. } => Ok(false),
+        }
     }
 
     fn record_cas_file(&self, rel_path: &str, local_path: &Path) -> Result<(), CoreError> {
@@ -4982,7 +5502,46 @@ fn tracked_to_drive_item(item: &TrackedItem) -> DriveItem {
             path: Some(parent_path),
         }),
         last_modified_date_time: None,
+        publication: None,
+        retention_label: None,
     }
+}
+
+fn scan_office_lock_files(root: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if meta.is_dir() {
+                if rel_str == ".onedrive-rs-cas" || rel_str.starts_with(".onedrive-rs-") {
+                    continue;
+                }
+                walk(root, &path, out);
+            } else if meta.is_file() && is_office_lock_or_temp_file(&rel_str) {
+                out.push(rel_str);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
 }
 
 fn find_remote_item_by_path<'a>(acc: &'a DeltaAccumulator, path: &str) -> Option<&'a DriveItem> {

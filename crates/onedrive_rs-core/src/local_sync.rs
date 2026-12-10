@@ -165,6 +165,10 @@ fn scan_recursive(
                     ctag: None,
                     mtime_secs,
                     is_executable: false,
+                    checked_out_by: None,
+                    retention_label: None,
+                    retention_locked: false,
+                    record_locked: false,
                 },
             );
             scan_recursive(root, &path, ignore_rules, sync_list, hash_buf, out, skipped)?;
@@ -184,6 +188,10 @@ fn scan_recursive(
                     ctag: None,
                     mtime_secs,
                     is_executable,
+                    checked_out_by: None,
+                    retention_label: None,
+                    retention_locked: false,
+                    record_locked: false,
                 },
             );
         }
@@ -227,6 +235,8 @@ pub fn sync_local_with_mock_remote(
         ignore_rules: effective_ignore,
         sync_list: effective_sync_list,
         validate_paths: config.validate_paths,
+        defer_office_locks: config.defer_office_locks,
+        current_user: config.current_user.clone(),
     };
 
     let (local_snap, _) = scan_directory_tree_with_report(
@@ -422,7 +432,10 @@ fn apply_action_on_disk(
                 fs::remove_file(&src)?;
             }
         }
-        SyncAction::RejectInvalidPath { .. } => {}
+        SyncAction::DeferOfficeLocked { .. }
+        | SyncAction::CheckedOutByOther { .. }
+        | SyncAction::RetentionLocked { .. }
+        | SyncAction::RejectInvalidPath { .. } => {}
     }
     Ok(())
 }

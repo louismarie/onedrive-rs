@@ -1,4 +1,11 @@
+use crate::conflict_merge::{
+    find_active_office_locks, is_office_lock_or_temp_file, OfficeLockMatch,
+};
 use crate::policy::{validate_paths, IgnoreRules, SyncList, ValidationReport};
+use crate::sharepoint::{
+    evaluate_checkout_guard, evaluate_retention_guard, CheckOutGuardDecision, GovernanceOperation,
+    RetentionGuardDecision,
+};
 use crate::unicode_norm::{canonical_unicode_key_cow, is_nfc, to_nfc_cow};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -80,6 +87,18 @@ pub struct SyncEntry {
     pub mtime_secs: Option<i64>,
     #[serde(default)]
     pub is_executable: bool,
+    /// Optional SharePoint Check-Out owner (user ID or display name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_out_by: Option<String>,
+    /// Optional SharePoint Retention / Hold label name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_label: Option<String>,
+    /// When `true`, SharePoint retention/hold policy blocks deleting or purging this item.
+    #[serde(default)]
+    pub retention_locked: bool,
+    /// When `true`, SharePoint immutable record lock blocks both deleting and overwriting this item.
+    #[serde(default)]
+    pub record_locked: bool,
 }
 
 impl SyncEntry {
@@ -97,6 +116,10 @@ impl SyncEntry {
             ctag: None,
             mtime_secs: None,
             is_executable: false,
+            checked_out_by: None,
+            retention_label: None,
+            retention_locked: false,
+            record_locked: false,
         }
     }
 
@@ -114,6 +137,10 @@ impl SyncEntry {
             ctag: None,
             mtime_secs: None,
             is_executable: false,
+            checked_out_by: None,
+            retention_label: None,
+            retention_locked: false,
+            record_locked: false,
         }
     }
 }
@@ -131,6 +158,13 @@ pub struct SyncConfig {
     pub sync_list: SyncList,
     #[serde(default = "default_true")]
     pub validate_paths: bool,
+    /// When `true`, detects Microsoft Office / LibreOffice lock files (`~$*.docx`, `~$*.xlsx`,
+    /// `~$*.pptx`, `.~lock.*#`, `*.tmp`) and defers uploading or conflicting their paired target documents.
+    #[serde(default)]
+    pub defer_office_locks: bool,
+    /// Optional authenticated user ID / email used to evaluate SharePoint Check-Out ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_user: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -144,6 +178,8 @@ impl Default for SyncConfig {
             ignore_rules: IgnoreRules::default(),
             sync_list: SyncList::default(),
             validate_paths: true,
+            defer_office_locks: false,
+            current_user: None,
         }
     }
 }
@@ -234,6 +270,31 @@ pub enum SyncAction {
         preserved_copy_path: String,
         hash: String,
         size: u64,
+    },
+    /// Defers syncing a document paired with an active local Office/LibreOffice lock file
+    /// (`~$*.docx`, `~$*.xlsx`, `~$*.pptx`, `.~lock.*#`) to avoid uploading partial writes
+    /// or creating spurious conflict copies.
+    DeferOfficeLocked {
+        path: String,
+        lock_file: String,
+    },
+    /// Blocks overwriting, renaming, or deleting a SharePoint file checked out by another user.
+    CheckedOutByOther {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+        checked_out_by: String,
+        attempted_operation: String,
+    },
+    /// Explicitly blocks deleting, purging, or overwriting an item protected by a SharePoint
+    /// Retention / Hold Label or immutable Record Lock instead of risking silent data loss.
+    RetentionLocked {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+        label_name: String,
+        attempted_operation: String,
+        reason: String,
     },
     RejectInvalidPath {
         path: String,
@@ -377,10 +438,22 @@ pub fn plan_three_way_sync(
     let mut ignored_set = BTreeSet::new();
 
     // Step 1: Ignore & selective-sync (`sync_list`) filtering (zero-clone borrowed views)
+    // Step 0 (optional): Detect active local Office/LibreOffice lock files BEFORE ignore filtering.
+    let active_office_locks: BTreeMap<String, OfficeLockMatch> = if config.defer_office_locks {
+        let raw_local_paths: BTreeSet<String> = local.keys().cloned().collect();
+        find_active_office_locks(&raw_local_paths)
+    } else {
+        BTreeMap::new()
+    };
+
     let mut local_filtered: BTreeMap<&str, &SyncEntry> = BTreeMap::new();
     for (p, e) in local {
         let is_dir = e.kind == EntryKind::Folder;
-        if config.ignore_rules.is_ignored(p, is_dir) || !config.sync_list.is_included(p, is_dir) {
+        let is_office_temp = config.defer_office_locks && !is_dir && is_office_lock_or_temp_file(p);
+        if is_office_temp
+            || config.ignore_rules.is_ignored(p, is_dir)
+            || !config.sync_list.is_included(p, is_dir)
+        {
             ignored_set.insert(p.clone());
         } else {
             local_filtered.insert(p.as_str(), e);
@@ -1194,8 +1267,51 @@ pub fn plan_three_way_sync(
         }
     }
 
+    // Step 4B: Enforce Office lock-file grace deferral & SharePoint Check-Out / Retention-Label guards.
+    let mut guarded_deferred: Vec<SyncAction> = Vec::new();
+    let mut deferred_office_paths: BTreeSet<String> = BTreeSet::new();
+    let guard_action = |action: SyncAction,
+                        deferred_out: &mut Vec<SyncAction>,
+                        seen_office: &mut BTreeSet<String>|
+     -> Option<SyncAction> {
+        let target_path = action_path(&action);
+        if let Some(lock_match) = active_office_locks.get(target_path) {
+            if seen_office.insert(target_path.to_string()) {
+                deferred_out.push(SyncAction::DeferOfficeLocked {
+                    path: target_path.to_string(),
+                    lock_file: lock_match.lock_path.clone(),
+                });
+            }
+            return None;
+        }
+        if let Some(blocked) = evaluate_sharepoint_action_guard(
+            &action,
+            &remote_filtered,
+            config.current_user.as_deref(),
+        ) {
+            deferred_out.push(blocked);
+            return None;
+        }
+        Some(action)
+    };
+
+    renames_moves = renames_moves
+        .into_iter()
+        .filter_map(|a| guard_action(a, &mut guarded_deferred, &mut deferred_office_paths))
+        .collect();
+    transfers_conflicts = transfers_conflicts
+        .into_iter()
+        .filter_map(|a| guard_action(a, &mut guarded_deferred, &mut deferred_office_paths))
+        .collect();
+    deletes = deletes
+        .into_iter()
+        .filter_map(|a| guard_action(a, &mut guarded_deferred, &mut deferred_office_paths))
+        .collect();
+
     // Step 5: Deterministic safe execution ordering
     reject_actions.sort();
+    guarded_deferred.sort();
+    guarded_deferred.dedup();
 
     dir_creates.sort_by(|a, b| {
         let pa = action_path(a);
@@ -1218,12 +1334,14 @@ pub fn plan_three_way_sync(
 
     let mut actions = Vec::with_capacity(
         reject_actions.len()
+            + guarded_deferred.len()
             + dir_creates.len()
             + renames_moves.len()
             + transfers_conflicts.len()
             + deletes.len(),
     );
     actions.extend(reject_actions);
+    actions.extend(guarded_deferred);
     actions.extend(dir_creates);
     actions.extend(renames_moves);
     actions.extend(transfers_conflicts);
@@ -1233,6 +1351,97 @@ pub fn plan_three_way_sync(
         actions,
         ignored: ignored_set.into_iter().collect(),
         validation,
+    }
+}
+
+fn evaluate_sharepoint_action_guard(
+    action: &SyncAction,
+    remote_filtered: &BTreeMap<&str, &SyncEntry>,
+    current_user: Option<&str>,
+) -> Option<SyncAction> {
+    match action {
+        SyncAction::DeleteRemote { path, item_id, .. } => {
+            let re = remote_filtered.get(path.as_str()).copied()?;
+            if let RetentionGuardDecision::RetentionLocked {
+                label_name, reason, ..
+            } = evaluate_retention_guard(
+                re.retention_label.as_deref(),
+                re.retention_locked,
+                re.record_locked,
+                GovernanceOperation::DeleteRemote,
+            ) {
+                return Some(SyncAction::RetentionLocked {
+                    path: path.clone(),
+                    item_id: item_id.clone().or_else(|| re.item_id.clone()),
+                    label_name,
+                    attempted_operation: GovernanceOperation::DeleteRemote.as_str().to_string(),
+                    reason,
+                });
+            }
+            if let CheckOutGuardDecision::BlockedByOtherUser { checked_out_by } =
+                evaluate_checkout_guard(re.checked_out_by.as_deref(), current_user)
+            {
+                return Some(SyncAction::CheckedOutByOther {
+                    path: path.clone(),
+                    item_id: item_id.clone().or_else(|| re.item_id.clone()),
+                    checked_out_by,
+                    attempted_operation: GovernanceOperation::DeleteRemote.as_str().to_string(),
+                });
+            }
+            None
+        }
+        SyncAction::Upload { path, .. }
+        | SyncAction::ResolveEditEditConflict { path, .. }
+        | SyncAction::ResolveEditDeleteConflict {
+            path,
+            surviving_side: ConflictSide::Local,
+            ..
+        } => {
+            let re = remote_filtered.get(path.as_str()).copied()?;
+            if let RetentionGuardDecision::RetentionLocked {
+                label_name, reason, ..
+            } = evaluate_retention_guard(
+                re.retention_label.as_deref(),
+                re.retention_locked,
+                re.record_locked,
+                GovernanceOperation::OverwriteContent,
+            ) {
+                return Some(SyncAction::RetentionLocked {
+                    path: path.clone(),
+                    item_id: re.item_id.clone(),
+                    label_name,
+                    attempted_operation: GovernanceOperation::OverwriteContent.as_str().to_string(),
+                    reason,
+                });
+            }
+            if let CheckOutGuardDecision::BlockedByOtherUser { checked_out_by } =
+                evaluate_checkout_guard(re.checked_out_by.as_deref(), current_user)
+            {
+                return Some(SyncAction::CheckedOutByOther {
+                    path: path.clone(),
+                    item_id: re.item_id.clone(),
+                    checked_out_by,
+                    attempted_operation: GovernanceOperation::OverwriteContent.as_str().to_string(),
+                });
+            }
+            None
+        }
+        SyncAction::RenameRemote { from, item_id, .. }
+        | SyncAction::MoveRemote { from, item_id, .. } => {
+            let re = remote_filtered.get(from.as_str()).copied()?;
+            if let CheckOutGuardDecision::BlockedByOtherUser { checked_out_by } =
+                evaluate_checkout_guard(re.checked_out_by.as_deref(), current_user)
+            {
+                return Some(SyncAction::CheckedOutByOther {
+                    path: from.clone(),
+                    item_id: item_id.clone().or_else(|| re.item_id.clone()),
+                    checked_out_by,
+                    attempted_operation: GovernanceOperation::RenameOrMove.as_str().to_string(),
+                });
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -1246,6 +1455,9 @@ fn action_path(action: &SyncAction) -> &str {
         | SyncAction::DeleteRemote { path, .. }
         | SyncAction::ResolveEditEditConflict { path, .. }
         | SyncAction::ResolveEditDeleteConflict { path, .. }
+        | SyncAction::DeferOfficeLocked { path, .. }
+        | SyncAction::CheckedOutByOther { path, .. }
+        | SyncAction::RetentionLocked { path, .. }
         | SyncAction::RejectInvalidPath { path, .. } => path,
         SyncAction::ResolveUnicodeCollision { source_path, .. } => source_path,
         SyncAction::RenameLocal { from, .. }

@@ -1,0 +1,7 @@
+{
+  "kind": "semantic_merge_markdown_conflict",
+  "base": "# Title\n\nOriginal paragraph.\n\nFooter.\n",
+  "local": "# Title\n\nLocal rewrite of paragraph.\n\nFooter.\n",
+  "remote": "# Title\n\nRemote rewrite of paragraph.\n\nFooter.\n",
+  "min_conflicts": 1
+}

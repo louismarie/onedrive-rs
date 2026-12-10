@@ -1,0 +1,24 @@
+{
+  "kind": "semantic_merge_json_conflict",
+  "base": {
+    "app": {
+      "theme": "light"
+    },
+    "keep_or_drop": "v1"
+  },
+  "local": {
+    "app": {
+      "theme": "dark"
+    }
+  },
+  "remote": {
+    "app": {
+      "theme": "solarized"
+    },
+    "keep_or_drop": "v2"
+  },
+  "expected_locations": [
+    "/app/theme",
+    "/keep_or_drop"
+  ]
+}

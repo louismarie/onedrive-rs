@@ -1,0 +1,50 @@
+{
+  "kind": "semantic_merge_json",
+  "path": "config/settings.json",
+  "base": {
+    "app": {
+      "theme": "light",
+      "retries": 3
+    },
+    "flags": {
+      "beta": false,
+      "shared": "v1"
+    },
+    "obsolete": true
+  },
+  "local": {
+    "app": {
+      "theme": "dark",
+      "retries": 3
+    },
+    "flags": {
+      "beta": false,
+      "shared": "v2",
+      "local_flag": 1
+    }
+  },
+  "remote": {
+    "app": {
+      "theme": "light",
+      "retries": 6
+    },
+    "flags": {
+      "beta": true,
+      "shared": "v2",
+      "remote_flag": "yes"
+    },
+    "obsolete": true
+  },
+  "expected_merged": {
+    "app": {
+      "retries": 6,
+      "theme": "dark"
+    },
+    "flags": {
+      "beta": true,
+      "local_flag": 1,
+      "remote_flag": "yes",
+      "shared": "v2"
+    }
+  }
+}

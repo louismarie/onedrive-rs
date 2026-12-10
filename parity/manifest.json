@@ -876,7 +876,7 @@
     {
       "id": "146_unicode_directory_collision_and_case_folding_combined",
       "category": "unicode-normalization",
-      "description": "Combined case-folding and NFC/NFD ancestor directory collision (Café/report.txt vs cafe\\u0301/notes.txt) preserves both files safely without silent loss",
+      "description": "Combined case-folding and NFC/NFD ancestor directory collision (Caf\u00e9/report.txt vs cafe\\u0301/notes.txt) preserves both files safely without silent loss",
       "fixture": "fixtures/146_unicode_directory_collision_and_case_folding_combined.json"
     },
     {
@@ -938,6 +938,186 @@
       "category": "governance",
       "description": "Combined Pass 8 invariant stress test verifying FastCDC shift-invariance, NFC/NFD collision preservation & zero ping-pong, and concurrent multi-account idempotence",
       "fixture": "fixtures/156_pass8_randomized_cdc_unicode_multi_account_invariants.json"
+    },
+    {
+      "id": "157_semantic_merge_json_non_overlapping_nested",
+      "category": "conflict-merge",
+      "description": "3-way structural JSON merge auto-resolves disjoint nested keys, additions, deletions, and identical convergent edits deterministically",
+      "fixture": "fixtures/157_semantic_merge_json_non_overlapping_nested.json"
+    },
+    {
+      "id": "158_semantic_merge_json_overlapping_conflict_reported",
+      "category": "conflict-merge",
+      "description": "True overlapping JSON value edit and delete-vs-modify conflicts report exact JSON pointer locations cleanly",
+      "fixture": "fixtures/158_semantic_merge_json_overlapping_conflict_reported.json"
+    },
+    {
+      "id": "159_semantic_merge_csv_primary_key_rfc4180_merge",
+      "category": "conflict-merge",
+      "description": "3-way CSV primary-key row and cell merge preserves RFC 4180 quoted commas, embedded newlines, escaped quotes, inserts, and deletes",
+      "fixture": "fixtures/159_semantic_merge_csv_primary_key_rfc4180_merge.json"
+    },
+    {
+      "id": "160_semantic_merge_csv_overlapping_cell_and_delete_conflict",
+      "category": "conflict-merge",
+      "description": "Overlapping CSV cell edit on same primary key+column and delete-vs-modify row conflict report exact PK and column locations",
+      "fixture": "fixtures/160_semantic_merge_csv_overlapping_cell_and_delete_conflict.json"
+    },
+    {
+      "id": "161_semantic_merge_markdown_lcs_non_overlapping",
+      "category": "conflict-merge",
+      "description": "Line-level LCS 3-way Markdown merge cleanly combines non-overlapping heading/section edits, insertions, and deletions",
+      "fixture": "fixtures/161_semantic_merge_markdown_lcs_non_overlapping.json"
+    },
+    {
+      "id": "162_semantic_merge_markdown_overlapping_conflict_reported",
+      "category": "conflict-merge",
+      "description": "Overlapping Markdown line edits on the same span cleanly report line-range conflict without silent overwrite",
+      "fixture": "fixtures/162_semantic_merge_markdown_overlapping_conflict_reported.json"
+    },
+    {
+      "id": "163_live_disk_sync_semantic_merge_zero_conflict_spam",
+      "category": "conflict-merge",
+      "description": "Live HTTP two-client real-disk sync auto-merges concurrent non-overlapping JSON, CSV, and Markdown edits with zero -conflict duplicates",
+      "fixture": "fixtures/163_live_disk_sync_semantic_merge_zero_conflict_spam.json"
+    },
+    {
+      "id": "164_live_disk_sync_semantic_conflict_fallback_preserves_copy",
+      "category": "conflict-merge",
+      "description": "Live HTTP two-client sync falls back cleanly to -<host>-conflict copy preservation on true overlapping JSON conflict",
+      "fixture": "fixtures/164_live_disk_sync_semantic_conflict_fallback_preserves_copy.json"
+    },
+    {
+      "id": "165_office_lock_file_deferral_word_excel_ppt_libreoffice",
+      "category": "conflict-merge",
+      "description": "Detects Microsoft Word (~$ truncated & exact), Excel, PowerPoint, LibreOffice (.~lock.*#), and *.tmp lock files and defers paired documents cleanly",
+      "fixture": "fixtures/165_office_lock_file_deferral_word_excel_ppt_libreoffice.json"
+    },
+    {
+      "id": "166_live_office_lock_grace_deferral_and_post_unlock_sync",
+      "category": "conflict-merge",
+      "description": "Live HTTP real-disk sync defers uploading/conflicting an Office document while ~$ lock is active and syncs cleanly after unlock",
+      "fixture": "fixtures/166_live_office_lock_grace_deferral_and_post_unlock_sync.json"
+    },
+    {
+      "id": "167_migrate_mirror_to_ondemand_fastcdc_cas_stubs",
+      "category": "migration",
+      "description": "Transactionally converts local mirror into dehydrated CloudOnly stubs backed by FastCDC CAS with zero remote deletions",
+      "fixture": "fixtures/167_migrate_mirror_to_ondemand_fastcdc_cas_stubs.json"
+    },
+    {
+      "id": "168_migrate_mirror_to_ondemand_pin_folders_preserved",
+      "category": "migration",
+      "description": "migrate-mode --to on-demand --pin preserves pinned folders and nested files as AlwaysKeep on disk while dehydrating unpinned trees",
+      "fixture": "fixtures/168_migrate_mirror_to_ondemand_pin_folders_preserved.json"
+    },
+    {
+      "id": "169_migrate_mirror_to_ondemand_max_cache_lru_eviction",
+      "category": "migration",
+      "description": "migrate-mode --to on-demand respects cache budget by evicting oldest clean files in strict deterministic LRU order",
+      "fixture": "fixtures/169_migrate_mirror_to_ondemand_max_cache_lru_eviction.json"
+    },
+    {
+      "id": "170_migrate_mirror_to_ondemand_dirty_files_never_evicted",
+      "category": "migration",
+      "description": "Zero-data-loss guarantee: locally dirty/unsynced files are never dehydrated during mirror->on-demand migration",
+      "fixture": "fixtures/170_migrate_mirror_to_ondemand_dirty_files_never_evicted.json"
+    },
+    {
+      "id": "171_migrate_ondemand_to_mirror_fastcdc_hash_verified",
+      "category": "migration",
+      "description": "migrate-mode --to mirror hydrates CloudOnly placeholders from FastCDC CAS (with Graph fallback) and verifies QuickXorHash + SHA-256",
+      "fixture": "fixtures/171_migrate_ondemand_to_mirror_fastcdc_hash_verified.json"
+    },
+    {
+      "id": "172_migrate_mirror_to_ondemand_crash_recovery_replay",
+      "category": "migration",
+      "description": "Crash mid-migration during mirror->on-demand replays only remaining SQLite WAL checkpointed files cleanly on restart",
+      "fixture": "fixtures/172_migrate_mirror_to_ondemand_crash_recovery_replay.json"
+    },
+    {
+      "id": "173_migrate_ondemand_to_mirror_crash_recovery_replay",
+      "category": "migration",
+      "description": "Crash mid-hydration during on-demand->mirror replays cleanly from SQLite WAL with exact byte restoration",
+      "fixture": "fixtures/173_migrate_ondemand_to_mirror_crash_recovery_replay.json"
+    },
+    {
+      "id": "174_migrate_roundtrip_mirror_ondemand_mirror_bit_exact",
+      "category": "migration",
+      "description": "Full mirror -> on-demand -> mirror roundtrip preserves bit-exact QuickXorHash, SHA-256, and Unix executable bits",
+      "fixture": "fixtures/174_migrate_roundtrip_mirror_ondemand_mirror_bit_exact.json"
+    },
+    {
+      "id": "175_migrate_ondemand_to_mirror_tampered_cas_rejected",
+      "category": "migration",
+      "description": "Corrupted FastCDC CAS chunk during on-demand->mirror hydration is rejected by dual-hash verification without writing corrupt bytes",
+      "fixture": "fixtures/175_migrate_ondemand_to_mirror_tampered_cas_rejected.json"
+    },
+    {
+      "id": "176_sharepoint_multi_library_org_binding_and_isolation",
+      "category": "sharepoint-governance",
+      "description": "SharePointOrgBinder binds multiple (siteId, driveId) libraries per org in SQLite WAL v7, rejecting overlapping roots",
+      "fixture": "fixtures/176_sharepoint_multi_library_org_binding_and_isolation.json"
+    },
+    {
+      "id": "177_sharepoint_checkout_blocks_other_user_overwrite",
+      "category": "sharepoint-governance",
+      "description": "Live HTTP sync blocks overwriting a SharePoint file checked out by another user with zero PUTs and local edit preservation",
+      "fixture": "fixtures/177_sharepoint_checkout_blocks_other_user_overwrite.json"
+    },
+    {
+      "id": "178_sharepoint_checkout_allows_same_user_upload_and_checkin",
+      "category": "sharepoint-governance",
+      "description": "SharePoint file checked out by current user uploads cleanly, and deferred edits converge immediately once another user checks in",
+      "fixture": "fixtures/178_sharepoint_checkout_allows_same_user_upload_and_checkin.json"
+    },
+    {
+      "id": "179_sharepoint_checkout_blocks_remote_delete_and_rename",
+      "category": "sharepoint-governance",
+      "description": "Local delete and rename of a SharePoint file checked out by another user are blocked cleanly with zero DELETE/PATCH sent",
+      "fixture": "fixtures/179_sharepoint_checkout_blocks_remote_delete_and_rename.json"
+    },
+    {
+      "id": "180_sharepoint_retention_label_blocks_delete_and_purge",
+      "category": "sharepoint-governance",
+      "description": "SharePoint Retention / Hold Label prevents remote deletion or purge and surfaces explicit RetentionLocked action with zero DELETEs",
+      "fixture": "fixtures/180_sharepoint_retention_label_blocks_delete_and_purge.json"
+    },
+    {
+      "id": "181_sharepoint_record_lock_blocks_overwrite_and_delete",
+      "category": "sharepoint-governance",
+      "description": "Immutable SharePoint Regulatory Record lock blocks overwriting and deleting while non-locked sibling files sync normally",
+      "fixture": "fixtures/181_sharepoint_record_lock_blocks_overwrite_and_delete.json"
+    },
+    {
+      "id": "182_sharepoint_server_403_retention_race_protection",
+      "category": "sharepoint-governance",
+      "description": "Mid-sync server HTTP 403 itemRetentionLocked race is caught cleanly and surfaced as RetentionLocked without data loss",
+      "fixture": "fixtures/182_sharepoint_server_403_retention_race_protection.json"
+    },
+    {
+      "id": "183_sharepoint_multi_library_mixed_governance_live",
+      "category": "sharepoint-governance",
+      "description": "Multi-library org sync combines Legal retention holds, Engineering check-out locks, and Finance semantic JSON auto-merge in one run",
+      "fixture": "fixtures/183_sharepoint_multi_library_mixed_governance_live.json"
+    },
+    {
+      "id": "184_sharepoint_sqlite_v6_to_v7_non_destructive_migration",
+      "category": "sharepoint-governance",
+      "description": "Opening a legacy v6 SQLite WAL sync DB upgrades cleanly to v7 (mode_migrations, sharepoint_libraries, sharepoint_governance)",
+      "fixture": "fixtures/184_sharepoint_sqlite_v6_to_v7_non_destructive_migration.json"
+    },
+    {
+      "id": "185_cli_migrate_mode_semantic_merge_sharepoint_e2e",
+      "category": "cli",
+      "description": "End-to-end CLI binary test exercising migrate-mode (--to on-demand / --to mirror / --pin), semantic-merge, sharepoint-bind, and sharepoint-governance",
+      "fixture": "fixtures/185_cli_migrate_mode_semantic_merge_sharepoint_e2e.json"
+    },
+    {
+      "id": "186_pass9_combined_enterprise_governance_invariants",
+      "category": "governance",
+      "description": "Combined Pass 9 stress & invariant suite verifying deterministic JSON/CSV/Markdown merges, Office lock deferral, and SharePoint Check-Out/Retention guards",
+      "fixture": "fixtures/186_pass9_combined_enterprise_governance_invariants.json"
     }
   ]
 }

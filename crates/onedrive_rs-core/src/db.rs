@@ -14,9 +14,10 @@ pub const STATE_DB_FILENAME: &str = ".onedrive-rs-state.db";
 /// Default drive identifier for personal OneDrive (`/me/drive`) in the multi-drive SQLite schema.
 pub const DEFAULT_DRIVE_ID: &str = "me";
 
-/// Current SQLite schema version (v6 adds dual-hash `item_digests` for end-to-end QuickXorHash +
-/// SHA-256 integrity scrubbing and persistent `scrub_repair_queue` for safe clean re-downloads).
-pub const DB_SCHEMA_VERSION: u32 = 6;
+/// Current SQLite schema version (v7 adds crash-safe `mode_migrations` & `mode_migration_items`
+/// for transactional Mirror <-> On-Demand migration replay, `sharepoint_libraries` for multi-library
+/// org bindings, and `sharepoint_governance` for SharePoint Check-Out locks & Retention/Hold labels).
+pub const DB_SCHEMA_VERSION: u32 = 7;
 
 /// Files On-Demand placeholder hydration state persisted per tracked item.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -149,6 +150,10 @@ impl TrackedItem {
             ctag: self.ctag.clone(),
             mtime_secs: self.mtime_ns.map(|ns| ns.div_euclid(1_000_000_000)),
             is_executable: self.is_executable,
+            checked_out_by: None,
+            retention_label: None,
+            retention_locked: false,
+            record_locked: false,
         }
     }
 }
@@ -241,6 +246,74 @@ pub struct CasRefRow {
     pub logical_path: String,
     pub quickxorhash: String,
     pub sha256_hex: String,
+    pub updated_at_ns: i64,
+}
+
+/// Persistent row tracking a transactional Mirror <-> Files-On-Demand storage mode migration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModeMigrationRecord {
+    pub migration_id: String,
+    pub drive_id: String,
+    pub from_mode: String,
+    pub to_mode: String,
+    pub state: String,
+    pub pin_paths_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cache_bytes: Option<u64>,
+    pub started_at_ns: i64,
+    pub updated_at_ns: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ns: Option<i64>,
+}
+
+/// Persistent per-item checkpoint inside a transactional Mirror <-> Files-On-Demand migration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModeMigrationItemRecord {
+    pub migration_id: String,
+    pub drive_id: String,
+    pub path: String,
+    pub item_id: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_qxh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    pub original_size: u64,
+    pub updated_at_ns: i64,
+}
+
+/// Persistent binding for a SharePoint document library (`org_id`, `site_id`, `drive_id`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SharePointLibraryRecord {
+    pub org_id: String,
+    pub site_id: String,
+    pub drive_id: String,
+    pub display_name: String,
+    pub local_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_user_id: Option<String>,
+    pub enforce_checkout_locks: bool,
+    pub enforce_retention_labels: bool,
+    pub bound_at_ns: i64,
+}
+
+/// Persistent SharePoint governance metadata (Check-Out lock & Retention/Hold label) per item.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SharePointGovernanceRecord {
+    pub drive_id: String,
+    pub item_id: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_out_by_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_out_by_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_label_name: Option<String>,
+    pub retention_delete_blocked: bool,
+    pub retention_content_update_blocked: bool,
+    pub is_record_locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_reason: Option<String>,
     pub updated_at_ns: i64,
 }
 
@@ -586,6 +659,68 @@ impl SyncDb {
                 detected_at_ns  INTEGER NOT NULL,
                 PRIMARY KEY (drive_id, path)
             );
+
+            CREATE TABLE IF NOT EXISTS mode_migrations (
+                migration_id    TEXT PRIMARY KEY,
+                drive_id        TEXT NOT NULL DEFAULT 'me',
+                from_mode       TEXT NOT NULL,
+                to_mode         TEXT NOT NULL,
+                state           TEXT NOT NULL,
+                pin_paths_json  TEXT NOT NULL DEFAULT '[]',
+                max_cache_bytes INTEGER,
+                started_at_ns   INTEGER NOT NULL,
+                updated_at_ns   INTEGER NOT NULL,
+                completed_at_ns INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_mode_migrations_drive_state
+                ON mode_migrations(drive_id, state);
+
+            CREATE TABLE IF NOT EXISTS mode_migration_items (
+                migration_id    TEXT NOT NULL,
+                drive_id        TEXT NOT NULL DEFAULT 'me',
+                path            TEXT NOT NULL,
+                item_id         TEXT NOT NULL,
+                status          TEXT NOT NULL,
+                expected_qxh    TEXT,
+                expected_sha256 TEXT,
+                original_size   INTEGER NOT NULL DEFAULT 0,
+                updated_at_ns   INTEGER NOT NULL,
+                PRIMARY KEY (migration_id, path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_mode_migration_items_status
+                ON mode_migration_items(migration_id, status);
+
+            CREATE TABLE IF NOT EXISTS sharepoint_libraries (
+                org_id                   TEXT NOT NULL,
+                site_id                  TEXT NOT NULL,
+                drive_id                 TEXT NOT NULL,
+                display_name             TEXT NOT NULL DEFAULT '',
+                local_root               TEXT NOT NULL,
+                current_user_id          TEXT,
+                enforce_checkout_locks   INTEGER NOT NULL DEFAULT 1,
+                enforce_retention_labels INTEGER NOT NULL DEFAULT 1,
+                bound_at_ns              INTEGER NOT NULL,
+                PRIMARY KEY (site_id, drive_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_sharepoint_libraries_org
+                ON sharepoint_libraries(org_id, site_id, drive_id);
+
+            CREATE TABLE IF NOT EXISTS sharepoint_governance (
+                drive_id                         TEXT NOT NULL DEFAULT 'me',
+                item_id                          TEXT NOT NULL,
+                path                             TEXT NOT NULL,
+                checked_out_by_id                TEXT,
+                checked_out_by_name              TEXT,
+                retention_label_name             TEXT,
+                retention_delete_blocked         INTEGER NOT NULL DEFAULT 0,
+                retention_content_update_blocked INTEGER NOT NULL DEFAULT 0,
+                is_record_locked                 INTEGER NOT NULL DEFAULT 0,
+                hold_reason                      TEXT,
+                updated_at_ns                    INTEGER NOT NULL,
+                PRIMARY KEY (drive_id, item_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_sharepoint_governance_drive_path
+                ON sharepoint_governance(drive_id, path);
             ",
         )?;
 
@@ -2543,6 +2678,454 @@ impl SyncDb {
         tx.commit()?;
         Ok(affected > 0)
     }
+
+    // -----------------------------------------------------------------------
+    // Pass 9 (v7): Crash-Safe Mode Migrations & SharePoint Governance
+    // -----------------------------------------------------------------------
+
+    /// Updates the `files_on_demand` flag for the active drive inside `drives`.
+    pub fn set_drive_files_on_demand(&mut self, files_on_demand: bool) -> Result<(), CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE drives SET files_on_demand = ?1 WHERE drive_id = ?2",
+            params![
+                if files_on_demand { 1_i64 } else { 0_i64 },
+                self.active_drive_id
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Starts a new transactional storage mode migration and checkpoints all initial items atomically.
+    pub fn begin_mode_migration(
+        &mut self,
+        record: &ModeMigrationRecord,
+        items: &[ModeMigrationItemRecord],
+    ) -> Result<(), CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO mode_migrations (
+                migration_id, drive_id, from_mode, to_mode, state, pin_paths_json,
+                max_cache_bytes, started_at_ns, updated_at_ns, completed_at_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                record.migration_id,
+                record.drive_id,
+                record.from_mode,
+                record.to_mode,
+                record.state,
+                record.pin_paths_json,
+                record.max_cache_bytes.map(u64_to_i64),
+                record.started_at_ns,
+                record.updated_at_ns,
+                record.completed_at_ns,
+            ],
+        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO mode_migration_items (
+                    migration_id, drive_id, path, item_id, status, expected_qxh,
+                    expected_sha256, original_size, updated_at_ns
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            for item in items {
+                stmt.execute(params![
+                    item.migration_id,
+                    item.drive_id,
+                    item.path,
+                    item.item_id,
+                    item.status,
+                    item.expected_qxh,
+                    item.expected_sha256,
+                    u64_to_i64(item.original_size),
+                    item.updated_at_ns,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns any incomplete (`state = 'in_progress'`) mode migration for the active drive.
+    pub fn get_in_progress_migration(&self) -> Result<Option<ModeMigrationRecord>, CoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT migration_id, drive_id, from_mode, to_mode, state, pin_paths_json,
+                        max_cache_bytes, started_at_ns, updated_at_ns, completed_at_ns
+                 FROM mode_migrations
+                 WHERE drive_id = ?1 AND state = 'in_progress'
+                 ORDER BY started_at_ns DESC
+                 LIMIT 1",
+                params![self.active_drive_id],
+                row_to_mode_migration,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists all checkpointed items for `migration_id` in deterministic path order.
+    pub fn list_migration_items(
+        &self,
+        migration_id: &str,
+    ) -> Result<Vec<ModeMigrationItemRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT migration_id, drive_id, path, item_id, status, expected_qxh,
+                    expected_sha256, original_size, updated_at_ns
+             FROM mode_migration_items
+             WHERE migration_id = ?1
+             ORDER BY path ASC",
+        )?;
+        let rows = stmt.query_map(params![migration_id], row_to_mode_migration_item)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically updates the status and optional verified digests of one migration item checkpoint.
+    pub fn update_migration_item_status(
+        &mut self,
+        migration_id: &str,
+        path: &str,
+        status: &str,
+        expected_qxh: Option<&str>,
+        expected_sha256: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let now = current_time_ns();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE mode_migration_items
+             SET status = ?1,
+                 expected_qxh = COALESCE(?2, expected_qxh),
+                 expected_sha256 = COALESCE(?3, expected_sha256),
+                 updated_at_ns = ?4
+             WHERE migration_id = ?5 AND path = ?6",
+            params![
+                status,
+                expected_qxh,
+                expected_sha256,
+                now,
+                migration_id,
+                path
+            ],
+        )?;
+        tx.execute(
+            "UPDATE mode_migrations SET updated_at_ns = ?1 WHERE migration_id = ?2",
+            params![now, migration_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Marks a mode migration as completed (or failed) atomically.
+    pub fn finish_mode_migration(
+        &mut self,
+        migration_id: &str,
+        state: &str,
+        files_on_demand: Option<bool>,
+    ) -> Result<(), CoreError> {
+        let now = current_time_ns();
+        let completed_at = if state == "completed" {
+            Some(now)
+        } else {
+            None
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE mode_migrations
+             SET state = ?1, updated_at_ns = ?2, completed_at_ns = ?3
+             WHERE migration_id = ?4",
+            params![state, now, completed_at, migration_id],
+        )?;
+        if let Some(fod) = files_on_demand {
+            tx.execute(
+                "UPDATE drives SET files_on_demand = ?1 WHERE drive_id = ?2",
+                params![if fod { 1_i64 } else { 0_i64 }, self.active_drive_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Persists or updates a SharePoint document library binding for an organization.
+    pub fn upsert_sharepoint_library(
+        &mut self,
+        lib: &SharePointLibraryRecord,
+    ) -> Result<(), CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO sharepoint_libraries (
+                org_id, site_id, drive_id, display_name, local_root, current_user_id,
+                enforce_checkout_locks, enforce_retention_labels, bound_at_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(site_id, drive_id) DO UPDATE SET
+                org_id = excluded.org_id,
+                display_name = excluded.display_name,
+                local_root = excluded.local_root,
+                current_user_id = excluded.current_user_id,
+                enforce_checkout_locks = excluded.enforce_checkout_locks,
+                enforce_retention_labels = excluded.enforce_retention_labels,
+                bound_at_ns = excluded.bound_at_ns",
+            params![
+                lib.org_id,
+                lib.site_id,
+                lib.drive_id,
+                lib.display_name,
+                lib.local_root,
+                lib.current_user_id,
+                if lib.enforce_checkout_locks {
+                    1_i64
+                } else {
+                    0_i64
+                },
+                if lib.enforce_retention_labels {
+                    1_i64
+                } else {
+                    0_i64
+                },
+                lib.bound_at_ns,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lists all bound SharePoint document libraries (optionally filtered by `org_id`) in deterministic order.
+    pub fn list_sharepoint_libraries(
+        &self,
+        org_id: Option<&str>,
+    ) -> Result<Vec<SharePointLibraryRecord>, CoreError> {
+        let mut out = Vec::new();
+        if let Some(org) = org_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT org_id, site_id, drive_id, display_name, local_root, current_user_id,
+                        enforce_checkout_locks, enforce_retention_labels, bound_at_ns
+                 FROM sharepoint_libraries
+                 WHERE org_id = ?1
+                 ORDER BY org_id ASC, site_id ASC, drive_id ASC",
+            )?;
+            let rows = stmt.query_map(params![org], row_to_sharepoint_library)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT org_id, site_id, drive_id, display_name, local_root, current_user_id,
+                        enforce_checkout_locks, enforce_retention_labels, bound_at_ns
+                 FROM sharepoint_libraries
+                 ORDER BY org_id ASC, site_id ASC, drive_id ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_sharepoint_library)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Removes a SharePoint document library binding by `(site_id, drive_id)`.
+    pub fn remove_sharepoint_library(
+        &mut self,
+        site_id: &str,
+        drive_id: &str,
+    ) -> Result<bool, CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let affected = tx.execute(
+            "DELETE FROM sharepoint_libraries WHERE site_id = ?1 AND drive_id = ?2",
+            params![site_id, drive_id],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Upserts SharePoint governance metadata (Check-Out lock & Retention/Hold label) for an item.
+    pub fn upsert_sharepoint_governance(
+        &mut self,
+        rec: &SharePointGovernanceRecord,
+    ) -> Result<(), CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM sharepoint_governance WHERE drive_id = ?1 AND path = ?2 AND item_id != ?3",
+            params![self.active_drive_id, rec.path, rec.item_id],
+        )?;
+        tx.execute(
+            "INSERT INTO sharepoint_governance (
+                drive_id, item_id, path, checked_out_by_id, checked_out_by_name,
+                retention_label_name, retention_delete_blocked, retention_content_update_blocked,
+                is_record_locked, hold_reason, updated_at_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(drive_id, item_id) DO UPDATE SET
+                path = excluded.path,
+                checked_out_by_id = excluded.checked_out_by_id,
+                checked_out_by_name = excluded.checked_out_by_name,
+                retention_label_name = excluded.retention_label_name,
+                retention_delete_blocked = excluded.retention_delete_blocked,
+                retention_content_update_blocked = excluded.retention_content_update_blocked,
+                is_record_locked = excluded.is_record_locked,
+                hold_reason = excluded.hold_reason,
+                updated_at_ns = excluded.updated_at_ns",
+            params![
+                self.active_drive_id,
+                rec.item_id,
+                rec.path,
+                rec.checked_out_by_id,
+                rec.checked_out_by_name,
+                rec.retention_label_name,
+                if rec.retention_delete_blocked {
+                    1_i64
+                } else {
+                    0_i64
+                },
+                if rec.retention_content_update_blocked {
+                    1_i64
+                } else {
+                    0_i64
+                },
+                if rec.is_record_locked { 1_i64 } else { 0_i64 },
+                rec.hold_reason,
+                rec.updated_at_ns,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes SharePoint governance metadata for an item (e.g., when checked in and unlabeled).
+    pub fn remove_sharepoint_governance(&mut self, item_id: &str) -> Result<bool, CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let affected = tx.execute(
+            "DELETE FROM sharepoint_governance WHERE drive_id = ?1 AND item_id = ?2",
+            params![self.active_drive_id, item_id],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Looks up SharePoint governance metadata for the active drive by relative path.
+    pub fn get_sharepoint_governance_by_path(
+        &self,
+        path: &str,
+    ) -> Result<Option<SharePointGovernanceRecord>, CoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT drive_id, item_id, path, checked_out_by_id, checked_out_by_name,
+                        retention_label_name, retention_delete_blocked,
+                        retention_content_update_blocked, is_record_locked, hold_reason, updated_at_ns
+                 FROM sharepoint_governance
+                 WHERE drive_id = ?1 AND path = ?2",
+                params![self.active_drive_id, path],
+                row_to_sharepoint_governance,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists all active SharePoint governance records for the active drive in deterministic path order.
+    pub fn list_sharepoint_governance(&self) -> Result<Vec<SharePointGovernanceRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT drive_id, item_id, path, checked_out_by_id, checked_out_by_name,
+                    retention_label_name, retention_delete_blocked,
+                    retention_content_update_blocked, is_record_locked, hold_reason, updated_at_ns
+             FROM sharepoint_governance
+             WHERE drive_id = ?1
+             ORDER BY path ASC",
+        )?;
+        let rows = stmt.query_map(params![self.active_drive_id], row_to_sharepoint_governance)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
+
+fn row_to_mode_migration(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModeMigrationRecord> {
+    let max_cache_raw: Option<i64> = row.get(6)?;
+    Ok(ModeMigrationRecord {
+        migration_id: row.get(0)?,
+        drive_id: row.get(1)?,
+        from_mode: row.get(2)?,
+        to_mode: row.get(3)?,
+        state: row.get(4)?,
+        pin_paths_json: row.get(5)?,
+        max_cache_bytes: max_cache_raw.map(i64_to_u64),
+        started_at_ns: row.get(7)?,
+        updated_at_ns: row.get(8)?,
+        completed_at_ns: row.get(9)?,
+    })
+}
+
+fn row_to_mode_migration_item(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<ModeMigrationItemRecord> {
+    Ok(ModeMigrationItemRecord {
+        migration_id: row.get(0)?,
+        drive_id: row.get(1)?,
+        path: row.get(2)?,
+        item_id: row.get(3)?,
+        status: row.get(4)?,
+        expected_qxh: row.get(5)?,
+        expected_sha256: row.get(6)?,
+        original_size: i64_to_u64(row.get(7)?),
+        updated_at_ns: row.get(8)?,
+    })
+}
+
+fn row_to_sharepoint_library(row: &rusqlite::Row<'_>) -> rusqlite::Result<SharePointLibraryRecord> {
+    let co_raw: i64 = row.get(6)?;
+    let ret_raw: i64 = row.get(7)?;
+    Ok(SharePointLibraryRecord {
+        org_id: row.get(0)?,
+        site_id: row.get(1)?,
+        drive_id: row.get(2)?,
+        display_name: row.get(3)?,
+        local_root: row.get(4)?,
+        current_user_id: row.get(5)?,
+        enforce_checkout_locks: co_raw != 0,
+        enforce_retention_labels: ret_raw != 0,
+        bound_at_ns: row.get(8)?,
+    })
+}
+
+fn row_to_sharepoint_governance(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<SharePointGovernanceRecord> {
+    let del_raw: i64 = row.get(6)?;
+    let upd_raw: i64 = row.get(7)?;
+    let rec_raw: i64 = row.get(8)?;
+    Ok(SharePointGovernanceRecord {
+        drive_id: row.get(0)?,
+        item_id: row.get(1)?,
+        path: row.get(2)?,
+        checked_out_by_id: row.get(3)?,
+        checked_out_by_name: row.get(4)?,
+        retention_label_name: row.get(5)?,
+        retention_delete_blocked: del_raw != 0,
+        retention_content_update_blocked: upd_raw != 0,
+        is_record_locked: rec_raw != 0,
+        hold_reason: row.get(9)?,
+        updated_at_ns: row.get(10)?,
+    })
 }
 
 fn row_to_item_digest(row: &rusqlite::Row<'_>) -> rusqlite::Result<ItemDigestRecord> {

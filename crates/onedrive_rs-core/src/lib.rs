@@ -8,6 +8,7 @@ pub mod accounts;
 pub mod auth;
 pub mod cas;
 pub mod cdc;
+pub mod conflict_merge;
 pub mod db;
 pub mod disk_sync;
 pub mod error;
@@ -15,11 +16,13 @@ pub mod graph;
 pub mod http_graph;
 pub mod journal;
 pub mod local_sync;
+pub mod migrate;
 pub mod observability;
 pub mod policy;
 pub mod quickxorhash;
 pub mod safety;
 pub mod security;
+pub mod sharepoint;
 pub mod simulator;
 pub mod sync_engine;
 pub mod transfer;
@@ -51,11 +54,20 @@ pub use cdc::{
     CDC_MANIFEST_VERSION, DEFAULT_CDC_AVG_SIZE, DEFAULT_CDC_MAX_SIZE, DEFAULT_CDC_MIN_SIZE,
     DEFAULT_CDC_NORMALIZATION_LEVEL, MIN_ALLOWED_CDC_CHUNK_SIZE,
 };
+pub use conflict_merge::{
+    classify_office_lock_file, detect_merge_format, find_active_office_locks,
+    is_office_lock_or_temp_file, merge_csv_3way, merge_json_3way, merge_text_3way,
+    office_lock_matches_target, parse_csv_rfc4180, serialize_csv_rfc4180, three_way_semantic_merge,
+    CsvTable, OfficeLockKind, OfficeLockMatch, SemanticConflictDetail, SemanticMergeFormat,
+    SemanticMergeOptions, SemanticMergeOutcome, SemanticMergeStats,
+    DEFAULT_MAX_SEMANTIC_MERGE_BYTES,
+};
 pub use db::{
     current_time_ns, AuditLogEntry, CasBlobRow, CasRefRow, ConflictRecord, DriveRecord,
-    LockedItemRecord, PendingDownload, PendingUpload, PlaceholderState, SharedMountRecord, SyncDb,
-    TrackedItem, VaultItemMeta, VfsInodeRow, VfsPendingOpRow, DB_SCHEMA_VERSION, DEFAULT_DRIVE_ID,
-    STATE_DB_FILENAME,
+    LockedItemRecord, ModeMigrationItemRecord, ModeMigrationRecord, PendingDownload, PendingUpload,
+    PlaceholderState, SharePointGovernanceRecord, SharePointLibraryRecord, SharedMountRecord,
+    SyncDb, TrackedItem, VaultItemMeta, VfsInodeRow, VfsPendingOpRow, DB_SCHEMA_VERSION,
+    DEFAULT_DRIVE_ID, STATE_DB_FILENAME,
 };
 pub use disk_sync::{
     ConflictResolutionReport, ConflictResolutionStrategy, DehydrationReport, DiskSyncClient,
@@ -66,9 +78,10 @@ pub use error::CoreError;
 pub use graph::{
     ByteRange, DeletedFacet, DeltaAccumulator, DeltaPage, DeltaPageStatus, DriveItem,
     DriveItemVersion, FileFacet, FolderFacet, HashesFacet, IdentityFacet, IdentitySetFacet,
-    ItemReference, PermissionFacet, RemoteItemFacet, SharedDriveItem, SharedFacet,
-    SharedPermission, SharedWithMeItem, TrashItem, UploadChunkResponse, UploadSession,
-    UploadSessionPlanner, UploadSessionState, DEFAULT_UPLOAD_CHUNK_SIZE, UPLOAD_CHUNK_ALIGNMENT,
+    ItemReference, PermissionFacet, PublicationFacet, RemoteItemFacet, RetentionLabelFacet,
+    RetentionLabelSettings, SharedDriveItem, SharedFacet, SharedPermission, SharedWithMeItem,
+    TrashItem, UploadChunkResponse, UploadSession, UploadSessionPlanner, UploadSessionState,
+    DEFAULT_UPLOAD_CHUNK_SIZE, UPLOAD_CHUNK_ALIGNMENT,
 };
 pub use http_graph::{
     compute_retry_delay, download_part_path, encode_graph_path_segments, percent_decode,
@@ -82,6 +95,9 @@ pub use journal::{
 pub use local_sync::{
     load_ignore_rules, load_sync_list, scan_directory_tree, scan_directory_tree_with_report,
     sync_local_with_mock_remote, LocalSyncReport, STATE_JOURNAL_FILENAME,
+};
+pub use migrate::{
+    path_matches_pin_rule, run_mode_migration, MigrationOptions, MigrationReport, SyncStorageMode,
 };
 pub use observability::{
     collect_status_report, render_prometheus_metrics, run_doctor, DoctorReport, DriveStatusSummary,
@@ -111,6 +127,12 @@ pub use security::{
     preserve_permissions_before_rename, resolve_confined_path, validate_confined_rel_path,
     validate_parent_reference_cycles, validate_remote_drive_item, LocalSpecialKind,
     SkippedLocalEntry, MAX_PARENT_CHAIN_DEPTH,
+};
+pub use sharepoint::{
+    evaluate_checkout_guard, evaluate_retention_guard, governance_from_drive_item,
+    CheckOutGuardDecision, GovernanceOperation, RetentionGuardDecision,
+    SharePointGovernanceSnapshot, SharePointLibraryBinding, SharePointOrgBinder,
+    SharePointOrgSyncReport,
 };
 pub use simulator::{MockClient, MockGraphServer, MockLocalEntry, SyncRunOutcome};
 pub use sync_engine::{

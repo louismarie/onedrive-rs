@@ -1,0 +1,7 @@
+{
+  "kind": "semantic_merge_markdown",
+  "base": "# Release Plan\n\n## Goals\n- Goal 1\n- Goal 2\n\n## Timeline\n- Q1: Alpha\n- Q2: Beta\n",
+  "local": "# Release Plan\n\n## Goals\n- Goal 1 (updated)\n- Goal 2\n- Goal 3 (local)\n\n## Timeline\n- Q1: Alpha\n- Q2: Beta\n",
+  "remote": "# Release Plan\n\n## Goals\n- Goal 1\n- Goal 2\n\n## Timeline\n- Q1: Alpha (done)\n- Q2: GA\n",
+  "expected_merged": "# Release Plan\n\n## Goals\n- Goal 1 (updated)\n- Goal 2\n- Goal 3 (local)\n\n## Timeline\n- Q1: Alpha (done)\n- Q2: GA\n"
+}

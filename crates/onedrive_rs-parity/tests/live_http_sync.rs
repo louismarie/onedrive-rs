@@ -963,6 +963,8 @@ fn live_malicious_graph_delta_payload_rejected_before_touching_disk() {
                 path: Some("/drive/root:".into()),
             }),
             last_modified_date_time: None,
+            publication: None,
+            retention_label: None,
         }],
     });
 

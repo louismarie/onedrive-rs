@@ -1,0 +1,11 @@
+{
+  "kind": "semantic_merge_csv_conflict",
+  "primary_key": "id",
+  "base": "id,owner,status\n1,alice,open\n2,bob,open\n",
+  "local": "id,owner,status\n1,alice,closed\n",
+  "remote": "id,owner,status\n1,alice,blocked\n2,charlie,open\n",
+  "expected_locations": [
+    "row[id=1].status",
+    "row[id=2]"
+  ]
+}

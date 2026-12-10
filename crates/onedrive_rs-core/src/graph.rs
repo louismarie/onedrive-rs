@@ -66,6 +66,125 @@ pub struct DriveItem {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_modified_date_time: Option<String>,
+    /// SharePoint `publication` facet (`level: "checkout"` + `checkedOutBy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<PublicationFacet>,
+    /// Optional SharePoint / Purview `retentionLabel` governance facet.
+    #[serde(
+        rename = "retentionLabel",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub retention_label: Option<RetentionLabelFacet>,
+}
+
+/// Microsoft Graph `publicationFacet` indicating SharePoint Check-Out state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct PublicationFacet {
+    /// `"published"`, `"draft"`, or `"checkout"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(rename = "versionId", default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    #[serde(
+        rename = "checkedOutBy",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub checked_out_by: Option<IdentitySetFacet>,
+}
+
+/// SharePoint / Microsoft Purview retention label policy settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct RetentionLabelSettings {
+    /// When `true`, item is an immutable record (neither deletion nor content overwrite allowed).
+    #[serde(rename = "isRecordLocked", default)]
+    pub is_record_locked: bool,
+    /// Explicit deletion policy (`Some(false)` blocks deletion; `None` defaults to blocked under a label).
+    #[serde(
+        rename = "isDeleteAllowed",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub is_delete_allowed: Option<bool>,
+    /// Explicit content-update policy (`Some(false)` blocks overwriting content).
+    #[serde(
+        rename = "isContentUpdateAllowed",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub is_content_update_allowed: Option<bool>,
+    /// Retention behavior (`"doNotDelete"`, `"retainAsRecord"`, `"retainAsRegulatoryRecord"`, etc.).
+    #[serde(
+        rename = "behaviorDuringRetentionPeriod",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub behavior_during_retention_period: Option<String>,
+}
+
+/// Microsoft Graph `itemRetentionLabel` facet attached to SharePoint items under retention/hold.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct RetentionLabelFacet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(
+        rename = "labelAppliedDateTime",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub label_applied_date_time: Option<String>,
+    #[serde(
+        rename = "retentionSettings",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub retention_settings: Option<RetentionLabelSettings>,
+}
+
+impl RetentionLabelFacet {
+    /// Returns `true` if deleting/purging this item is forbidden by retention/hold policy.
+    #[must_use]
+    pub fn blocks_delete(&self) -> bool {
+        let Some(ref settings) = self.retention_settings else {
+            // Fail-safe: any named retention label without explicit `isDeleteAllowed: true` blocks delete.
+            return self.name.as_deref().is_some_and(|n| !n.trim().is_empty());
+        };
+        if settings.is_record_locked {
+            return true;
+        }
+        if let Some(allowed) = settings.is_delete_allowed {
+            return !allowed;
+        }
+        if let Some(ref behavior) = settings.behavior_during_retention_period {
+            let b = behavior.to_ascii_lowercase();
+            if b.contains("donotdelete") || b.contains("record") || b.contains("hold") {
+                return true;
+            }
+        }
+        self.name.as_deref().is_some_and(|n| !n.trim().is_empty())
+    }
+
+    /// Returns `true` if overwriting this item's content is forbidden (immutable record lock).
+    #[must_use]
+    pub fn blocks_content_update(&self) -> bool {
+        let Some(ref settings) = self.retention_settings else {
+            return false;
+        };
+        if settings.is_record_locked {
+            return true;
+        }
+        if settings.is_content_update_allowed == Some(false) {
+            return true;
+        }
+        if let Some(ref behavior) = settings.behavior_during_retention_period {
+            let b = behavior.to_ascii_lowercase();
+            if b.contains("record") {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Microsoft Graph `file` facet containing MIME type and content hashes.
@@ -406,6 +525,67 @@ impl DriveItem {
         // Keep returning None for root, deleted, empty, or unsafe paths.
         None
     }
+
+    /// Returns the SharePoint check-out user identifier (preferring `id`, falling back to `displayName`)
+    /// if the item is currently checked out (`publication.level == "checkout"` or `checkedOutBy` populated).
+    #[must_use]
+    pub fn checked_out_by_identity(&self) -> Option<(Option<&str>, Option<&str>)> {
+        let pub_facet = self.publication.as_ref()?;
+        let is_checkout_level = pub_facet
+            .level
+            .as_deref()
+            .is_some_and(|lvl| lvl.eq_ignore_ascii_case("checkout"));
+        if let Some(user) = pub_facet
+            .checked_out_by
+            .as_ref()
+            .and_then(|s| s.user.as_ref())
+        {
+            let id = user.id.as_deref().filter(|s| !s.trim().is_empty());
+            let name = user
+                .display_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty());
+            if id.is_some() || name.is_some() {
+                return Some((id, name));
+            }
+        }
+        if is_checkout_level {
+            return Some((None, Some("unknown")));
+        }
+        None
+    }
+
+    /// Returns the canonical check-out owner string (ID or display name) when checked out.
+    #[must_use]
+    pub fn checked_out_by(&self) -> Option<&str> {
+        let (id, name) = self.checked_out_by_identity()?;
+        id.or(name)
+    }
+
+    /// Returns the retention label name if a retention/hold label is attached.
+    #[must_use]
+    pub fn retention_label_name(&self) -> Option<&str> {
+        self.retention_label
+            .as_ref()
+            .and_then(|r| r.name.as_deref())
+            .filter(|n| !n.trim().is_empty())
+    }
+
+    /// Returns `true` if a SharePoint retention/hold label blocks deleting this item.
+    #[must_use]
+    pub fn is_retention_delete_blocked(&self) -> bool {
+        self.retention_label
+            .as_ref()
+            .is_some_and(RetentionLabelFacet::blocks_delete)
+    }
+
+    /// Returns `true` if a SharePoint regulatory/record lock blocks overwriting content.
+    #[must_use]
+    pub fn is_record_locked(&self) -> bool {
+        self.retention_label
+            .as_ref()
+            .is_some_and(RetentionLabelFacet::blocks_content_update)
+    }
 }
 
 /// Microsoft Graph `driveItemVersion` resource returned by `GET /items/{id}/versions`.
@@ -590,6 +770,10 @@ impl DeltaAccumulator {
                 ctag: item.ctag.clone(),
                 mtime_secs: None,
                 is_executable: false,
+                checked_out_by: item.checked_out_by().map(String::from),
+                retention_label: item.retention_label_name().map(String::from),
+                retention_locked: item.is_retention_delete_blocked(),
+                record_locked: item.is_record_locked(),
             };
             snap.insert(path, entry);
         }
@@ -623,6 +807,10 @@ impl DeltaAccumulator {
                 ctag: item.ctag.clone(),
                 mtime_secs: None,
                 is_executable: false,
+                checked_out_by: item.checked_out_by().map(String::from),
+                retention_label: item.retention_label_name().map(String::from),
+                retention_locked: item.is_retention_delete_blocked(),
+                record_locked: item.is_record_locked(),
             };
             snap.insert(path, entry);
         }

@@ -1,0 +1,31 @@
+{
+  "kind": "semantic_merge_csv",
+  "primary_key": "id",
+  "base": "id,name,notes,status\n1,\"Acme, Inc\",\"Line1\nLine2\",open\n2,\"O\"\"Brien\",ok,pending\n3,Legacy,old,retired\n",
+  "local": "id,name,notes,status\n1,\"Acme, Inc\",\"Line1\nLine2\",closed\n2,\"O\"\"Brien\",local-note,pending\n4,\"New, Local\",hello,active\n",
+  "remote": "id,name,notes,status\n1,\"Acme, Inc\",\"Updated\nMultiline\",open\n2,\"O\"\"Brien\",ok,approved\n3,Legacy,old,retired\n5,NewRemote,\"val, \"\"quoted\"\"\",ready\n",
+  "expected_row_count": 4,
+  "expected_cells": {
+    "1": {
+      "name": "Acme, Inc",
+      "notes": "Updated\nMultiline",
+      "status": "closed"
+    },
+    "2": {
+      "name": "O\"Brien",
+      "notes": "local-note",
+      "status": "approved"
+    },
+    "4": {
+      "name": "New, Local",
+      "status": "active"
+    },
+    "5": {
+      "notes": "val, \"quoted\"",
+      "status": "ready"
+    }
+  },
+  "expected_deleted_keys": [
+    "3"
+  ]
+}

@@ -557,6 +557,7 @@ impl IgnoreRules {
                     || seg == ".onedrive-rs-state.db-wal"
                     || seg == ".onedrive-rs-state.db-shm"
                     || seg == ".onedrive-rs-state.db-journal"
+                    || seg == ".onedrive-rs-cas"
                     || seg.starts_with(".onedrive-rs-tmp-")
                     || seg == ".onedriveignore"
                     || seg == "sync_list"
@@ -567,7 +568,9 @@ impl IgnoreRules {
             if self.ignore_ds_store && seg == ".DS_Store" {
                 return true;
             }
-            if self.ignore_office_locks && seg.starts_with("~$") {
+            if self.ignore_office_locks
+                && (seg.starts_with("~$") || (seg.starts_with(".~lock.") && seg.ends_with('#')))
+            {
                 return true;
             }
             if self.ignore_desktop_ini && seg.eq_ignore_ascii_case("desktop.ini") {

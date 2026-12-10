@@ -502,6 +502,8 @@ fn server_item_to_drive_item(item: &ServerItem) -> DriveItem {
             path: Some(parent_path),
         }),
         last_modified_date_time: Some("2026-01-01T00:00:00Z".into()),
+        publication: None,
+        retention_label: None,
     }
 }
 
@@ -652,6 +654,10 @@ impl MockClient {
                     ctag: None,
                     mtime_secs: None,
                     is_executable: false,
+                    checked_out_by: None,
+                    retention_label: None,
+                    retention_locked: false,
+                    record_locked: false,
                 },
                 EntryKind::Folder => SyncEntry {
                     path: path.clone(),
@@ -668,6 +674,10 @@ impl MockClient {
                     ctag: None,
                     mtime_secs: None,
                     is_executable: false,
+                    checked_out_by: None,
+                    retention_label: None,
+                    retention_locked: false,
+                    record_locked: false,
                 },
             };
             snap.insert(path.clone(), sync_entry);
@@ -905,8 +915,11 @@ impl MockClient {
                 self.journal
                     .commit_step(seq, vec![(preserved_copy_path.clone(), entry)]);
             }
-            SyncAction::RejectInvalidPath { .. } => {
-                // Intentionally never uploads or deletes invalid local paths.
+            SyncAction::DeferOfficeLocked { .. }
+            | SyncAction::CheckedOutByOther { .. }
+            | SyncAction::RetentionLocked { .. }
+            | SyncAction::RejectInvalidPath { .. } => {
+                // Intentionally never uploads or deletes deferred/governed/invalid local paths.
                 self.journal.commit_step(seq, Vec::new());
             }
         }
@@ -932,6 +945,10 @@ impl MockClient {
             ctag: remote.and_then(|r| r.ctag.clone()),
             mtime_secs: None,
             is_executable: false,
+            checked_out_by: None,
+            retention_label: None,
+            retention_locked: false,
+            record_locked: false,
         })
     }
 
@@ -978,6 +995,10 @@ impl MockClient {
                 .or_else(|| prev.ctag.clone()),
             mtime_secs: prev.mtime_secs,
             is_executable: prev.is_executable,
+            checked_out_by: None,
+            retention_label: None,
+            retention_locked: false,
+            record_locked: false,
         })
     }
 
@@ -1009,6 +1030,10 @@ impl MockClient {
                             ctag: re.ctag.clone(),
                             mtime_secs: None,
                             is_executable: le.is_executable,
+                            checked_out_by: None,
+                            retention_label: None,
+                            retention_locked: false,
+                            record_locked: false,
                         },
                     );
                 }

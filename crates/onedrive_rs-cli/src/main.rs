@@ -4,12 +4,14 @@ use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
     collect_all_accounts_status, collect_status_report, load_chunked_manifest, load_ignore_rules,
     quickxorhash_file, reconstruct_to_file, redact_secrets, render_prometheus_metrics, run_doctor,
-    run_watch_loop, store_chunked_file, sync_local_with_mock_remote, validate_directory_tree,
-    AccountsConfig, BandwidthSchedule, ConflictResolutionStrategy, ContentAddressedStore,
-    CredentialStore, DiskSyncClient, DiskSyncConfig, DriveTarget, FastCdcConfig, HttpGraphClient,
-    HttpGraphConfig, IgnoreRules, MassDeletePolicy, MetricsHttpServer, MultiAccountOrchestrator,
-    ScrubOptions, SyncAction, SyncAllOptions, SyncConfig, SyncDb, SyncList, SyncRunOptions,
-    VaultKey, VaultKeyRing, WatchConfig, WatchShutdownToken, DEFAULT_CDC_AVG_SIZE,
+    run_watch_loop, store_chunked_file, sync_local_with_mock_remote, three_way_semantic_merge,
+    validate_directory_tree, AccountsConfig, BandwidthSchedule, ConflictResolutionStrategy,
+    ContentAddressedStore, CredentialStore, DiskSyncClient, DiskSyncConfig, DriveTarget,
+    FastCdcConfig, HttpGraphClient, HttpGraphConfig, IgnoreRules, MassDeletePolicy,
+    MetricsHttpServer, MigrationOptions, MultiAccountOrchestrator, ScrubOptions,
+    SemanticMergeFormat, SemanticMergeOptions, SemanticMergeOutcome, SharePointLibraryBinding,
+    SharePointOrgBinder, SyncAction, SyncAllOptions, SyncConfig, SyncDb, SyncList, SyncRunOptions,
+    SyncStorageMode, VaultKey, VaultKeyRing, WatchConfig, WatchShutdownToken, DEFAULT_CDC_AVG_SIZE,
     DEFAULT_CDC_MAX_SIZE, DEFAULT_CDC_MIN_SIZE, DEFAULT_CDC_NORMALIZATION_LEVEL, DEFAULT_DRIVE_ID,
     DEFAULT_GRAPH_BASE_URL, DEFAULT_MASS_DELETE_MIN_FILES, DEFAULT_MAX_CONCURRENT_TRANSFERS,
     STATE_DB_FILENAME,
@@ -137,6 +139,18 @@ enum Command {
         /// Optional shared Content-Addressed Block Deduplication Store directory
         #[arg(long)]
         cas_dir: Option<PathBuf>,
+
+        /// Enable 3-way semantic auto-merging for non-overlapping JSON/CSV/Markdown edits
+        #[arg(long)]
+        semantic_merge: bool,
+
+        /// Detect Office/LibreOffice lock files (`~$*.docx`, `.~lock.*#`, `*.tmp`) and defer paired documents
+        #[arg(long)]
+        defer_office_locks: bool,
+
+        /// Optional authenticated user ID / email for SharePoint Check-Out ownership checks
+        #[arg(long)]
+        current_user: Option<String>,
 
         /// Host label used for deterministic conflict copy filenames
         #[arg(long, default_value = "local")]
@@ -746,6 +760,150 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+
+    /// Transactionally migrate a local OneDrive sync root between full Mirror and FastCDC CAS-backed Files On-Demand
+    MigrateMode {
+        /// Target storage mode: `on-demand` or `mirror`
+        #[arg(long)]
+        to: String,
+
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Optional Content-Addressed Store directory (defaults to `<local>/.onedrive-rs-cas`)
+        #[arg(long)]
+        cas_dir: Option<PathBuf>,
+
+        /// File or folder path to keep always-available (`AlwaysKeep`) during `--to on-demand` (repeatable)
+        #[arg(long = "pin")]
+        pin_paths: Vec<String>,
+
+        /// Optional maximum local hydrated cache budget in MiB for LRU eviction during `--to on-demand`
+        #[arg(long)]
+        max_cache_mb: Option<u64>,
+
+        /// Optional exact maximum local hydrated cache budget in bytes (overrides `--max-cache-mb`)
+        #[arg(long)]
+        max_cache_bytes: Option<u64>,
+
+        /// Microsoft Graph API base URL (used as fallback when hydrating uncached placeholders to mirror)
+        #[arg(long, default_value = DEFAULT_GRAPH_BASE_URL)]
+        graph_url: String,
+
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Optional path to a 0600 OAuth2 credential JSON file
+        #[arg(long)]
+        credentials: Option<PathBuf>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Output structured JSON migration report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Perform a 3-way semantic conflict auto-merge on JSON, RFC 4180 CSV, or Markdown/text files
+    SemanticMerge {
+        /// Path to the common-ancestor base file
+        #[arg(long)]
+        base: PathBuf,
+
+        /// Path to the locally modified file
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Path to the remotely modified file
+        #[arg(long)]
+        remote: PathBuf,
+
+        /// Optional output file path to write the merged bytes when cleanly auto-merged
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// Optional logical relative path used to infer format (defaults to `--local` filename)
+        #[arg(long)]
+        path: Option<String>,
+
+        /// Optional explicit format override (`json`, `csv`, `markdown`, `plain_text`)
+        #[arg(long)]
+        format: Option<String>,
+
+        /// Optional CSV primary-key header column name (defaults to first column)
+        #[arg(long)]
+        csv_key: Option<String>,
+
+        /// Output structured JSON merge report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Bind a SharePoint document library (`siteId`/`driveId`) under an organization in SQLite WAL v7
+    SharepointBind {
+        /// Organization identifier (e.g. `contoso`)
+        #[arg(long)]
+        org: String,
+
+        /// SharePoint site ID
+        #[arg(long)]
+        site_id: String,
+
+        /// SharePoint document library drive ID
+        #[arg(long)]
+        drive_id: String,
+
+        /// Local sync root directory for this library
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Human-readable display name for this library
+        #[arg(long, default_value = "Documents")]
+        name: String,
+
+        /// Optional authenticated user ID / email for SharePoint Check-Out ownership checks
+        #[arg(long)]
+        user: Option<String>,
+
+        /// Path to the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: PathBuf,
+
+        /// Output structured JSON binding record
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect bound SharePoint libraries, active Check-Out locks, and Retention/Hold Labels
+    SharepointGovernance {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Target drive ID (defaults to `me`)
+        #[arg(long, default_value = DEFAULT_DRIVE_ID)]
+        drive_id: String,
+
+        /// Output structured JSON governance snapshot
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1142,6 +1300,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             vault_key,
             vault_folder,
             cas_dir,
+            semantic_merge,
+            defer_office_locks,
+            current_user,
             host,
             dry_run,
             json,
@@ -1155,6 +1316,8 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let cfg = SyncConfig {
                     host_name: host,
                     sync_list: explicit_sync_list,
+                    defer_office_locks,
+                    current_user,
                     ..SyncConfig::default()
                 };
                 let report = sync_local_with_mock_remote(&local, &remote_dir, &cfg, dry_run)?;
@@ -1192,6 +1355,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 cfg.files_on_demand = files_on_demand;
                 cfg.sync_config.sync_list = explicit_sync_list;
                 cfg.cas_dir = cas_dir;
+                cfg.semantic_merge = semantic_merge;
+                cfg.defer_office_locks = defer_office_locks;
+                cfg.current_user_id = current_user;
                 apply_credentials(&mut cfg, token, credentials)?;
                 apply_vault(&mut cfg, vault_key, vault_folder)?;
                 if let Some(db_path) = db {
@@ -2193,9 +2359,193 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 Ok(ExitCode::from(1))
             }
         }
+        Some(Command::MigrateMode {
+            to,
+            local,
+            cas_dir,
+            pin_paths,
+            max_cache_mb,
+            max_cache_bytes,
+            graph_url,
+            token,
+            credentials,
+            db,
+            drive_id,
+            site_id,
+            json,
+        }) => {
+            let target_mode = SyncStorageMode::parse(&to)?;
+            let mut cfg = DiskSyncConfig::new(&local, "local", graph_url);
+            cfg.graph_config.drive_target = build_drive_target(site_id, drive_id)?;
+            cfg.cas_dir = cas_dir;
+            apply_credentials(&mut cfg, token, credentials)?;
+            if let Some(db_path) = db {
+                cfg.db_path = db_path;
+            }
+            let mut client = DiskSyncClient::open(cfg)?;
+            let mut opts = MigrationOptions::new(target_mode);
+            opts.pin_paths = pin_paths;
+            opts.max_cache_mb = max_cache_mb;
+            opts.max_cache_bytes = max_cache_bytes;
+            let report = client.migrate_mode(&opts)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "[MIGRATE-MODE] {} -> {} resumed={} dehydrated={} hydrated={} (cas={}, remote={}) pinned={} dirty_skipped={} verified={} reclaimed={}B restored={}B",
+                    report.from_mode.as_str(),
+                    report.to_mode.as_str(),
+                    report.resumed_from_crash,
+                    report.files_dehydrated,
+                    report.files_hydrated,
+                    report.files_hydrated_from_cas,
+                    report.files_hydrated_from_remote,
+                    report.files_pinned,
+                    report.files_skipped_dirty,
+                    report.hashes_verified,
+                    report.bytes_reclaimed_on_disk,
+                    report.bytes_restored_to_disk
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::SemanticMerge {
+            base,
+            local,
+            remote,
+            output,
+            path,
+            format,
+            csv_key,
+            json,
+        }) => {
+            let base_bytes = fs::read(&base)?;
+            let local_bytes = fs::read(&local)?;
+            let remote_bytes = fs::read(&remote)?;
+            let logical = path.unwrap_or_else(|| {
+                local
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file.txt".to_string())
+            });
+            let format_override = match format {
+                Some(ref raw) => Some(
+                    SemanticMergeFormat::parse(raw)
+                        .ok_or_else(|| format!("unknown semantic merge format '{raw}'"))?,
+                ),
+                None => None,
+            };
+            let opts = SemanticMergeOptions {
+                format_override,
+                csv_primary_key: csv_key,
+                ..SemanticMergeOptions::default()
+            };
+            let outcome =
+                three_way_semantic_merge(&logical, &base_bytes, &local_bytes, &remote_bytes, &opts);
+            if let SemanticMergeOutcome::Merged {
+                ref merged_bytes, ..
+            } = outcome
+            {
+                if let Some(ref out_path) = output {
+                    if let Some(parent) = out_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
+                    }
+                    fs::write(out_path, merged_bytes)?;
+                }
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                match &outcome {
+                    SemanticMergeOutcome::Merged { format, stats, .. } => {
+                        println!(
+                            "[MERGED:{}] local_edits={} remote_edits={} converged={} bytes={} qxh={}",
+                            format.as_str(),
+                            stats.local_edits_applied,
+                            stats.remote_edits_applied,
+                            stats.identical_edits_converged,
+                            stats.merged_bytes_len,
+                            stats.merged_quickxorhash
+                        );
+                    }
+                    SemanticMergeOutcome::Conflict {
+                        format,
+                        conflicts,
+                        reason,
+                    } => {
+                        println!(
+                            "[CONFLICT:{}] {} ({} conflict(s))",
+                            format.as_str(),
+                            reason,
+                            conflicts.len()
+                        );
+                    }
+                    SemanticMergeOutcome::NotSupported { reason } => {
+                        println!("[NOT-SUPPORTED] {reason}");
+                    }
+                }
+            }
+            if outcome.is_merged() {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
+        Some(Command::SharepointBind {
+            org,
+            site_id,
+            drive_id,
+            local,
+            name,
+            user,
+            db,
+            json,
+        }) => {
+            let binder = SharePointOrgBinder::new(&db);
+            let mut binding = SharePointLibraryBinding::new(org, site_id, drive_id, name, local);
+            binding.current_user_id = user;
+            binder.bind_library(&binding)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&binding)?);
+            } else {
+                println!(
+                    "[SHAREPOINT-BOUND] org='{}' site='{}' drive='{}' root='{}'",
+                    binding.org_id,
+                    binding.site_id,
+                    binding.drive_id,
+                    binding.local_root.display()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::SharepointGovernance {
+            local,
+            db,
+            drive_id,
+            json,
+        }) => {
+            let db_path = resolve_db_path(&local, db);
+            let binder = SharePointOrgBinder::new(&db_path);
+            let snap = binder.governance_snapshot(&drive_id)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "[SHAREPOINT-GOVERNANCE] drive='{}' bound_libraries={} checked_out={} retention_locked={} record_locked={}",
+                    snap.drive_id,
+                    snap.bound_libraries.len(),
+                    snap.checked_out_count,
+                    snap.retention_locked_count,
+                    snap.record_locked_count
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         None => {
             println!(
-                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync`, `hydrate`, `dehydrate`, `pin`, `unpin`, `watch`, `conflicts`, `resolve`, `status`, `doctor`, `metrics`, `cas-stats`, `cas-gc`, `shared`, `locked`, `trash`, `versions`, `scrub` (use `--help` for details).",
+                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync`, `sync-all`, `migrate-mode`, `semantic-merge`, `sharepoint-bind`, `sharepoint-governance`, `hydrate`, `dehydrate`, `pin`, `unpin`, `watch`, `conflicts`, `resolve`, `status`, `doctor`, `metrics`, `cas-stats`, `cas-gc`, `cdc-store`, `cdc-reconstruct`, `shared`, `locked`, `trash`, `versions`, `scrub` (use `--help` for details).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(ExitCode::SUCCESS)
@@ -2245,6 +2595,26 @@ fn format_action(action: &SyncAction) -> String {
             preserved_copy_path,
             ..
         } => format!("preserve-unicode-collision {source_path} -> {preserved_copy_path}"),
+        SyncAction::DeferOfficeLocked { path, lock_file } => {
+            format!("defer-office-locked {path} (active lock '{lock_file}')")
+        }
+        SyncAction::CheckedOutByOther {
+            path,
+            checked_out_by,
+            attempted_operation,
+            ..
+        } => format!(
+            "checked-out-by-other {path} (blocked {attempted_operation}; checked out by '{checked_out_by}')"
+        ),
+        SyncAction::RetentionLocked {
+            path,
+            label_name,
+            attempted_operation,
+            reason,
+            ..
+        } => format!(
+            "retention-locked {path} (blocked {attempted_operation}; label '{label_name}': {reason})"
+        ),
         SyncAction::RejectInvalidPath { path, reason } => {
             format!("reject-invalid-path {path}: {reason}")
         }

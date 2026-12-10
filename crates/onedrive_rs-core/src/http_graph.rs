@@ -5,8 +5,8 @@ use crate::auth::{
 use crate::db::DEFAULT_DRIVE_ID;
 use crate::graph::{
     ByteRange, DeltaAccumulator, DeltaPage, DeltaPageStatus, DriveItem, DriveItemVersion,
-    SharedDriveItem, SharedWithMeItem, TrashItem, UploadChunkResponse, UploadSession,
-    DEFAULT_UPLOAD_CHUNK_SIZE, UPLOAD_CHUNK_ALIGNMENT,
+    RetentionLabelFacet, SharedDriveItem, SharedWithMeItem, TrashItem, UploadChunkResponse,
+    UploadSession, DEFAULT_UPLOAD_CHUNK_SIZE, UPLOAD_CHUNK_ALIGNMENT,
 };
 use crate::quickxorhash::{quickxorhash_file, QuickXorHash};
 use crate::security::preserve_permissions_before_rename;
@@ -171,6 +171,9 @@ pub struct HttpGraphConfig {
     /// Bounded concurrent transfer worker pool size for multi-file sync.
     #[serde(default = "default_max_concurrent_transfers")]
     pub max_concurrent_transfers: usize,
+    /// Optional authenticated user ID / email sent on SharePoint governance requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_user_id: Option<String>,
 }
 
 impl fmt::Debug for HttpGraphConfig {
@@ -198,6 +201,7 @@ impl fmt::Debug for HttpGraphConfig {
             .field("max_download_bps", &self.max_download_bps)
             .field("bandwidth_schedule", &self.bandwidth_schedule)
             .field("max_concurrent_transfers", &self.max_concurrent_transfers)
+            .field("current_user_id", &self.current_user_id)
             .finish()
     }
 }
@@ -221,6 +225,7 @@ impl Default for HttpGraphConfig {
             max_download_bps: None,
             bandwidth_schedule: None,
             max_concurrent_transfers: DEFAULT_MAX_CONCURRENT_TRANSFERS,
+            current_user_id: None,
         }
     }
 }
@@ -1404,10 +1409,71 @@ impl HttpGraphClient {
         }
     }
 
+    /// Checks out a SharePoint item (`POST {drive}/items/{id}/checkout`) for exclusive editing.
+    pub fn checkout_item(&self, item_id: &str) -> Result<(), CoreError> {
+        let encoded_id = percent_encode_segment(item_id);
+        let url = format!("{}/items/{encoded_id}/checkout", self.drive_base_url());
+        let _ = self.execute_with_retry(item_id, |token| {
+            self.auth_request("POST", &url, token)
+                .set("Content-Type", "application/json")
+                .send_string("{}")
+                .map_err(Box::new)
+        })?;
+        Ok(())
+    }
+
+    /// Checks in a previously checked-out SharePoint item (`POST {drive}/items/{id}/checkin`).
+    pub fn checkin_item(&self, item_id: &str, comment: Option<&str>) -> Result<(), CoreError> {
+        let encoded_id = percent_encode_segment(item_id);
+        let url = format!("{}/items/{encoded_id}/checkin", self.drive_base_url());
+        let body = serde_json::json!({
+            "comment": comment.unwrap_or(""),
+        })
+        .to_string();
+        let _ = self.execute_with_retry(item_id, |token| {
+            self.auth_request("POST", &url, token)
+                .set("Content-Type", "application/json")
+                .send_string(&body)
+                .map_err(Box::new)
+        })?;
+        Ok(())
+    }
+
+    /// Fetches the active SharePoint / Purview retention label (`GET {drive}/items/{id}/retentionLabel`).
+    pub fn get_retention_label(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<RetentionLabelFacet>, CoreError> {
+        let encoded_id = percent_encode_segment(item_id);
+        let url = format!(
+            "{}/items/{encoded_id}/retentionLabel",
+            self.drive_base_url()
+        );
+        match self.execute_with_retry(item_id, |token| {
+            self.auth_request("GET", &url, token)
+                .call()
+                .map_err(Box::new)
+        }) {
+            Ok(resp) => {
+                let text = resp.into_string().map_err(CoreError::Io)?;
+                if text.trim().is_empty() {
+                    return Ok(None);
+                }
+                let parsed: RetentionLabelFacet = serde_json::from_str(&text)?;
+                Ok(Some(parsed))
+            }
+            Err(CoreError::GraphApi { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn auth_request(&self, method: &str, url: &str, access_token: Option<&str>) -> ureq::Request {
         let mut req = self.agent.request(method, url);
         if let Some(tok) = access_token {
             req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        if let Some(ref user) = self.config.current_user_id {
+            req = req.set("X-OneDrive-User", user);
         }
         req
     }
@@ -1498,7 +1564,22 @@ impl HttpGraphClient {
                                 message,
                             });
                         }
+                        if status == 403 && is_graph_retention_locked(&raw_message) {
+                            let (label_name, reason) =
+                                extract_retention_error_details(&raw_message);
+                            return Err(CoreError::RetentionLocked {
+                                path: redact_secrets(resource_label),
+                                label_name,
+                                reason: self.redact(&reason),
+                            });
+                        }
                         if status == 423 {
+                            if let Some(owner) = extract_checkout_owner(&raw_message) {
+                                return Err(CoreError::CheckedOutByOther {
+                                    path: redact_secrets(resource_label),
+                                    checked_out_by: self.redact(&owner),
+                                });
+                            }
                             return Err(CoreError::ItemLocked {
                                 path: redact_secrets(resource_label),
                                 retry_after_secs: retry_after_hdr,
@@ -1627,6 +1708,75 @@ fn is_graph_resync_required(body: &str) -> bool {
         .and_then(|e| e.get("code"))
         .and_then(serde_json::Value::as_str)
         .is_some_and(|code| code.eq_ignore_ascii_case("resyncRequired"))
+}
+
+fn is_graph_retention_locked(body: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return body.to_ascii_lowercase().contains("retention");
+    };
+    let code = val
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let inner = val
+        .get("error")
+        .and_then(|e| e.get("innerError"))
+        .and_then(|ie| ie.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    code.eq_ignore_ascii_case("itemRetentionLocked")
+        || inner.eq_ignore_ascii_case("itemRetentionLocked")
+        || inner.eq_ignore_ascii_case("retentionLabelLocked")
+}
+
+fn extract_retention_error_details(body: &str) -> (String, String) {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+        let label = val
+            .get("error")
+            .and_then(|e| e.get("innerError"))
+            .and_then(|ie| ie.get("retentionLabel"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Retention-Hold")
+            .to_string();
+        let msg = val
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("item protected by SharePoint retention/hold label")
+            .to_string();
+        return (label, msg);
+    }
+    (
+        "Retention-Hold".to_string(),
+        "item protected by SharePoint retention/hold label".to_string(),
+    )
+}
+
+fn extract_checkout_owner(body: &str) -> Option<String> {
+    let val = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let code = val
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let inner = val
+        .get("error")
+        .and_then(|e| e.get("innerError"))
+        .and_then(|ie| ie.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if !code.eq_ignore_ascii_case("itemCheckedOut") && !inner.eq_ignore_ascii_case("itemCheckedOut")
+    {
+        return None;
+    }
+    let owner = val
+        .get("error")
+        .and_then(|e| e.get("innerError"))
+        .and_then(|ie| ie.get("checkedOutBy"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("another user");
+    Some(owner.to_string())
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {

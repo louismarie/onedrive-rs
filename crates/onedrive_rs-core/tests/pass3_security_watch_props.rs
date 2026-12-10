@@ -52,6 +52,8 @@ fn make_drive_item(
             path: parent_path.map(String::from),
         }),
         last_modified_date_time: None,
+        publication: None,
+        retention_label: None,
     }
 }
 

@@ -1,8 +1,8 @@
 use onedrive_rs_core::{
     hex_encode, make_restored_copy_path, normalize_rel_path, percent_decode, quickxorhash_base64,
     sha256, DeletedFacet, DeltaPage, DriveItem, DriveItemVersion, FileFacet, FolderFacet,
-    HashesFacet, IdentityFacet, IdentitySetFacet, ItemReference, TrashItem, UploadSession,
-    UPLOAD_CHUNK_ALIGNMENT,
+    HashesFacet, IdentityFacet, IdentitySetFacet, ItemReference, PublicationFacet,
+    RetentionLabelFacet, RetentionLabelSettings, TrashItem, UploadSession, UPLOAD_CHUNK_ALIGNMENT,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -38,6 +38,8 @@ struct StoredItem {
     deleted_at: Option<String>,
     versions: Vec<StoredVersion>,
     last_changed_seq: u64,
+    checked_out_by: Option<(String, String)>,
+    retention_label: Option<RetentionLabelFacet>,
 }
 
 impl StoredItem {
@@ -70,8 +72,24 @@ impl StoredItem {
                     path: Some(parent_path),
                 }),
                 last_modified_date_time: None,
+                publication: None,
+                retention_label: None,
             };
         }
+
+        let publication = self
+            .checked_out_by
+            .as_ref()
+            .map(|(uid, uname)| PublicationFacet {
+                level: Some("checkout".to_string()),
+                version_id: self.versions.last().map(|v| v.id.clone()),
+                checked_out_by: Some(IdentitySetFacet {
+                    user: Some(IdentityFacet {
+                        id: Some(uid.clone()),
+                        display_name: Some(uname.clone()),
+                    }),
+                }),
+            });
 
         DriveItem {
             id: self.id.clone(),
@@ -103,6 +121,8 @@ impl StoredItem {
                 path: Some(parent_path),
             }),
             last_modified_date_time: Some("2026-01-01T00:00:00Z".to_string()),
+            publication,
+            retention_label: self.retention_label.clone(),
         }
     }
 }
@@ -268,6 +288,8 @@ impl DriveStore {
                     deleted_at: None,
                     versions: Vec::new(),
                     last_changed_seq: seq,
+                    checked_out_by: None,
+                    retention_label: None,
                 };
                 self.path_index.insert(folded, id.clone());
                 self.items_by_id.insert(id, item);
@@ -379,6 +401,8 @@ impl DriveStore {
                 last_modified_date_time: ts,
             }],
             last_changed_seq: seq,
+            checked_out_by: None,
+            retention_label: None,
         };
         let drive_item = item.to_drive_item();
         self.path_index.insert(folded, id.clone());
@@ -423,6 +447,8 @@ impl DriveStore {
             deleted_at: None,
             versions: Vec::new(),
             last_changed_seq: seq,
+            checked_out_by: None,
+            retention_label: None,
         };
         let drive_item = item.to_drive_item();
         self.path_index.insert(folded, id.clone());
@@ -500,6 +526,8 @@ impl DriveStore {
                 deleted: None,
                 parent_reference: None,
                 last_modified_date_time: None,
+                publication: None,
+                retention_label: None,
             });
             let mut active: Vec<&StoredItem> = self
                 .items_by_id
@@ -933,6 +961,8 @@ struct MockServerState {
     unauthorized_401_count: u64,
     trash_restore_count: u64,
     version_restore_count: u64,
+    retention_blocked_count: u64,
+    checkout_blocked_count: u64,
 }
 
 impl MockServerState {
@@ -961,6 +991,8 @@ impl MockServerState {
             unauthorized_401_count: 0,
             trash_restore_count: 0,
             version_restore_count: 0,
+            retention_blocked_count: 0,
+            checkout_blocked_count: 0,
         }
     }
 
@@ -1654,6 +1686,141 @@ impl LiveMockGraphServer {
             .map(|st| st.version_restore_count)
             .unwrap_or(0)
     }
+
+    /// Checks out a file on SharePoint (`publication.level = "checkout"` + `checkedOutBy`).
+    pub fn check_out_item_in_drive(
+        &self,
+        drive_id: &str,
+        rel_path: &str,
+        user_id: &str,
+        display_name: &str,
+    ) -> bool {
+        if let Ok(mut st) = self.state.lock() {
+            if let Ok(drv) = st.drive_mut(drive_id) {
+                let folded = normalize_rel_path(rel_path).to_lowercase();
+                if let Some(id) = drv.path_index.get(&folded).cloned() {
+                    let seq = drv.next_change_seq();
+                    if let Some(item) = drv.items_by_id.get_mut(&id) {
+                        item.checked_out_by = Some((user_id.to_string(), display_name.to_string()));
+                        item.last_changed_seq = seq;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Checks in a previously checked-out file on SharePoint.
+    pub fn check_in_item_in_drive(&self, drive_id: &str, rel_path: &str) -> bool {
+        if let Ok(mut st) = self.state.lock() {
+            if let Ok(drv) = st.drive_mut(drive_id) {
+                let folded = normalize_rel_path(rel_path).to_lowercase();
+                if let Some(id) = drv.path_index.get(&folded).cloned() {
+                    let seq = drv.next_change_seq();
+                    if let Some(item) = drv.items_by_id.get_mut(&id) {
+                        item.checked_out_by = None;
+                        item.last_changed_seq = seq;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Applies a SharePoint / Purview retention or hold label to an item in `drive_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_retention_label_in_drive(
+        &self,
+        drive_id: &str,
+        rel_path: &str,
+        label_name: &str,
+        is_record_locked: bool,
+        is_delete_allowed: Option<bool>,
+        is_content_update_allowed: Option<bool>,
+        behavior: Option<&str>,
+    ) -> bool {
+        if let Ok(mut st) = self.state.lock() {
+            if let Ok(drv) = st.drive_mut(drive_id) {
+                let folded = normalize_rel_path(rel_path).to_lowercase();
+                if let Some(id) = drv.path_index.get(&folded).cloned() {
+                    let seq = drv.next_change_seq();
+                    if let Some(item) = drv.items_by_id.get_mut(&id) {
+                        item.retention_label = Some(RetentionLabelFacet {
+                            name: Some(label_name.to_string()),
+                            label_applied_date_time: Some("2026-01-01T00:00:00Z".to_string()),
+                            retention_settings: Some(RetentionLabelSettings {
+                                is_record_locked,
+                                is_delete_allowed,
+                                is_content_update_allowed,
+                                behavior_during_retention_period: behavior.map(String::from),
+                            }),
+                        });
+                        item.last_changed_seq = seq;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Removes a SharePoint retention label from an item in `drive_id`.
+    pub fn remove_retention_label_in_drive(&self, drive_id: &str, rel_path: &str) -> bool {
+        if let Ok(mut st) = self.state.lock() {
+            if let Ok(drv) = st.drive_mut(drive_id) {
+                let folded = normalize_rel_path(rel_path).to_lowercase();
+                if let Some(id) = drv.path_index.get(&folded).cloned() {
+                    let seq = drv.next_change_seq();
+                    if let Some(item) = drv.items_by_id.get_mut(&id) {
+                        item.retention_label = None;
+                        item.last_changed_seq = seq;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Total `DELETE` HTTP requests received on a specific `drive_id`.
+    #[must_use]
+    pub fn delete_request_count_in_drive(&self, drive_id: &str) -> u64 {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.drives.get(drive_id).map(|d| d.delete_request_count))
+            .unwrap_or(0)
+    }
+
+    /// All `PUT` upload paths received on a specific `drive_id`.
+    #[must_use]
+    pub fn put_request_paths_in_drive(&self, drive_id: &str) -> Vec<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.drives.get(drive_id).map(|d| d.put_request_paths.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Total HTTP 403 `itemRetentionLocked` rejections served by the mock server.
+    #[must_use]
+    pub fn retention_blocked_count(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|st| st.retention_blocked_count)
+            .unwrap_or(0)
+    }
+
+    /// Total HTTP 423 `itemCheckedOut` rejections served by the mock server.
+    #[must_use]
+    pub fn checkout_blocked_count(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|st| st.checkout_blocked_count)
+            .unwrap_or(0)
+    }
 }
 
 impl Drop for LiveMockGraphServer {
@@ -2141,6 +2308,12 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
             };
             return match req.method.as_str() {
                 "PUT" => {
+                    let caller_user = req.headers.get("x-onedrive-user").map(String::as_str);
+                    if let Some(resp) =
+                        check_governance_by_path(&mut st, &drive_id, &rel_path, caller_user, false)
+                    {
+                        return resp;
+                    }
                     if let Some(ra) = st
                         .drives
                         .get(&drive_id)
@@ -2186,6 +2359,12 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
             let Ok(rel_path) = percent_decode(enc_rel) else {
                 return HttpResponse::error(400, "invalid percent-encoding in path");
             };
+            let caller_user = req.headers.get("x-onedrive-user").map(String::as_str);
+            if let Some(resp) =
+                check_governance_by_path(&mut st, &drive_id, &rel_path, caller_user, false)
+            {
+                return resp;
+            }
             if let Some(ra) = st
                 .drives
                 .get(&drive_id)
@@ -2260,6 +2439,97 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
 
     // 3d. Item-id addressed operations: {prefix}/items/{id}...
     if let Some(after_items) = sub_path.strip_prefix("/items/") {
+        // POST {prefix}/items/{id}/checkout
+        if let Some(enc_id) = after_items.strip_suffix("/checkout") {
+            if req.method != "POST" {
+                return HttpResponse::error(405, "expected POST for /items/{id}/checkout");
+            }
+            let Ok(item_id) = percent_decode(enc_id) else {
+                return HttpResponse::error(400, "invalid item_id encoding");
+            };
+            let caller = req
+                .headers
+                .get("x-onedrive-user")
+                .cloned()
+                .unwrap_or_else(|| "unknown-user".to_string());
+            return match st.drive_mut(&drive_id) {
+                Ok(drv) => {
+                    let seq = drv.next_change_seq();
+                    if let Some(item) = drv.items_by_id.get_mut(&item_id).filter(|i| !i.deleted) {
+                        if let Some((ref owner_id, _)) = item.checked_out_by {
+                            if !owner_id.eq_ignore_ascii_case(&caller) {
+                                let owner = owner_id.clone();
+                                st.checkout_blocked_count += 1;
+                                return checkout_blocked_response(&item_id, &owner);
+                            }
+                        }
+                        item.checked_out_by = Some((caller.clone(), caller));
+                        item.last_changed_seq = seq;
+                        HttpResponse::empty(204)
+                    } else {
+                        HttpResponse::error(404, format!("item '{item_id}' not found"))
+                    }
+                }
+                Err((code, msg)) => HttpResponse::error(code, msg),
+            };
+        }
+
+        // POST {prefix}/items/{id}/checkin
+        if let Some(enc_id) = after_items.strip_suffix("/checkin") {
+            if req.method != "POST" {
+                return HttpResponse::error(405, "expected POST for /items/{id}/checkin");
+            }
+            let Ok(item_id) = percent_decode(enc_id) else {
+                return HttpResponse::error(400, "invalid item_id encoding");
+            };
+            let caller = req.headers.get("x-onedrive-user").map(String::as_str);
+            return match st.drive_mut(&drive_id) {
+                Ok(drv) => {
+                    let seq = drv.next_change_seq();
+                    if let Some(item) = drv.items_by_id.get_mut(&item_id).filter(|i| !i.deleted) {
+                        if let Some((ref owner_id, _)) = item.checked_out_by {
+                            if caller.is_some_and(|c| !owner_id.eq_ignore_ascii_case(c)) {
+                                let owner = owner_id.clone();
+                                st.checkout_blocked_count += 1;
+                                return checkout_blocked_response(&item_id, &owner);
+                            }
+                        }
+                        item.checked_out_by = None;
+                        item.last_changed_seq = seq;
+                        HttpResponse::empty(204)
+                    } else {
+                        HttpResponse::error(404, format!("item '{item_id}' not found"))
+                    }
+                }
+                Err((code, msg)) => HttpResponse::error(code, msg),
+            };
+        }
+
+        // GET {prefix}/items/{id}/retentionLabel
+        if let Some(enc_id) = after_items.strip_suffix("/retentionLabel") {
+            if req.method != "GET" {
+                return HttpResponse::error(405, "expected GET for /items/{id}/retentionLabel");
+            }
+            let Ok(item_id) = percent_decode(enc_id) else {
+                return HttpResponse::error(400, "invalid item_id encoding");
+            };
+            return match st
+                .drive_ref(&drive_id)
+                .ok()
+                .and_then(|d| d.items_by_id.get(&item_id))
+                .filter(|i| !i.deleted)
+            {
+                Some(item) => match &item.retention_label {
+                    Some(lbl) => match serde_json::to_value(lbl) {
+                        Ok(v) => HttpResponse::json(200, &v),
+                        Err(e) => HttpResponse::error(500, e.to_string()),
+                    },
+                    None => HttpResponse::error(404, "no retention label on item"),
+                },
+                None => HttpResponse::error(404, format!("item '{item_id}' not found")),
+            };
+        }
+
         // POST {prefix}/items/{id}/restore (Recycle Bin recovery)
         if let Some(enc_id) = after_items.strip_suffix("/restore") {
             if req.method != "POST" {
@@ -2512,6 +2782,12 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
                 None => HttpResponse::error(404, format!("item '{item_id}' not found")),
             },
             "PATCH" => {
+                let caller_user = req.headers.get("x-onedrive-user").map(String::as_str);
+                if let Some(resp) =
+                    check_governance_by_id(&mut st, &drive_id, &item_id, caller_user, false, false)
+                {
+                    return resp;
+                }
                 if let Some((path, ra)) = st
                     .drives
                     .get(&drive_id)
@@ -2536,6 +2812,12 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
                 }
             }
             "DELETE" => {
+                let caller_user = req.headers.get("x-onedrive-user").map(String::as_str);
+                if let Some(resp) =
+                    check_governance_by_id(&mut st, &drive_id, &item_id, caller_user, true, false)
+                {
+                    return resp;
+                }
                 if let Some((path, ra)) = st
                     .drives
                     .get(&drive_id)
@@ -2564,6 +2846,102 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
         404,
         format!("unhandled mock Graph route: {} {}", req.method, req.target),
     )
+}
+
+fn checkout_blocked_response(target: &str, owner: &str) -> HttpResponse {
+    HttpResponse::json(
+        423,
+        &json!({
+            "error": {
+                "code": "itemCheckedOut",
+                "message": format!("Item '{target}' is checked out by '{owner}'"),
+                "innerError": {
+                    "code": "itemCheckedOut",
+                    "checkedOutBy": owner
+                }
+            }
+        }),
+    )
+}
+
+fn retention_locked_response(target: &str, label_name: &str, reason: &str) -> HttpResponse {
+    HttpResponse::json(
+        403,
+        &json!({
+            "error": {
+                "code": "itemRetentionLocked",
+                "message": format!("Compliance retention label '{label_name}' on '{target}': {reason}"),
+                "innerError": {
+                    "code": "itemRetentionLocked",
+                    "retentionLabel": label_name
+                }
+            }
+        }),
+    )
+}
+
+fn check_governance_by_path(
+    st: &mut MockServerState,
+    drive_id: &str,
+    rel_path: &str,
+    caller_user: Option<&str>,
+    is_delete: bool,
+) -> Option<HttpResponse> {
+    let folded = normalize_rel_path(rel_path).to_lowercase();
+    let item_id = st
+        .drives
+        .get(drive_id)
+        .and_then(|d| d.path_index.get(&folded).cloned())?;
+    check_governance_by_id(st, drive_id, &item_id, caller_user, is_delete, !is_delete)
+}
+
+fn check_governance_by_id(
+    st: &mut MockServerState,
+    drive_id: &str,
+    item_id: &str,
+    caller_user: Option<&str>,
+    is_delete: bool,
+    is_content_write: bool,
+) -> Option<HttpResponse> {
+    let item = st
+        .drives
+        .get(drive_id)
+        .and_then(|d| d.items_by_id.get(item_id))
+        .filter(|i| !i.deleted)?;
+    let path = item.path.clone();
+
+    if let Some(ref lbl) = item.retention_label {
+        let label_name = lbl.name.as_deref().unwrap_or("Retention-Hold").to_string();
+        if is_delete && lbl.blocks_delete() {
+            st.retention_blocked_count += 1;
+            return Some(retention_locked_response(
+                &path,
+                &label_name,
+                "retention/hold label forbids deletion or purge",
+            ));
+        }
+        if is_content_write && lbl.blocks_content_update() {
+            st.retention_blocked_count += 1;
+            return Some(retention_locked_response(
+                &path,
+                &label_name,
+                "immutable record lock forbids overwriting content",
+            ));
+        }
+    }
+
+    if let Some((ref owner_id, ref owner_name)) = item.checked_out_by {
+        let allowed = caller_user.is_some_and(|u| {
+            owner_id.eq_ignore_ascii_case(u) || owner_name.eq_ignore_ascii_case(u)
+        });
+        if !allowed {
+            let owner = owner_id.clone();
+            st.checkout_blocked_count += 1;
+            return Some(checkout_blocked_response(&path, &owner));
+        }
+    }
+
+    None
 }
 
 /// Parses `/me/drive/...`, `/drives/{id}/...`, or `/sites/{site}/drives/{id}/...` into
