@@ -1,0 +1,5 @@
+{
+  "kind": "vfs_cas_dedup_cow_gc",
+  "shared_body": "identical-content-hydrated-via-vfs-cas-store",
+  "edited_body": "vfs-cow-edited-content-v2"
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "vfs_case_insensitive_eexist",
+  "original_name": "Report.docx",
+  "colliding_name": "report.DOCX",
+  "folder_name": "Finance",
+  "colliding_folder": "finance"
+}

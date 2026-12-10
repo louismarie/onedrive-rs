@@ -1,0 +1,5 @@
+{
+  "kind": "vfs_dehydrate_rehydrate",
+  "path": "docs/evictable.txt",
+  "content": "hydrate-dehydrate-rehydrate-roundtrip"
+}

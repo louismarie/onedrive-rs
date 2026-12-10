@@ -1,0 +1,6 @@
+{
+  "kind": "vfs_unlink_mkdir_rmdir_errnos",
+  "dir_name": "temp_folder",
+  "child_file": "child.txt",
+  "child_body": "ephemeral-data"
+}

@@ -1,0 +1,5 @@
+{
+  "kind": "cas_cow_edit_isolation",
+  "original": "immutable-shared-baseline-content",
+  "edited": "mutated-copy-on-write-new-version"
+}

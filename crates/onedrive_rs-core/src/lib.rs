@@ -5,6 +5,7 @@
 )]
 
 pub mod auth;
+pub mod cas;
 pub mod db;
 pub mod disk_sync;
 pub mod error;
@@ -20,26 +21,35 @@ pub mod simulator;
 pub mod sync_engine;
 pub mod transfer;
 pub mod vault;
+pub mod vfs;
 pub mod watch;
 
 pub use auth::{
     redact_secrets, redact_with_known, CredentialStore, OAuth2RefreshConfig, OAuth2Token,
     TokenManager, TokenManagerStats, DEFAULT_OAUTH2_TOKEN_ENDPOINT, REDACTED_MARKER,
 };
+pub use cas::{
+    CasBlobInfo, CasGcReport, CasKey, CasStats, CasVerifyReport, ContentAddressedStore,
+    CAS_INDEX_DB_FILENAME,
+};
 pub use db::{
-    current_time_ns, AuditLogEntry, ConflictRecord, DriveRecord, PendingDownload, PendingUpload,
-    PlaceholderState, SyncDb, TrackedItem, VaultItemMeta, DB_SCHEMA_VERSION, DEFAULT_DRIVE_ID,
+    current_time_ns, AuditLogEntry, CasBlobRow, CasRefRow, ConflictRecord, DriveRecord,
+    LockedItemRecord, PendingDownload, PendingUpload, PlaceholderState, SharedMountRecord, SyncDb,
+    TrackedItem, VaultItemMeta, VfsInodeRow, VfsPendingOpRow, DB_SCHEMA_VERSION, DEFAULT_DRIVE_ID,
     STATE_DB_FILENAME,
 };
 pub use disk_sync::{
     ConflictResolutionReport, ConflictResolutionStrategy, DehydrationReport, DiskSyncClient,
-    DiskSyncConfig, DiskSyncReport, MultiDriveManager, SyncRunOptions, VaultRotationReport,
+    DiskSyncConfig, DiskSyncReport, LockedRetryReport, MultiDriveManager, SharedMountSyncReport,
+    SyncRunOptions, VaultRotationReport,
 };
 pub use error::CoreError;
 pub use graph::{
     ByteRange, DeletedFacet, DeltaAccumulator, DeltaPage, DeltaPageStatus, DriveItem, FileFacet,
-    FolderFacet, HashesFacet, ItemReference, UploadChunkResponse, UploadSession,
-    UploadSessionPlanner, UploadSessionState, DEFAULT_UPLOAD_CHUNK_SIZE, UPLOAD_CHUNK_ALIGNMENT,
+    FolderFacet, HashesFacet, IdentityFacet, IdentitySetFacet, ItemReference, PermissionFacet,
+    RemoteItemFacet, SharedDriveItem, SharedFacet, SharedPermission, SharedWithMeItem,
+    UploadChunkResponse, UploadSession, UploadSessionPlanner, UploadSessionState,
+    DEFAULT_UPLOAD_CHUNK_SIZE, UPLOAD_CHUNK_ALIGNMENT,
 };
 pub use http_graph::{
     compute_retry_delay, download_part_path, encode_graph_path_segments, percent_decode,
@@ -89,6 +99,10 @@ pub use vault::{
     hmac_sha256, pbkdf2_hmac_sha256_32, sha256, Sha256, VaultKey, VaultKeyRing, AES_GCM_NONCE_LEN,
     AES_GCM_TAG_LEN, DEFAULT_VAULT_CHUNK_SIZE, MAX_VAULT_CHUNK_SIZE, VAULT_FILE_MAGIC,
     VAULT_FORMAT_VERSION, VAULT_HEADER_LEN, VAULT_SEGMENT_PREFIX,
+};
+pub use vfs::{
+    OpenFlags, PosixErrno, PosixError, VfsAttr, VfsConfig, VfsDirEntry, VfsFileHandle, VfsFileType,
+    VfsFlushReport, VfsProjection, VfsRefreshReport, VfsStats, VFS_ROOT_INO,
 };
 pub use watch::{
     is_editor_temp_path, run_watch_loop, CoalescedEvent, CoalescedEventKind, EventCoalescer,

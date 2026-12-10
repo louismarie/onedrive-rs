@@ -434,6 +434,186 @@
       "category": "benchmark",
       "description": "20,000-file real-disk directory scan + QuickXorHash + atomic SQLite WAL persistence + three-way sync planning benchmark verifying exact counts and latency",
       "fixture": "fixtures/72_scale_20000_file_disk_sqlite_benchmark.json"
+    },
+    {
+      "id": "73_vfs_lookup_getattr_readdir_projection",
+      "category": "vfs-posix",
+      "description": "POSIX VFS lookup, getattr, deterministic sorted readdir with offset pagination, CloudOnly 0-GET metadata projection, and ENOENT/ENOTDIR errno enforcement",
+      "fixture": "fixtures/73_vfs_lookup_getattr_readdir_projection.json"
+    },
+    {
+      "id": "74_vfs_read_transparent_ondemand_hydration",
+      "category": "vfs-posix",
+      "description": "POSIX VFS read() transparently hydrates CloudOnly file over live HTTP Graph with exact byte-range slicing, EOF clamping, and 0 repeat HTTP GETs on cached reads",
+      "fixture": "fixtures/74_vfs_read_transparent_ondemand_hydration.json"
+    },
+    {
+      "id": "75_vfs_create_write_truncate_writeback_roundtrip",
+      "category": "vfs-posix",
+      "description": "POSIX VFS create, multi-offset write, truncate, flush/fsync dirty writeback queue -> live HTTP Graph server -> verified by second DiskSyncClient",
+      "fixture": "fixtures/75_vfs_create_write_truncate_writeback_roundtrip.json"
+    },
+    {
+      "id": "76_vfs_rename_move_and_subtree_updates",
+      "category": "vfs-posix",
+      "description": "POSIX VFS in-place rename, cross-directory move preserving remote item_id via PATCH, recursive directory subtree rename, and EINVAL cycle guard",
+      "fixture": "fixtures/76_vfs_rename_move_and_subtree_updates.json"
+    },
+    {
+      "id": "77_vfs_unlink_mkdir_rmdir_enotempty_eisdir",
+      "category": "vfs-posix",
+      "description": "POSIX VFS mkdir, rmdir ENOTEMPTY on non-empty dir, unlink EISDIR on dir, rmdir ENOTDIR on file, and clean unlink+rmdir DELETE convergence to live HTTP Graph",
+      "fixture": "fixtures/77_vfs_unlink_mkdir_rmdir_enotempty_eisdir.json"
+    },
+    {
+      "id": "78_vfs_errno_illegal_onedrive_names_einval",
+      "category": "vfs-posix",
+      "description": "POSIX VFS create, mkdir, and rename reject all OneDrive-illegal filenames (CON, NUL.txt, colons, wildcards, trailing space/dot) with PosixErrno::EINVAL",
+      "fixture": "fixtures/78_vfs_errno_illegal_onedrive_names_einval.json"
+    },
+    {
+      "id": "79_vfs_case_insensitive_eexist_and_lookup",
+      "category": "vfs-posix",
+      "description": "POSIX VFS enforces OneDrive case-insensitive EEXIST on create/mkdir collisions and case-folding lookup parity",
+      "fixture": "fixtures/79_vfs_case_insensitive_eexist_and_lookup.json"
+    },
+    {
+      "id": "80_vfs_dirty_writeback_survives_remote_delta_refresh",
+      "category": "vfs-posix",
+      "description": "POSIX VFS dirty writeback buffer is never clobbered when sync_metadata() pulls concurrent remote Graph delta updates",
+      "fixture": "fixtures/80_vfs_dirty_writeback_survives_remote_delta_refresh.json"
+    },
+    {
+      "id": "81_vfs_concurrent_multithreaded_readers_and_writers",
+      "category": "vfs-posix",
+      "description": "Thread-safe Send+Sync POSIX VFS concurrent transparent hydration reads and independent file writes across 6 threads with full live Graph convergence",
+      "fixture": "fixtures/81_vfs_concurrent_multithreaded_readers_and_writers.json"
+    },
+    {
+      "id": "82_vfs_dehydrate_and_rehydrate_cycle",
+      "category": "vfs-posix",
+      "description": "POSIX VFS dehydrate_inode transitions clean Hydrated files back to CloudOnly, refuses dehydration of dirty files with EACCES, and re-hydrates transparently on read()",
+      "fixture": "fixtures/82_vfs_dehydrate_and_rehydrate_cycle.json"
+    },
+    {
+      "id": "83_vfs_encrypted_vault_transparent_read_write",
+      "category": "vfs-vault",
+      "description": "POSIX VFS mounted with AES-256-GCM VaultKeyRing transparently encrypts writes (ODV1 + HMAC filename) to live Graph and decrypts on second VFS read()",
+      "fixture": "fixtures/83_vfs_encrypted_vault_transparent_read_write.json"
+    },
+    {
+      "id": "84_vfs_sqlite_wal_restart_persistence",
+      "category": "vfs-posix",
+      "description": "POSIX VFS inode numbers, dirty writeback buffers, and pending upload queue survive unmount/restart over SQLite WAL and flush cleanly to live Graph",
+      "fixture": "fixtures/84_vfs_sqlite_wal_restart_persistence.json"
+    },
+    {
+      "id": "85_cas_dual_hash_qxh_sha256_dedup_basics",
+      "category": "cas-dedup",
+      "description": "Content-Addressed Store deduplicates blobs by (QuickXorHash, SHA-256) with exact reference counts, range reads, and dual-hash integrity verification",
+      "fixture": "fixtures/85_cas_dual_hash_qxh_sha256_dedup_basics.json"
+    },
+    {
+      "id": "86_cas_cross_drive_personal_and_sharepoint_savings",
+      "category": "cas-dedup",
+      "description": "Multi-drive sync across Personal OneDrive + 2 SharePoint libraries sharing one CAS store proves >50% physical cache space savings (~66.7%) with 1 copy per unique blob",
+      "fixture": "fixtures/86_cas_cross_drive_personal_and_sharepoint_savings.json"
+    },
+    {
+      "id": "87_cas_copy_on_write_edit_isolation",
+      "category": "cas-dedup",
+      "description": "Copy-on-write edit on a deduplicated CAS reference allocates a new immutable blob without mutating or corrupting any other drive's shared reference",
+      "fixture": "fixtures/87_cas_copy_on_write_edit_isolation.json"
+    },
+    {
+      "id": "88_cas_gc_refcount_zero_and_orphan_safety",
+      "category": "cas-dedup",
+      "description": "CAS garbage collector reclaims ref_count==0 blobs and unindexed on-disk crash orphans while guaranteeing live referenced blobs (ref_count>0) are never deleted",
+      "fixture": "fixtures/88_cas_gc_refcount_zero_and_orphan_safety.json"
+    },
+    {
+      "id": "89_cas_bitrot_corruption_detection",
+      "category": "cas-dedup",
+      "description": "CAS store immediately detects and rejects on-disk bitrot via dual QuickXorHash + SHA-256 verification on both get_bytes() and verify_integrity()",
+      "fixture": "fixtures/89_cas_bitrot_corruption_detection.json"
+    },
+    {
+      "id": "90_vfs_cas_dedup_cow_write_and_gc",
+      "category": "cas-dedup",
+      "description": "End-to-end VFS + CAS lifecycle: identical remote files hydrate to 1 physical CAS blob, CoW write isolates edits cleanly, and unlink + gc() reclaims old blob",
+      "fixture": "fixtures/90_vfs_cas_dedup_cow_write_and_gc.json"
+    },
+    {
+      "id": "91_shared_with_me_discovery_and_permissions",
+      "category": "shared-with-me",
+      "description": "GET /me/drive/sharedWithMe discovery parses remoteItem, owner driveId, owner displayName, and ReadOnly vs ReadWrite permissions deterministically",
+      "fixture": "fixtures/91_shared_with_me_discovery_and_permissions.json"
+    },
+    {
+      "id": "92_shared_with_me_readonly_vfs_eacces_enforcement",
+      "category": "shared-with-me",
+      "description": "Read-only /me/drive/sharedWithMe mount in POSIX VFS supports transparent read hydration and strictly returns PosixErrno::EACCES on all 7 mutating operations",
+      "fixture": "fixtures/92_shared_with_me_readonly_vfs_eacces_enforcement.json"
+    },
+    {
+      "id": "93_shared_with_me_readwrite_vfs_roundtrip",
+      "category": "shared-with-me",
+      "description": "Read-write /me/drive/sharedWithMe folder mounted in POSIX VFS flushes edits and newly created files back to owner's remote drive (/drives/{owner_drive_id})",
+      "fixture": "fixtures/93_shared_with_me_readwrite_vfs_roundtrip.json"
+    },
+    {
+      "id": "94_shared_with_me_disk_sync_ro_and_rw_mounts",
+      "category": "shared-with-me",
+      "description": "DiskSyncClient::sync_shared_mounts() pulls read-only shared mounts while blocking local remote-mutation attempts and syncs read-write shared mounts bidirectionally",
+      "fixture": "fixtures/94_shared_with_me_disk_sync_ro_and_rw_mounts.json"
+    },
+    {
+      "id": "95_shared_with_me_folder_tree_and_cas_dedup",
+      "category": "shared-with-me",
+      "description": "Shared Microsoft Teams folder with duplicate files relative to Personal OneDrive deduplicates through shared CAS store with >=50% cache space savings",
+      "fixture": "fixtures/95_shared_with_me_folder_tree_and_cas_dedup.json"
+    },
+    {
+      "id": "96_office_423_locked_upload_deferral_no_conflict_storm",
+      "category": "office-423-lock",
+      "description": "Microsoft Graph HTTP 423 Locked (Office co-authoring) defers upload into SQLite locked_items with 0 conflict copies, preserves local edits, and syncs unlocked peers",
+      "fixture": "fixtures/96_office_423_locked_upload_deferral_no_conflict_storm.json"
+    },
+    {
+      "id": "97_office_423_locked_unlock_convergence",
+      "category": "office-423-lock",
+      "description": "Repeated HTTP 423 Locked deferrals increment retry_count without conflict storms; releasing Office lock triggers clean upload & 2-client convergence with 0 data loss",
+      "fixture": "fixtures/97_office_423_locked_unlock_convergence.json"
+    },
+    {
+      "id": "98_office_423_locked_rename_and_delete_deferral",
+      "category": "office-423-lock",
+      "description": "HTTP 423 Locked on remote PATCH rename and DELETE gracefully defers both operations into SQLite locked_items and completes cleanly upon unlock",
+      "fixture": "fixtures/98_office_423_locked_rename_and_delete_deferral.json"
+    },
+    {
+      "id": "99_office_423_locked_unlock_then_412_coauthor_merge",
+      "category": "office-423-lock",
+      "description": "When remote co-author edits and unlocks a 423-locked file, subsequent sync preserves BOTH co-author and deferred local edits via conflict copy with zero data loss",
+      "fixture": "fixtures/99_office_423_locked_unlock_then_412_coauthor_merge.json"
+    },
+    {
+      "id": "100_vfs_423_locked_writeback_deferral_and_recovery",
+      "category": "office-423-lock",
+      "description": "POSIX VFS write+flush against an HTTP 423 Locked file defers cleanly in SQLite while preserving dirty writeback reads, then flushes cleanly upon unlock",
+      "fixture": "fixtures/100_vfs_423_locked_writeback_deferral_and_recovery.json"
+    },
+    {
+      "id": "101_cli_cas_shared_locked_and_v4_to_v5_migration",
+      "category": "cli",
+      "description": "End-to-end CLI workflow exercising sync --cas-dir, cas-stats, cas-gc, shared, locked, and non-destructive SQLite WAL v4 -> v5 schema migration",
+      "fixture": "fixtures/101_cli_cas_shared_locked_and_v4_to_v5_migration.json"
+    },
+    {
+      "id": "102_vfs_randomized_posix_model_equivalence",
+      "category": "vfs-posix",
+      "description": "Deterministic 150-step randomized POSIX VFS operation trace verified step-by-step against reference in-memory filesystem model + live HTTP Graph convergence",
+      "fixture": "fixtures/102_vfs_randomized_posix_model_equivalence.json"
     }
   ]
 }

@@ -1,0 +1,6 @@
+{
+  "kind": "office_423_rename_delete_deferral",
+  "rename_from": "Deck_v1.pptx",
+  "rename_to": "Deck_final.pptx",
+  "delete_path": "OldSheet.xlsx"
+}

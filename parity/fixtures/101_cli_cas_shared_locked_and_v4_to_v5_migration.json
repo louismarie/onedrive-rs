@@ -1,0 +1,5 @@
+{
+  "kind": "cli_cas_shared_locked_v5",
+  "shared_payload": "deduplicated-cli-blob-payload-0123456789",
+  "locked_file": "OfficeDoc.docx"
+}

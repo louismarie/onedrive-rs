@@ -1,0 +1,6 @@
+{
+  "kind": "cas_gc_refcount_orphan_safety",
+  "live_data": "must-survive-gc-100pct",
+  "dead_data": "unreferenced-blob-to-reclaim",
+  "orphan_data": "crashed-orphan-file-on-disk"
+}

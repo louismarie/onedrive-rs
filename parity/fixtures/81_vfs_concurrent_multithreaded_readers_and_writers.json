@@ -1,0 +1,5 @@
+{
+  "kind": "vfs_concurrent_multithreaded",
+  "worker_count": 6,
+  "payload_bytes": 8192
+}

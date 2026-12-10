@@ -1,0 +1,9 @@
+{
+  "kind": "shared_with_me_rw_vfs_roundtrip",
+  "folder_name": "SprintDocs",
+  "existing_file": "plan.md",
+  "initial_body": "sprint-v1",
+  "updated_body": "sprint-v2-edited-via-vfs",
+  "created_file": "retro.md",
+  "created_body": "retro-notes-from-vfs"
+}

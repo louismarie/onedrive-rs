@@ -4,10 +4,11 @@ use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
     collect_status_report, load_ignore_rules, quickxorhash_file, redact_secrets,
     render_prometheus_metrics, run_doctor, run_watch_loop, sync_local_with_mock_remote,
-    validate_directory_tree, ConflictResolutionStrategy, CredentialStore, DiskSyncClient,
-    DiskSyncConfig, DriveTarget, IgnoreRules, MetricsHttpServer, SyncAction, SyncConfig, SyncDb,
-    SyncList, SyncRunOptions, VaultKey, VaultKeyRing, WatchConfig, WatchShutdownToken,
-    DEFAULT_GRAPH_BASE_URL, DEFAULT_MAX_CONCURRENT_TRANSFERS, STATE_DB_FILENAME,
+    validate_directory_tree, ConflictResolutionStrategy, ContentAddressedStore, CredentialStore,
+    DiskSyncClient, DiskSyncConfig, DriveTarget, HttpGraphClient, HttpGraphConfig, IgnoreRules,
+    MetricsHttpServer, SyncAction, SyncConfig, SyncDb, SyncList, SyncRunOptions, VaultKey,
+    VaultKeyRing, WatchConfig, WatchShutdownToken, DEFAULT_GRAPH_BASE_URL,
+    DEFAULT_MAX_CONCURRENT_TRANSFERS, STATE_DB_FILENAME,
 };
 use serde::Serialize;
 use std::fs;
@@ -112,6 +113,10 @@ enum Command {
         /// Optional subfolder prefix to encrypt when `--vault-key` is supplied (default: encrypt entire root)
         #[arg(long)]
         vault_folder: Option<String>,
+
+        /// Optional shared Content-Addressed Block Deduplication Store directory
+        #[arg(long)]
+        cas_dir: Option<PathBuf>,
 
         /// Host label used for deterministic conflict copy filenames
         #[arg(long, default_value = "local")]
@@ -471,6 +476,78 @@ enum Command {
         #[arg(long)]
         listen: Option<String>,
     },
+
+    /// Inspect Content-Addressed Block Deduplication Store space-savings statistics
+    CasStats {
+        /// Path to the CAS store root directory
+        #[arg(long)]
+        cas_dir: PathBuf,
+
+        /// Optional shared SQLite WAL database path (defaults to `<cas_dir>/.cas-index.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Output structured JSON statistics
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Run reference-counted garbage collection on a Content-Addressed Block Deduplication Store
+    CasGc {
+        /// Path to the CAS store root directory
+        #[arg(long)]
+        cas_dir: PathBuf,
+
+        /// Optional shared SQLite WAL database path (defaults to `<cas_dir>/.cas-index.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Output structured JSON GC report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Discover `/me/drive/sharedWithMe` items with read-only vs read-write permissions
+    Shared {
+        /// Microsoft Graph API base URL
+        #[arg(long, default_value = DEFAULT_GRAPH_BASE_URL)]
+        graph_url: String,
+
+        /// Optional OAuth2 Bearer access token
+        #[arg(long)]
+        token: Option<String>,
+
+        /// Optional path to a 0600 OAuth2 credential JSON file
+        #[arg(long)]
+        credentials: Option<PathBuf>,
+
+        /// Output structured JSON list of shared items
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List active `HTTP 423 Locked` Office co-authoring deferred items tracked in SQLite WAL
+    Locked {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Output structured JSON list of deferred locked items
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -611,6 +688,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             sync_list,
             vault_key,
             vault_folder,
+            cas_dir,
             host,
             dry_run,
             json,
@@ -654,6 +732,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 cfg.graph_config.max_concurrent_transfers = max_concurrent;
                 cfg.files_on_demand = files_on_demand;
                 cfg.sync_config.sync_list = explicit_sync_list;
+                cfg.cas_dir = cas_dir;
                 apply_credentials(&mut cfg, token, credentials)?;
                 apply_vault(&mut cfg, vault_key, vault_folder)?;
                 if let Some(db_path) = db {
@@ -1079,9 +1158,119 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Some(Command::CasStats { cas_dir, db, json }) => {
+            let store = match db {
+                Some(db_path) => ContentAddressedStore::open(&cas_dir, &db_path)?,
+                None => ContentAddressedStore::open_standalone(&cas_dir)?,
+            };
+            let stats = store.stats()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                println!(
+                    "[CAS] refs={} unique_blobs={} live_blobs={} logical_bytes={} physical_bytes={} saved_bytes={} ({:.1}%)",
+                    stats.logical_refs,
+                    stats.unique_blobs,
+                    stats.live_blobs,
+                    stats.logical_bytes,
+                    stats.physical_bytes,
+                    stats.bytes_saved,
+                    stats.dedup_savings_pct
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::CasGc { cas_dir, db, json }) => {
+            let store = match db {
+                Some(db_path) => ContentAddressedStore::open(&cas_dir, &db_path)?,
+                None => ContentAddressedStore::open_standalone(&cas_dir)?,
+            };
+            let report = store.gc()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "[CAS-GC] blobs_removed={} orphans_removed={} reclaimed_bytes={} live_blobs={} live_bytes={}",
+                    report.blobs_removed,
+                    report.orphan_files_removed,
+                    report.bytes_reclaimed,
+                    report.live_blobs_remaining,
+                    report.live_bytes_remaining
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Shared {
+            graph_url,
+            token,
+            credentials,
+            json,
+        }) => {
+            let mut graph_cfg = HttpGraphConfig::with_base_url(graph_url);
+            if let Some(cred_path) = credentials {
+                let loaded = CredentialStore::load_token(&cred_path, true)?;
+                graph_cfg.access_token = Some(loaded.access_token);
+                graph_cfg.refresh_token = loaded.refresh_token;
+            }
+            if let Some(tok) = token {
+                graph_cfg.access_token = Some(tok);
+            }
+            let client = HttpGraphClient::new(graph_cfg)?;
+            let items = client.list_shared_with_me()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else if items.is_empty() {
+                println!("No sharedWithMe items found.");
+            } else {
+                for it in &items {
+                    println!(
+                        "  [{}] {} (drive={} item={} kind={} size={}B)",
+                        if it.permission.is_read_only() {
+                            "RO"
+                        } else {
+                            "RW"
+                        },
+                        it.name,
+                        it.remote_drive_id,
+                        it.remote_item_id,
+                        if it.is_dir { "folder" } else { "file" },
+                        it.size
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Locked {
+            local,
+            db,
+            drive_id,
+            site_id,
+            json,
+        }) => {
+            let target = build_drive_target(site_id, drive_id)?;
+            let db_path = resolve_db_path(&local, db);
+            let sync_db = SyncDb::open_for_drive(&db_path, &target.db_drive_id())?;
+            let items = sync_db.list_locked_items()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else if items.is_empty() {
+                println!(
+                    "No deferred 423 Locked items for drive '{}'.",
+                    target.db_drive_id()
+                );
+            } else {
+                for it in &items {
+                    println!(
+                        "  [LOCKED:{}] {} op={} retries={} retry_after={:?}s",
+                        it.drive_id, it.path, it.operation, it.retry_count, it.retry_after_secs
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         None => {
             println!(
-                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync`, `hydrate`, `dehydrate`, `pin`, `unpin`, `watch`, `conflicts`, `resolve`, `status`, `doctor`, `metrics` (use `--help` for details).",
+                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync`, `hydrate`, `dehydrate`, `pin`, `unpin`, `watch`, `conflicts`, `resolve`, `status`, `doctor`, `metrics`, `cas-stats`, `cas-gc`, `shared`, `locked` (use `--help` for details).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(ExitCode::SUCCESS)

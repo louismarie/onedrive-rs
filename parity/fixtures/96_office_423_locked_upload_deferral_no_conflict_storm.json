@@ -1,0 +1,8 @@
+{
+  "kind": "office_423_upload_deferral",
+  "locked_file": "QuarterlyBudget.xlsx",
+  "unlocked_file": "notes.txt",
+  "local_edit": "budget-with-local-formulas",
+  "unlocked_edit": "notes-updated-normally",
+  "retry_after_secs": 15
+}

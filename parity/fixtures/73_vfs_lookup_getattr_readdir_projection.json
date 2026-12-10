@@ -1,0 +1,14 @@
+{
+  "kind": "vfs_lookup_getattr_readdir",
+  "files": {
+    "notes.txt": "hello from cloud",
+    "docs/alpha.md": "alpha content",
+    "docs/beta.md": "beta content",
+    "archive/2026/summary.txt": "archived summary"
+  },
+  "expected_root_entries": [
+    "archive",
+    "docs",
+    "notes.txt"
+  ]
+}

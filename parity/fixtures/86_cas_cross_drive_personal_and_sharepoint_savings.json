@@ -1,0 +1,6 @@
+{
+  "kind": "cas_cross_drive_savings",
+  "file_count": 8,
+  "file_size_bytes": 4096,
+  "min_savings_pct": 50.0
+}

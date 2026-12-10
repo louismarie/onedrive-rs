@@ -1,0 +1,5 @@
+{
+  "kind": "cas_dual_hash_dedup",
+  "payload_a": "shared-block-content-across-libraries-0123456789",
+  "payload_b": "distinct-content-blob-abcdef"
+}

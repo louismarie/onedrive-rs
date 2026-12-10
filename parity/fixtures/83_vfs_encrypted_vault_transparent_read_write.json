@@ -1,0 +1,7 @@
+{
+  "kind": "vfs_encrypted_vault_rw",
+  "vault_key_hex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+  "vault_folder": "PrivateVault",
+  "file_name": "credentials-plan.txt",
+  "secret_content": "top-secret-zero-knowledge-vfs-payload"
+}

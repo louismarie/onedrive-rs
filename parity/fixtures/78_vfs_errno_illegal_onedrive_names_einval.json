@@ -1,0 +1,14 @@
+{
+  "kind": "vfs_illegal_names_einval",
+  "illegal_names": [
+    "CON",
+    "NUL.txt",
+    "a:b",
+    "foo?bar",
+    "trailing ",
+    "trailing.",
+    "a*b",
+    "bad\"quote",
+    "<angle>"
+  ]
+}

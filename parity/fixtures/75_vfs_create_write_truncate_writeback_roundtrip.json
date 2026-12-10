@@ -1,0 +1,10 @@
+{
+  "kind": "vfs_create_write_truncate_roundtrip",
+  "dir_name": "projects",
+  "file_name": "draft.txt",
+  "initial_data": "hello-world-original",
+  "patch_offset": 6,
+  "patch_data": "VFS!!",
+  "truncate_len": 11,
+  "expected_final": "hello-VFS!!"
+}

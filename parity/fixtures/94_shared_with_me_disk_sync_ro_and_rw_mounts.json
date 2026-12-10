@@ -1,0 +1,8 @@
+{
+  "kind": "shared_with_me_disk_sync",
+  "ro_file": "policy.txt",
+  "rw_file": "roadmap.txt",
+  "ro_v1": "immutable-policy-v1",
+  "rw_v1": "roadmap-v1",
+  "rw_v2_local": "roadmap-v2-from-collaborator"
+}

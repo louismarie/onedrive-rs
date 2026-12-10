@@ -1,0 +1,6 @@
+{
+  "kind": "vfs_423_locked_writeback",
+  "path": "Spec.docx",
+  "base_content": "spec-v1",
+  "vfs_edit": "spec-v2-edited-in-vfs-while-locked"
+}

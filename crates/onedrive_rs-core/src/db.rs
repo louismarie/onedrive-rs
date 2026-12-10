@@ -1,7 +1,7 @@
 use crate::auth::redact_secrets;
 use crate::sync_engine::{EntryKind, SyncEntry, TreeSnapshot};
 use crate::CoreError;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -13,9 +13,10 @@ pub const STATE_DB_FILENAME: &str = ".onedrive-rs-state.db";
 /// Default drive identifier for personal OneDrive (`/me/drive`) in the multi-drive SQLite schema.
 pub const DEFAULT_DRIVE_ID: &str = "me";
 
-/// Current SQLite schema version (v4 adds active conflict tracking, encrypted vault remote
-/// metadata mapping, and per-drive `last_sync_ns` observability timestamps).
-pub const DB_SCHEMA_VERSION: u32 = 4;
+/// Current SQLite schema version (v5 adds content-addressed deduplication blob/ref tables,
+/// `sharedWithMe` remote mount points, HTTP 423 Locked co-authoring deferral queue, and
+/// persistent POSIX VFS projection inodes & pending writeback operations).
+pub const DB_SCHEMA_VERSION: u32 = 5;
 
 /// Files On-Demand placeholder hydration state persisted per tracked item.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -222,6 +223,116 @@ pub struct VaultItemMeta {
     pub key_id_hex: String,
 }
 
+/// Persistent row representing a deduplicated content-addressed blob keyed by `(QuickXorHash, SHA-256)`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CasBlobRow {
+    pub quickxorhash: String,
+    pub sha256_hex: String,
+    pub size: u64,
+    pub ref_count: u64,
+    pub created_at_ns: i64,
+    pub last_accessed_ns: i64,
+}
+
+/// Persistent reference linking `(drive_id, logical_path)` to a deduplicated CAS blob.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CasRefRow {
+    pub drive_id: String,
+    pub logical_path: String,
+    pub quickxorhash: String,
+    pub sha256_hex: String,
+    pub updated_at_ns: i64,
+}
+
+/// Persistent `/me/drive/sharedWithMe` remote mount point record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SharedMountRecord {
+    pub mount_path: String,
+    pub remote_drive_id: String,
+    pub remote_item_id: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quickxorhash: Option<String>,
+    pub size: u64,
+    pub mounted_at_ns: i64,
+}
+
+/// Persistent row representing an item deferred due to Microsoft Graph `HTTP 423 Locked` (Office co-authoring).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockedItemRecord {
+    pub drive_id: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    pub operation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_hash: Option<String>,
+    pub retry_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+    pub next_retry_at_ns: i64,
+    pub locked_since_ns: i64,
+    pub last_error: String,
+}
+
+/// Persistent POSIX VFS inode row stored in SQLite WAL for crash-safe FUSE/FileProvider projection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VfsInodeRow {
+    pub ino: u64,
+    pub drive_id: String,
+    pub path: String,
+    pub parent_ino: u64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mode: u32,
+    pub read_only: bool,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub atime_ns: i64,
+    pub placeholder_state: PlaceholderState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_qxh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_sha256: Option<String>,
+    pub dirty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_drive_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quickxorhash: Option<String>,
+}
+
+/// Persistent async writeback operation enqueued by POSIX VFS `flush`/`fsync`/`rename`/`unlink`/`mkdir`/`rmdir`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VfsPendingOpRow {
+    pub op_id: i64,
+    pub drive_id: String,
+    pub ino: u64,
+    pub op_kind: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_drive_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_item_id: Option<String>,
+    pub enqueued_at_ns: i64,
+}
+
 /// Persistent transactional SQLite WAL database backing single- or multi-drive `onedrive-rs` sync state.
 #[derive(Debug)]
 pub struct SyncDb {
@@ -358,6 +469,97 @@ impl SyncDb {
                 key_id_hex            TEXT NOT NULL,
                 PRIMARY KEY (drive_id, item_id)
             );
+
+            CREATE TABLE IF NOT EXISTS cas_blobs (
+                quickxorhash     TEXT NOT NULL,
+                sha256_hex       TEXT NOT NULL,
+                size             INTEGER NOT NULL DEFAULT 0,
+                ref_count        INTEGER NOT NULL DEFAULT 0,
+                created_at_ns    INTEGER NOT NULL,
+                last_accessed_ns INTEGER NOT NULL,
+                PRIMARY KEY (quickxorhash, sha256_hex)
+            );
+
+            CREATE TABLE IF NOT EXISTS cas_refs (
+                drive_id      TEXT NOT NULL DEFAULT 'me',
+                logical_path  TEXT NOT NULL,
+                quickxorhash  TEXT NOT NULL,
+                sha256_hex    TEXT NOT NULL,
+                updated_at_ns INTEGER NOT NULL,
+                PRIMARY KEY (drive_id, logical_path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_cas_refs_blob
+                ON cas_refs(quickxorhash, sha256_hex);
+
+            CREATE TABLE IF NOT EXISTS shared_mounts (
+                mount_path         TEXT PRIMARY KEY,
+                remote_drive_id    TEXT NOT NULL,
+                remote_item_id     TEXT NOT NULL,
+                name               TEXT NOT NULL,
+                is_dir             INTEGER NOT NULL DEFAULT 0,
+                read_only          INTEGER NOT NULL DEFAULT 1,
+                owner_display_name TEXT,
+                etag               TEXT,
+                quickxorhash       TEXT,
+                size               INTEGER NOT NULL DEFAULT 0,
+                mounted_at_ns      INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS locked_items (
+                drive_id         TEXT NOT NULL DEFAULT 'me',
+                path             TEXT NOT NULL,
+                item_id          TEXT,
+                operation        TEXT NOT NULL,
+                local_hash       TEXT,
+                retry_count      INTEGER NOT NULL DEFAULT 1,
+                retry_after_secs INTEGER,
+                next_retry_at_ns INTEGER NOT NULL,
+                locked_since_ns  INTEGER NOT NULL,
+                last_error       TEXT NOT NULL,
+                PRIMARY KEY (drive_id, path)
+            );
+
+            CREATE TABLE IF NOT EXISTS vfs_inodes (
+                ino               INTEGER PRIMARY KEY,
+                drive_id          TEXT NOT NULL DEFAULT 'me',
+                path              TEXT NOT NULL,
+                parent_ino        INTEGER NOT NULL,
+                name              TEXT NOT NULL,
+                item_id           TEXT,
+                is_dir            INTEGER NOT NULL DEFAULT 0,
+                size              INTEGER NOT NULL DEFAULT 0,
+                mode              INTEGER NOT NULL DEFAULT 420,
+                read_only         INTEGER NOT NULL DEFAULT 0,
+                mtime_ns          INTEGER NOT NULL,
+                ctime_ns          INTEGER NOT NULL,
+                atime_ns          INTEGER NOT NULL,
+                placeholder_state TEXT NOT NULL DEFAULT 'hydrated',
+                cas_qxh           TEXT,
+                cas_sha256        TEXT,
+                dirty             INTEGER NOT NULL DEFAULT 0,
+                remote_drive_id   TEXT,
+                remote_item_id    TEXT,
+                etag              TEXT,
+                quickxorhash      TEXT,
+                UNIQUE (drive_id, path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_vfs_inodes_parent
+                ON vfs_inodes(drive_id, parent_ino);
+
+            CREATE TABLE IF NOT EXISTS vfs_pending_ops (
+                op_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                drive_id        TEXT NOT NULL DEFAULT 'me',
+                ino             INTEGER NOT NULL,
+                op_kind         TEXT NOT NULL,
+                path            TEXT NOT NULL,
+                old_path        TEXT,
+                item_id         TEXT,
+                remote_drive_id TEXT,
+                remote_item_id  TEXT,
+                enqueued_at_ns  INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_vfs_pending_ops_drive
+                ON vfs_pending_ops(drive_id, op_id);
             ",
         )?;
 
@@ -1525,6 +1727,757 @@ impl SyncDb {
         )?;
         Ok(i64_to_u64(count))
     }
+
+    // -----------------------------------------------------------------------
+    // Schema v5: Content-Addressed Store (CAS) metadata & reference counting
+    // -----------------------------------------------------------------------
+
+    /// Inserts a CAS blob row if absent, or refreshes `last_accessed_ns` if already present.
+    /// Returns `true` if the blob already existed (deduplicated hit).
+    pub fn upsert_cas_blob(
+        &mut self,
+        quickxorhash: &str,
+        sha256_hex: &str,
+        size: u64,
+    ) -> Result<bool, CoreError> {
+        let now_ns = current_time_ns();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT size FROM cas_blobs WHERE quickxorhash = ?1 AND sha256_hex = ?2",
+                params![quickxorhash, sha256_hex],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let existed = existing.is_some();
+        if existed {
+            tx.execute(
+                "UPDATE cas_blobs SET last_accessed_ns = ?1
+                 WHERE quickxorhash = ?2 AND sha256_hex = ?3",
+                params![now_ns, quickxorhash, sha256_hex],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO cas_blobs (
+                    quickxorhash, sha256_hex, size, ref_count, created_at_ns, last_accessed_ns
+                 ) VALUES (?1, ?2, ?3, 0, ?4, ?4)",
+                params![quickxorhash, sha256_hex, u64_to_i64(size), now_ns],
+            )?;
+        }
+        tx.commit()?;
+        Ok(existed)
+    }
+
+    /// Atomically binds `(drive_id, logical_path)` to `(quickxorhash, sha256_hex)`, updating
+    /// reference counts on both the previous blob (if changed) and the new blob.
+    /// Returns the updated `ref_count` of the target blob.
+    pub fn attach_cas_ref(
+        &mut self,
+        drive_id: &str,
+        logical_path: &str,
+        quickxorhash: &str,
+        sha256_hex: &str,
+    ) -> Result<u64, CoreError> {
+        let drv = normalize_drive_id(drive_id);
+        let now_ns = current_time_ns();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let prev: Option<(String, String)> = tx
+            .query_row(
+                "SELECT quickxorhash, sha256_hex FROM cas_refs
+                 WHERE drive_id = ?1 AND logical_path = ?2",
+                params![drv, logical_path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let same_blob = prev
+            .as_ref()
+            .is_some_and(|(q, s)| q == quickxorhash && s == sha256_hex);
+
+        if !same_blob {
+            if let Some((old_qxh, old_sha)) = prev {
+                tx.execute(
+                    "UPDATE cas_blobs SET ref_count = MAX(ref_count - 1, 0)
+                     WHERE quickxorhash = ?1 AND sha256_hex = ?2",
+                    params![old_qxh, old_sha],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO cas_refs (drive_id, logical_path, quickxorhash, sha256_hex, updated_at_ns)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(drive_id, logical_path) DO UPDATE SET
+                    quickxorhash = excluded.quickxorhash,
+                    sha256_hex = excluded.sha256_hex,
+                    updated_at_ns = excluded.updated_at_ns",
+                params![drv, logical_path, quickxorhash, sha256_hex, now_ns],
+            )?;
+            tx.execute(
+                "UPDATE cas_blobs SET ref_count = ref_count + 1, last_accessed_ns = ?1
+                 WHERE quickxorhash = ?2 AND sha256_hex = ?3",
+                params![now_ns, quickxorhash, sha256_hex],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE cas_blobs SET last_accessed_ns = ?1
+                 WHERE quickxorhash = ?2 AND sha256_hex = ?3",
+                params![now_ns, quickxorhash, sha256_hex],
+            )?;
+        }
+
+        let new_rc: i64 = tx
+            .query_row(
+                "SELECT ref_count FROM cas_blobs WHERE quickxorhash = ?1 AND sha256_hex = ?2",
+                params![quickxorhash, sha256_hex],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        tx.commit()?;
+        Ok(i64_to_u64(new_rc))
+    }
+
+    /// Detaches `(drive_id, logical_path)` and decrements the referenced blob's `ref_count`.
+    pub fn detach_cas_ref(
+        &mut self,
+        drive_id: &str,
+        logical_path: &str,
+    ) -> Result<Option<(String, String)>, CoreError> {
+        let drv = normalize_drive_id(drive_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prev: Option<(String, String)> = tx
+            .query_row(
+                "SELECT quickxorhash, sha256_hex FROM cas_refs
+                 WHERE drive_id = ?1 AND logical_path = ?2",
+                params![drv, logical_path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((ref old_qxh, ref old_sha)) = prev {
+            tx.execute(
+                "DELETE FROM cas_refs WHERE drive_id = ?1 AND logical_path = ?2",
+                params![drv, logical_path],
+            )?;
+            tx.execute(
+                "UPDATE cas_blobs SET ref_count = MAX(ref_count - 1, 0)
+                 WHERE quickxorhash = ?1 AND sha256_hex = ?2",
+                params![old_qxh, old_sha],
+            )?;
+        }
+        tx.commit()?;
+        Ok(prev)
+    }
+
+    /// Looks up the CAS blob bound to `(drive_id, logical_path)`.
+    pub fn get_cas_ref(
+        &self,
+        drive_id: &str,
+        logical_path: &str,
+    ) -> Result<Option<CasRefRow>, CoreError> {
+        let drv = normalize_drive_id(drive_id);
+        let row = self
+            .conn
+            .query_row(
+                "SELECT drive_id, logical_path, quickxorhash, sha256_hex, updated_at_ns
+                 FROM cas_refs WHERE drive_id = ?1 AND logical_path = ?2",
+                params![drv, logical_path],
+                row_to_cas_ref,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Fetches a single CAS blob row by `(quickxorhash, sha256_hex)`.
+    pub fn get_cas_blob(
+        &self,
+        quickxorhash: &str,
+        sha256_hex: &str,
+    ) -> Result<Option<CasBlobRow>, CoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT quickxorhash, sha256_hex, size, ref_count, created_at_ns, last_accessed_ns
+                 FROM cas_blobs WHERE quickxorhash = ?1 AND sha256_hex = ?2",
+                params![quickxorhash, sha256_hex],
+                row_to_cas_blob,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists all CAS blobs in deterministic `(sha256_hex, quickxorhash)` order.
+    pub fn list_cas_blobs(&self) -> Result<Vec<CasBlobRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT quickxorhash, sha256_hex, size, ref_count, created_at_ns, last_accessed_ns
+             FROM cas_blobs ORDER BY sha256_hex ASC, quickxorhash ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_cas_blob)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Lists all CAS references in deterministic `(drive_id, logical_path)` order.
+    pub fn list_cas_refs(&self) -> Result<Vec<CasRefRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT drive_id, logical_path, quickxorhash, sha256_hex, updated_at_ns
+             FROM cas_refs ORDER BY drive_id ASC, logical_path ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_cas_ref)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a CAS blob row only if its `ref_count == 0` and no `cas_refs` rows reference it.
+    pub fn delete_unreferenced_cas_blob(
+        &mut self,
+        quickxorhash: &str,
+        sha256_hex: &str,
+    ) -> Result<bool, CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let live_refs: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM cas_refs WHERE quickxorhash = ?1 AND sha256_hex = ?2",
+            params![quickxorhash, sha256_hex],
+            |row| row.get(0),
+        )?;
+        if live_refs > 0 {
+            tx.execute(
+                "UPDATE cas_blobs SET ref_count = ?1 WHERE quickxorhash = ?2 AND sha256_hex = ?3",
+                params![live_refs, quickxorhash, sha256_hex],
+            )?;
+            tx.commit()?;
+            return Ok(false);
+        }
+        let affected = tx.execute(
+            "DELETE FROM cas_blobs WHERE quickxorhash = ?1 AND sha256_hex = ?2 AND ref_count = 0",
+            params![quickxorhash, sha256_hex],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Schema v5: `/me/drive/sharedWithMe` remote mount points
+    // -----------------------------------------------------------------------
+
+    /// Persists or updates a `sharedWithMe` remote mount point record.
+    pub fn upsert_shared_mount(&mut self, rec: &SharedMountRecord) -> Result<(), CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO shared_mounts (
+                mount_path, remote_drive_id, remote_item_id, name, is_dir, read_only,
+                owner_display_name, etag, quickxorhash, size, mounted_at_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(mount_path) DO UPDATE SET
+                remote_drive_id = excluded.remote_drive_id,
+                remote_item_id = excluded.remote_item_id,
+                name = excluded.name,
+                is_dir = excluded.is_dir,
+                read_only = excluded.read_only,
+                owner_display_name = excluded.owner_display_name,
+                etag = excluded.etag,
+                quickxorhash = excluded.quickxorhash,
+                size = excluded.size",
+            params![
+                rec.mount_path,
+                rec.remote_drive_id,
+                rec.remote_item_id,
+                rec.name,
+                if rec.is_dir { 1_i64 } else { 0_i64 },
+                if rec.read_only { 1_i64 } else { 0_i64 },
+                rec.owner_display_name,
+                rec.etag,
+                rec.quickxorhash,
+                u64_to_i64(rec.size),
+                rec.mounted_at_ns,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Looks up a shared mount by `mount_path`.
+    pub fn get_shared_mount(
+        &self,
+        mount_path: &str,
+    ) -> Result<Option<SharedMountRecord>, CoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT mount_path, remote_drive_id, remote_item_id, name, is_dir, read_only,
+                        owner_display_name, etag, quickxorhash, size, mounted_at_ns
+                 FROM shared_mounts WHERE mount_path = ?1",
+                params![mount_path],
+                row_to_shared_mount,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists all `sharedWithMe` remote mounts in deterministic `mount_path` order.
+    pub fn list_shared_mounts(&self) -> Result<Vec<SharedMountRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT mount_path, remote_drive_id, remote_item_id, name, is_dir, read_only,
+                    owner_display_name, etag, quickxorhash, size, mounted_at_ns
+             FROM shared_mounts ORDER BY mount_path ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_shared_mount)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Removes a shared mount record by `mount_path`.
+    pub fn remove_shared_mount(&mut self, mount_path: &str) -> Result<bool, CoreError> {
+        let tx = self.conn.transaction()?;
+        let affected = tx.execute(
+            "DELETE FROM shared_mounts WHERE mount_path = ?1",
+            params![mount_path],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Schema v5: HTTP 423 Locked (Office co-authoring) deferral queue
+    // -----------------------------------------------------------------------
+
+    /// Records or increments a deferred `HTTP 423 Locked` item in SQLite WAL.
+    pub fn upsert_locked_item(&mut self, rec: &LockedItemRecord) -> Result<(), CoreError> {
+        let drv = normalize_drive_id(&rec.drive_id);
+        let safe_err = redact_secrets(&rec.last_error);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO locked_items (
+                drive_id, path, item_id, operation, local_hash, retry_count,
+                retry_after_secs, next_retry_at_ns, locked_since_ns, last_error
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(drive_id, path) DO UPDATE SET
+                item_id = COALESCE(excluded.item_id, locked_items.item_id),
+                operation = excluded.operation,
+                local_hash = COALESCE(excluded.local_hash, locked_items.local_hash),
+                retry_count = locked_items.retry_count + 1,
+                retry_after_secs = excluded.retry_after_secs,
+                next_retry_at_ns = excluded.next_retry_at_ns,
+                last_error = excluded.last_error",
+            params![
+                drv,
+                rec.path,
+                rec.item_id,
+                rec.operation,
+                rec.local_hash,
+                i64::from(rec.retry_count.max(1)),
+                rec.retry_after_secs.map(u64_to_i64),
+                rec.next_retry_at_ns,
+                rec.locked_since_ns,
+                safe_err,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Fetches a deferred locked item for `path` in the active drive.
+    pub fn get_locked_item(&self, path: &str) -> Result<Option<LockedItemRecord>, CoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT drive_id, path, item_id, operation, local_hash, retry_count,
+                        retry_after_secs, next_retry_at_ns, locked_since_ns, last_error
+                 FROM locked_items WHERE drive_id = ?1 AND path = ?2",
+                params![self.active_drive_id, path],
+                row_to_locked_item,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists all deferred `423 Locked` items for the active drive in deterministic `path` order.
+    pub fn list_locked_items(&self) -> Result<Vec<LockedItemRecord>, CoreError> {
+        self.list_locked_items_for_drive(&self.active_drive_id)
+    }
+
+    /// Lists all deferred `423 Locked` items for `drive_id` in deterministic `path` order.
+    pub fn list_locked_items_for_drive(
+        &self,
+        drive_id: &str,
+    ) -> Result<Vec<LockedItemRecord>, CoreError> {
+        let drv = normalize_drive_id(drive_id);
+        let mut stmt = self.conn.prepare(
+            "SELECT drive_id, path, item_id, operation, local_hash, retry_count,
+                    retry_after_secs, next_retry_at_ns, locked_since_ns, last_error
+             FROM locked_items WHERE drive_id = ?1 ORDER BY path ASC",
+        )?;
+        let rows = stmt.query_map(params![drv], row_to_locked_item)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Removes a deferred locked item once the lock is released and the operation succeeds.
+    pub fn remove_locked_item(&mut self, path: &str) -> Result<bool, CoreError> {
+        let tx = self.conn.transaction()?;
+        let affected = tx.execute(
+            "DELETE FROM locked_items WHERE drive_id = ?1 AND path = ?2",
+            params![self.active_drive_id, path],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Schema v5: POSIX VFS projection inodes & async writeback queue
+    // -----------------------------------------------------------------------
+
+    /// Inserts or updates a VFS inode row in SQLite WAL.
+    pub fn upsert_vfs_inode(&mut self, row: &VfsInodeRow) -> Result<(), CoreError> {
+        let drv = normalize_drive_id(&row.drive_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO vfs_inodes (
+                ino, drive_id, path, parent_ino, name, item_id, is_dir, size, mode, read_only,
+                mtime_ns, ctime_ns, atime_ns, placeholder_state, cas_qxh, cas_sha256, dirty,
+                remote_drive_id, remote_item_id, etag, quickxorhash
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21
+             )
+             ON CONFLICT(ino) DO UPDATE SET
+                drive_id = excluded.drive_id,
+                path = excluded.path,
+                parent_ino = excluded.parent_ino,
+                name = excluded.name,
+                item_id = excluded.item_id,
+                is_dir = excluded.is_dir,
+                size = excluded.size,
+                mode = excluded.mode,
+                read_only = excluded.read_only,
+                mtime_ns = excluded.mtime_ns,
+                ctime_ns = excluded.ctime_ns,
+                atime_ns = excluded.atime_ns,
+                placeholder_state = excluded.placeholder_state,
+                cas_qxh = excluded.cas_qxh,
+                cas_sha256 = excluded.cas_sha256,
+                dirty = excluded.dirty,
+                remote_drive_id = excluded.remote_drive_id,
+                remote_item_id = excluded.remote_item_id,
+                etag = excluded.etag,
+                quickxorhash = excluded.quickxorhash",
+            params![
+                u64_to_i64(row.ino),
+                drv,
+                row.path,
+                u64_to_i64(row.parent_ino),
+                row.name,
+                row.item_id,
+                if row.is_dir { 1_i64 } else { 0_i64 },
+                u64_to_i64(row.size),
+                i64::from(row.mode),
+                if row.read_only { 1_i64 } else { 0_i64 },
+                row.mtime_ns,
+                row.ctime_ns,
+                row.atime_ns,
+                row.placeholder_state.as_str(),
+                row.cas_qxh,
+                row.cas_sha256,
+                if row.dirty { 1_i64 } else { 0_i64 },
+                row.remote_drive_id,
+                row.remote_item_id,
+                row.etag,
+                row.quickxorhash,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Fetches a VFS inode by `ino`.
+    pub fn get_vfs_inode(&self, ino: u64) -> Result<Option<VfsInodeRow>, CoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT ino, drive_id, path, parent_ino, name, item_id, is_dir, size, mode, read_only,
+                        mtime_ns, ctime_ns, atime_ns, placeholder_state, cas_qxh, cas_sha256, dirty,
+                        remote_drive_id, remote_item_id, etag, quickxorhash
+                 FROM vfs_inodes WHERE ino = ?1",
+                params![u64_to_i64(ino)],
+                row_to_vfs_inode,
+            )
+            .optional()?;
+        match row {
+            Some(Ok(v)) => Ok(Some(v)),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
+        }
+    }
+
+    /// Lists all VFS inodes for the active drive in deterministic `ino` order.
+    pub fn list_vfs_inodes(&self) -> Result<Vec<VfsInodeRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ino, drive_id, path, parent_ino, name, item_id, is_dir, size, mode, read_only,
+                    mtime_ns, ctime_ns, atime_ns, placeholder_state, cas_qxh, cas_sha256, dirty,
+                    remote_drive_id, remote_item_id, etag, quickxorhash
+             FROM vfs_inodes WHERE drive_id = ?1 ORDER BY ino ASC",
+        )?;
+        let rows = stmt.query_map(params![self.active_drive_id], row_to_vfs_inode)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r??);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a VFS inode by `ino`.
+    pub fn delete_vfs_inode(&mut self, ino: u64) -> Result<bool, CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let affected = tx.execute(
+            "DELETE FROM vfs_inodes WHERE ino = ?1",
+            params![u64_to_i64(ino)],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Returns the next available inode number (`max(ino) + 1`, minimum `2`).
+    pub fn next_vfs_ino(&self) -> Result<u64, CoreError> {
+        let max_ino: Option<i64> =
+            self.conn
+                .query_row("SELECT MAX(ino) FROM vfs_inodes", [], |row| row.get(0))?;
+        let base = max_ino.map(i64_to_u64).unwrap_or(1);
+        Ok(base.max(1).saturating_add(1))
+    }
+
+    /// Enqueues a pending VFS writeback operation into SQLite WAL (deduplicating identical pending `upload` ops for the same inode).
+    pub fn enqueue_vfs_pending_op(&mut self, op: &VfsPendingOpRow) -> Result<i64, CoreError> {
+        let drv = normalize_drive_id(&op.drive_id);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if op.op_kind == "upload" {
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT op_id FROM vfs_pending_ops
+                     WHERE drive_id = ?1 AND ino = ?2 AND op_kind = 'upload'
+                     ORDER BY op_id DESC LIMIT 1",
+                    params![drv, u64_to_i64(op.ino)],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(op_id) = existing {
+                tx.execute(
+                    "UPDATE vfs_pending_ops
+                     SET path = ?1, item_id = COALESCE(?2, item_id),
+                         remote_drive_id = COALESCE(?3, remote_drive_id),
+                         remote_item_id = COALESCE(?4, remote_item_id),
+                         enqueued_at_ns = ?5
+                     WHERE op_id = ?6",
+                    params![
+                        op.path,
+                        op.item_id,
+                        op.remote_drive_id,
+                        op.remote_item_id,
+                        op.enqueued_at_ns,
+                        op_id,
+                    ],
+                )?;
+                tx.commit()?;
+                return Ok(op_id);
+            }
+        }
+        tx.execute(
+            "INSERT INTO vfs_pending_ops (
+                drive_id, ino, op_kind, path, old_path, item_id,
+                remote_drive_id, remote_item_id, enqueued_at_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                drv,
+                u64_to_i64(op.ino),
+                op.op_kind,
+                op.path,
+                op.old_path,
+                op.item_id,
+                op.remote_drive_id,
+                op.remote_item_id,
+                op.enqueued_at_ns,
+            ],
+        )?;
+        let op_id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(op_id)
+    }
+
+    /// Lists all pending VFS writeback operations for the active drive in FIFO `op_id` order.
+    pub fn list_vfs_pending_ops(&self) -> Result<Vec<VfsPendingOpRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT op_id, drive_id, ino, op_kind, path, old_path, item_id,
+                    remote_drive_id, remote_item_id, enqueued_at_ns
+             FROM vfs_pending_ops WHERE drive_id = ?1 ORDER BY op_id ASC",
+        )?;
+        let rows = stmt.query_map(params![self.active_drive_id], row_to_vfs_pending_op)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Removes a completed VFS pending operation by `op_id`.
+    pub fn remove_vfs_pending_op(&mut self, op_id: i64) -> Result<bool, CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let affected = tx.execute(
+            "DELETE FROM vfs_pending_ops WHERE op_id = ?1",
+            params![op_id],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Removes all pending VFS upload/mkdir ops associated with `ino` (e.g., before unlinking an unuploaded file).
+    pub fn remove_vfs_pending_ops_for_ino(&mut self, ino: u64) -> Result<usize, CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let affected = tx.execute(
+            "DELETE FROM vfs_pending_ops WHERE drive_id = ?1 AND ino = ?2",
+            params![self.active_drive_id, u64_to_i64(ino)],
+        )?;
+        tx.commit()?;
+        Ok(affected)
+    }
+}
+
+fn row_to_cas_blob(row: &rusqlite::Row<'_>) -> rusqlite::Result<CasBlobRow> {
+    Ok(CasBlobRow {
+        quickxorhash: row.get(0)?,
+        sha256_hex: row.get(1)?,
+        size: i64_to_u64(row.get(2)?),
+        ref_count: i64_to_u64(row.get(3)?),
+        created_at_ns: row.get(4)?,
+        last_accessed_ns: row.get(5)?,
+    })
+}
+
+fn row_to_cas_ref(row: &rusqlite::Row<'_>) -> rusqlite::Result<CasRefRow> {
+    Ok(CasRefRow {
+        drive_id: row.get(0)?,
+        logical_path: row.get(1)?,
+        quickxorhash: row.get(2)?,
+        sha256_hex: row.get(3)?,
+        updated_at_ns: row.get(4)?,
+    })
+}
+
+fn row_to_shared_mount(row: &rusqlite::Row<'_>) -> rusqlite::Result<SharedMountRecord> {
+    let is_dir_raw: i64 = row.get(4)?;
+    let ro_raw: i64 = row.get(5)?;
+    Ok(SharedMountRecord {
+        mount_path: row.get(0)?,
+        remote_drive_id: row.get(1)?,
+        remote_item_id: row.get(2)?,
+        name: row.get(3)?,
+        is_dir: is_dir_raw != 0,
+        read_only: ro_raw != 0,
+        owner_display_name: row.get(6)?,
+        etag: row.get(7)?,
+        quickxorhash: row.get(8)?,
+        size: i64_to_u64(row.get(9)?),
+        mounted_at_ns: row.get(10)?,
+    })
+}
+
+fn row_to_locked_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<LockedItemRecord> {
+    let retry_raw: i64 = row.get(5)?;
+    let retry_after_raw: Option<i64> = row.get(6)?;
+    Ok(LockedItemRecord {
+        drive_id: row.get(0)?,
+        path: row.get(1)?,
+        item_id: row.get(2)?,
+        operation: row.get(3)?,
+        local_hash: row.get(4)?,
+        retry_count: u32::try_from(retry_raw.max(0)).unwrap_or(u32::MAX),
+        retry_after_secs: retry_after_raw.map(i64_to_u64),
+        next_retry_at_ns: row.get(7)?,
+        locked_since_ns: row.get(8)?,
+        last_error: row.get(9)?,
+    })
+}
+
+fn row_to_vfs_inode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<VfsInodeRow, CoreError>> {
+    let is_dir_raw: i64 = row.get(6)?;
+    let mode_raw: i64 = row.get(8)?;
+    let ro_raw: i64 = row.get(9)?;
+    let ph_raw: String = row.get(13)?;
+    let dirty_raw: i64 = row.get(16)?;
+    let placeholder_state = match PlaceholderState::parse(&ph_raw) {
+        Ok(s) => s,
+        Err(e) => return Ok(Err(e)),
+    };
+    Ok(Ok(VfsInodeRow {
+        ino: i64_to_u64(row.get(0)?),
+        drive_id: row.get(1)?,
+        path: row.get(2)?,
+        parent_ino: i64_to_u64(row.get(3)?),
+        name: row.get(4)?,
+        item_id: row.get(5)?,
+        is_dir: is_dir_raw != 0,
+        size: i64_to_u64(row.get(7)?),
+        mode: u32::try_from(mode_raw.max(0)).unwrap_or(0o644),
+        read_only: ro_raw != 0,
+        mtime_ns: row.get(10)?,
+        ctime_ns: row.get(11)?,
+        atime_ns: row.get(12)?,
+        placeholder_state,
+        cas_qxh: row.get(14)?,
+        cas_sha256: row.get(15)?,
+        dirty: dirty_raw != 0,
+        remote_drive_id: row.get(17)?,
+        remote_item_id: row.get(18)?,
+        etag: row.get(19)?,
+        quickxorhash: row.get(20)?,
+    }))
+}
+
+fn row_to_vfs_pending_op(row: &rusqlite::Row<'_>) -> rusqlite::Result<VfsPendingOpRow> {
+    Ok(VfsPendingOpRow {
+        op_id: row.get(0)?,
+        drive_id: row.get(1)?,
+        ino: i64_to_u64(row.get(2)?),
+        op_kind: row.get(3)?,
+        path: row.get(4)?,
+        old_path: row.get(5)?,
+        item_id: row.get(6)?,
+        remote_drive_id: row.get(7)?,
+        remote_item_id: row.get(8)?,
+        enqueued_at_ns: row.get(9)?,
+    })
 }
 
 fn row_to_conflict_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConflictRecord> {

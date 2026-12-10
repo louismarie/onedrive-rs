@@ -1,0 +1,7 @@
+{
+  "kind": "vfs_dirty_survives_delta_refresh",
+  "dirty_path": "active.md",
+  "dirty_content": "local-unflushed-edits-must-survive",
+  "remote_new_path": "from_peer.md",
+  "remote_new_content": "arrived-via-delta"
+}

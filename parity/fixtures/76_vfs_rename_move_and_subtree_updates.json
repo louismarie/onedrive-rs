@@ -1,0 +1,8 @@
+{
+  "kind": "vfs_rename_move_subtree",
+  "seed_file": "origin.txt",
+  "seed_content": "persistent-identity-payload",
+  "renamed_file": "mid_name.txt",
+  "moved_dir": "dest_folder",
+  "moved_name": "final_name.txt"
+}

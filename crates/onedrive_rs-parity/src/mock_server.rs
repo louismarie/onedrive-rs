@@ -122,6 +122,14 @@ struct OAuthMockConfig {
     refresh_delay_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+struct SharedWithMeEntry {
+    owner_drive_id: String,
+    rel_path: String,
+    read_only: bool,
+    owner_display_name: String,
+}
+
 #[derive(Debug)]
 struct DriveStore {
     drive_id: String,
@@ -139,6 +147,7 @@ struct DriveStore {
     injected_delta_pages: VecDeque<DeltaPage>,
     delete_request_count: u64,
     put_request_paths: Vec<String>,
+    locked_paths: BTreeMap<String, Option<u64>>,
 }
 
 impl DriveStore {
@@ -159,7 +168,45 @@ impl DriveStore {
             injected_delta_pages: VecDeque::new(),
             delete_request_count: 0,
             put_request_paths: Vec::new(),
+            locked_paths: BTreeMap::new(),
         }
+    }
+
+    fn locked_retry_after(&self, rel_path: &str) -> Option<Option<u64>> {
+        let folded = normalize_rel_path(rel_path).to_lowercase();
+        self.locked_paths.get(&folded).copied()
+    }
+
+    fn locked_retry_after_by_id(&self, item_id: &str) -> Option<(String, Option<u64>)> {
+        let item = self.items_by_id.get(item_id)?;
+        let folded = item.path.to_lowercase();
+        self.locked_paths
+            .get(&folded)
+            .copied()
+            .map(|ra| (item.path.clone(), ra))
+    }
+
+    fn list_direct_children(&self, folder_id: &str) -> Result<Vec<DriveItem>, (u16, String)> {
+        let folder = self
+            .items_by_id
+            .get(folder_id)
+            .filter(|i| !i.deleted && i.is_dir)
+            .ok_or_else(|| (404, format!("folder '{folder_id}' not found")))?;
+        let prefix = format!("{}/", folder.path);
+        let mut children: Vec<DriveItem> = self
+            .items_by_id
+            .values()
+            .filter(|it| {
+                !it.deleted
+                    && it
+                        .path
+                        .strip_prefix(&prefix)
+                        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+            })
+            .map(StoredItem::to_drive_item)
+            .collect();
+        children.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        Ok(children)
     }
 
     fn alloc_item_id(&mut self) -> String {
@@ -632,14 +679,17 @@ struct MockServerState {
     base_url: String,
     next_session_id: u64,
     drives: BTreeMap<String, DriveStore>,
+    shared_with_me: Vec<SharedWithMeEntry>,
     upload_sessions: BTreeMap<String, LiveUploadSession>,
     injected_errors: VecDeque<(u16, Option<String>)>,
     corrupt_next_download: bool,
     oauth: Option<OAuthMockConfig>,
     request_count: u64,
+    content_get_count: u64,
     chunk_put_count: u64,
     range_request_count: u64,
     etag_412_download_count: u64,
+    locked_423_count: u64,
     oauth_refresh_count: u64,
     unauthorized_401_count: u64,
 }
@@ -655,14 +705,17 @@ impl MockServerState {
             base_url,
             next_session_id: 1,
             drives,
+            shared_with_me: Vec::new(),
             upload_sessions: BTreeMap::new(),
             injected_errors: VecDeque::new(),
             corrupt_next_download: false,
             oauth: None,
             request_count: 0,
+            content_get_count: 0,
             chunk_put_count: 0,
             range_request_count: 0,
             etag_412_download_count: 0,
+            locked_423_count: 0,
             oauth_refresh_count: 0,
             unauthorized_401_count: 0,
         }
@@ -847,6 +900,7 @@ impl MockServerState {
         if_match: Option<&str>,
         range_header: Option<&str>,
     ) -> HttpResponse {
+        self.content_get_count += 1;
         let corrupt = self.corrupt_next_download;
         let (etag, mut data) = {
             let Ok(drv) = self.drive_ref(drive_id) else {
@@ -1073,6 +1127,97 @@ impl LiveMockGraphServer {
                     .and_then(|drv| drv.put_file_internal(rel_path, content, None).ok())
             })
             .map(|(_, item)| item)
+    }
+
+    /// Directly creates a folder in `drive_id`.
+    pub fn create_folder_direct_in_drive(
+        &self,
+        drive_id: &str,
+        rel_path: &str,
+    ) -> Option<DriveItem> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|mut st| {
+                st.drives
+                    .get_mut(drive_id)
+                    .and_then(|drv| drv.create_folder_internal(rel_path, "replace").ok())
+            })
+            .map(|(_, item)| item)
+    }
+
+    /// Registers an item from `owner_drive_id` to be returned by `GET /me/drive/sharedWithMe`.
+    pub fn share_item_with_me(
+        &self,
+        owner_drive_id: &str,
+        rel_path: &str,
+        read_only: bool,
+        owner_display_name: &str,
+    ) {
+        if let Ok(mut st) = self.state.lock() {
+            let norm = normalize_rel_path(rel_path);
+            st.shared_with_me.retain(|e| {
+                !(e.owner_drive_id == owner_drive_id && e.rel_path.eq_ignore_ascii_case(&norm))
+            });
+            st.shared_with_me.push(SharedWithMeEntry {
+                owner_drive_id: owner_drive_id.to_string(),
+                rel_path: norm,
+                read_only,
+                owner_display_name: owner_display_name.to_string(),
+            });
+        }
+    }
+
+    /// Places an Office co-authoring `HTTP 423 Locked` lock on `rel_path` in the default `"me"` drive.
+    pub fn lock_item(&self, rel_path: &str, retry_after_secs: Option<u64>) {
+        self.lock_item_in_drive("me", rel_path, retry_after_secs);
+    }
+
+    /// Places an Office co-authoring `HTTP 423 Locked` lock on `rel_path` in `drive_id`.
+    pub fn lock_item_in_drive(
+        &self,
+        drive_id: &str,
+        rel_path: &str,
+        retry_after_secs: Option<u64>,
+    ) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(drv) = st.drives.get_mut(drive_id) {
+                drv.locked_paths.insert(
+                    normalize_rel_path(rel_path).to_lowercase(),
+                    retry_after_secs,
+                );
+            }
+        }
+    }
+
+    /// Releases an Office co-authoring `HTTP 423 Locked` lock on `rel_path` in `"me"`.
+    pub fn unlock_item(&self, rel_path: &str) {
+        self.unlock_item_in_drive("me", rel_path);
+    }
+
+    /// Releases an Office co-authoring `HTTP 423 Locked` lock on `rel_path` in `drive_id`.
+    pub fn unlock_item_in_drive(&self, drive_id: &str, rel_path: &str) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(drv) = st.drives.get_mut(drive_id) {
+                drv.locked_paths
+                    .remove(&normalize_rel_path(rel_path).to_lowercase());
+            }
+        }
+    }
+
+    /// Total HTTP `423 Locked` responses issued by the server.
+    #[must_use]
+    pub fn locked_423_count(&self) -> u64 {
+        self.state.lock().map(|st| st.locked_423_count).unwrap_or(0)
+    }
+
+    /// Total `GET .../content` file download requests served since startup.
+    #[must_use]
+    pub fn content_get_count(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|st| st.content_get_count)
+            .unwrap_or(0)
     }
 
     /// Directly deletes an active file or folder in the default `"me"` drive.
@@ -1586,6 +1731,57 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
         }
     }
 
+    // 2b. Microsoft Graph sharedWithMe discovery: GET /me/drive/sharedWithMe
+    if req.method == "GET" && path == "/me/drive/sharedWithMe" {
+        let mut items_json: Vec<serde_json::Value> = Vec::new();
+        for entry in &st.shared_with_me {
+            let Some(owner_drv) = st.drives.get(&entry.owner_drive_id) else {
+                continue;
+            };
+            let folded = entry.rel_path.to_lowercase();
+            let Some(id) = owner_drv.path_index.get(&folded) else {
+                continue;
+            };
+            let Some(stored) = owner_drv.items_by_id.get(id).filter(|i| !i.deleted) else {
+                continue;
+            };
+            let di = stored.to_drive_item();
+            let role = if entry.read_only { "read" } else { "write" };
+            let remote_item_val = json!({
+                "id": di.id,
+                "name": di.name,
+                "eTag": di.etag,
+                "size": di.size,
+                "file": di.file,
+                "folder": di.folder,
+                "parentReference": di.parent_reference,
+                "shared": {
+                    "scope": "users",
+                    "owner": {
+                        "user": {
+                            "displayName": entry.owner_display_name
+                        }
+                    }
+                },
+                "permissions": [
+                    { "id": "perm-1", "roles": [role] }
+                ],
+                "readOnly": entry.read_only
+            });
+            items_json.push(json!({
+                "id": format!("shared-{}-{}", entry.owner_drive_id, stored.id),
+                "name": di.name,
+                "eTag": di.etag,
+                "size": di.size,
+                "file": di.file,
+                "folder": di.folder,
+                "remoteItem": remote_item_val,
+                "readOnly": entry.read_only
+            }));
+        }
+        return HttpResponse::json(200, &json!({ "value": items_json }));
+    }
+
     // 3. Resolve drive-scoped routes:
     //    - /me/drive{rest}
     //    - /drives/{drive_id}{rest}
@@ -1675,6 +1871,14 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
             };
             return match req.method.as_str() {
                 "PUT" => {
+                    if let Some(ra) = st
+                        .drives
+                        .get(&drive_id)
+                        .and_then(|d| d.locked_retry_after(&rel_path))
+                    {
+                        st.locked_423_count += 1;
+                        return locked_response(&rel_path, ra);
+                    }
                     let res = match st.drive_mut(&drive_id) {
                         Ok(drv) => {
                             drv.put_request_paths.push(normalize_rel_path(&rel_path));
@@ -1712,6 +1916,14 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
             let Ok(rel_path) = percent_decode(enc_rel) else {
                 return HttpResponse::error(400, "invalid percent-encoding in path");
             };
+            if let Some(ra) = st
+                .drives
+                .get(&drive_id)
+                .and_then(|d| d.locked_retry_after(&rel_path))
+            {
+                st.locked_423_count += 1;
+                return locked_response(&rel_path, ra);
+            }
             if let Ok(drv) = st.drive_mut(&drive_id) {
                 drv.put_request_paths.push(normalize_rel_path(&rel_path));
             }
@@ -1778,14 +1990,122 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
 
     // 3d. Item-id addressed operations: {prefix}/items/{id}...
     if let Some(after_items) = sub_path.strip_prefix("/items/") {
-        if let Some(enc_id) = after_items.strip_suffix("/content") {
+        if let Some(enc_id) = after_items.strip_suffix("/children") {
             if req.method != "GET" {
-                return HttpResponse::error(405, "expected GET for /content");
+                return HttpResponse::error(405, "expected GET for /items/{id}/children");
             }
             let Ok(item_id) = percent_decode(enc_id) else {
                 return HttpResponse::error(400, "invalid item_id encoding");
             };
-            return st.serve_file_content(&drive_id, &item_id, if_match, range_hdr);
+            let res = match st.drive_ref(&drive_id) {
+                Ok(drv) => drv.list_direct_children(&item_id),
+                Err(e) => Err(e),
+            };
+            return match res {
+                Ok(children) => HttpResponse::json(200, &json!({ "value": children })),
+                Err((code, msg)) => HttpResponse::error(code, msg),
+            };
+        }
+
+        // PUT {prefix}/items/{parent_id}:/{child_rel_path}:/content
+        if let Some((enc_parent_id, rest_child)) = after_items.split_once(":/") {
+            if let Some(enc_child) = rest_child.strip_suffix(":/content") {
+                if req.method != "PUT" {
+                    return HttpResponse::error(405, "expected PUT for child content");
+                }
+                let Ok(parent_id) = percent_decode(enc_parent_id) else {
+                    return HttpResponse::error(400, "invalid parent_id encoding");
+                };
+                let Ok(child_rel) = percent_decode(enc_child) else {
+                    return HttpResponse::error(400, "invalid child path encoding");
+                };
+                let parent_path = match st
+                    .drive_ref(&drive_id)
+                    .ok()
+                    .and_then(|d| d.items_by_id.get(&parent_id))
+                    .filter(|i| !i.deleted && i.is_dir)
+                {
+                    Some(p) => p.path.clone(),
+                    None => {
+                        return HttpResponse::error(
+                            404,
+                            format!("parent folder '{parent_id}' not found"),
+                        );
+                    }
+                };
+                let full_rel = format!(
+                    "{}/{}",
+                    parent_path.trim_matches('/'),
+                    child_rel.trim_matches('/')
+                );
+                if let Some(ra) = st
+                    .drives
+                    .get(&drive_id)
+                    .and_then(|d| d.locked_retry_after(&full_rel))
+                {
+                    st.locked_423_count += 1;
+                    return locked_response(&full_rel, ra);
+                }
+                let res = match st.drive_mut(&drive_id) {
+                    Ok(drv) => {
+                        drv.put_request_paths.push(normalize_rel_path(&full_rel));
+                        drv.put_file_internal(&full_rel, req.body.clone(), if_match)
+                    }
+                    Err(e) => Err(e),
+                };
+                return match res {
+                    Ok((status, item)) => match serde_json::to_value(item) {
+                        Ok(v) => HttpResponse::json(status, &v),
+                        Err(e) => HttpResponse::error(500, e.to_string()),
+                    },
+                    Err((code, msg)) => HttpResponse::error(code, msg),
+                };
+            }
+        }
+
+        if let Some(enc_id) = after_items.strip_suffix("/content") {
+            let Ok(item_id) = percent_decode(enc_id) else {
+                return HttpResponse::error(400, "invalid item_id encoding");
+            };
+            return match req.method.as_str() {
+                "GET" => st.serve_file_content(&drive_id, &item_id, if_match, range_hdr),
+                "PUT" => {
+                    if let Some((path, ra)) = st
+                        .drives
+                        .get(&drive_id)
+                        .and_then(|d| d.locked_retry_after_by_id(&item_id))
+                    {
+                        st.locked_423_count += 1;
+                        return locked_response(&path, ra);
+                    }
+                    let target_path = match st
+                        .drive_ref(&drive_id)
+                        .ok()
+                        .and_then(|d| d.items_by_id.get(&item_id))
+                        .filter(|i| !i.deleted)
+                    {
+                        Some(it) => it.path.clone(),
+                        None => {
+                            return HttpResponse::error(404, format!("item '{item_id}' not found"));
+                        }
+                    };
+                    let res = match st.drive_mut(&drive_id) {
+                        Ok(drv) => {
+                            drv.put_request_paths.push(target_path.clone());
+                            drv.put_file_internal(&target_path, req.body.clone(), if_match)
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match res {
+                        Ok((status, item)) => match serde_json::to_value(item) {
+                            Ok(v) => HttpResponse::json(status, &v),
+                            Err(e) => HttpResponse::error(500, e.to_string()),
+                        },
+                        Err((code, msg)) => HttpResponse::error(code, msg),
+                    }
+                }
+                _ => HttpResponse::error(405, "method not allowed on /items/{id}/content"),
+            };
         }
 
         let Ok(item_id) = percent_decode(after_items.trim_matches('/')) else {
@@ -1806,6 +2126,14 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
                 None => HttpResponse::error(404, format!("item '{item_id}' not found")),
             },
             "PATCH" => {
+                if let Some((path, ra)) = st
+                    .drives
+                    .get(&drive_id)
+                    .and_then(|d| d.locked_retry_after_by_id(&item_id))
+                {
+                    st.locked_423_count += 1;
+                    return locked_response(&path, ra);
+                }
                 let Ok(body_json) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
                     return HttpResponse::error(400, "invalid JSON body for PATCH");
                 };
@@ -1822,6 +2150,14 @@ fn dispatch_request(req: &HttpRequest, state: &Arc<Mutex<MockServerState>>) -> H
                 }
             }
             "DELETE" => {
+                if let Some((path, ra)) = st
+                    .drives
+                    .get(&drive_id)
+                    .and_then(|d| d.locked_retry_after_by_id(&item_id))
+                {
+                    st.locked_423_count += 1;
+                    return locked_response(&path, ra);
+                }
                 let res = match st.drive_mut(&drive_id) {
                     Ok(drv) => {
                         drv.delete_request_count += 1;
@@ -1977,6 +2313,17 @@ fn parse_content_range(header: &str) -> Result<(u64, u64, u64), (u16, String)> {
     Ok((start, end, total))
 }
 
+fn locked_response(path: &str, retry_after_secs: Option<u64>) -> HttpResponse {
+    let mut resp = HttpResponse::error(
+        423,
+        format!("Item '{path}' is locked by Office co-authoring"),
+    );
+    if let Some(secs) = retry_after_secs {
+        resp.headers.push(("Retry-After".into(), secs.to_string()));
+    }
+    resp
+}
+
 fn status_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -1986,12 +2333,14 @@ fn status_reason(status: u16) -> &'static str {
         206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
         410 => "Gone",
         412 => "Precondition Failed",
         416 => "Range Not Satisfiable",
+        423 => "Locked",
         429 => "Too Many Requests",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
@@ -2002,11 +2351,13 @@ fn status_code_name(status: u16) -> &'static str {
     match status {
         400 => "invalidRequest",
         401 => "InvalidAuthenticationToken",
+        403 => "accessDenied",
         404 => "itemNotFound",
         409 => "nameAlreadyExists",
         410 => "resyncRequired",
         412 => "preconditionFailed",
         416 => "invalidRange",
+        423 => "resourceLocked",
         429 => "activityLimitReached",
         503 => "serviceNotAvailable",
         _ => "generalException",

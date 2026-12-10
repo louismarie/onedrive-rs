@@ -4,8 +4,9 @@ use crate::auth::{
 };
 use crate::db::DEFAULT_DRIVE_ID;
 use crate::graph::{
-    ByteRange, DeltaAccumulator, DeltaPage, DeltaPageStatus, DriveItem, UploadChunkResponse,
-    UploadSession, DEFAULT_UPLOAD_CHUNK_SIZE, UPLOAD_CHUNK_ALIGNMENT,
+    ByteRange, DeltaAccumulator, DeltaPage, DeltaPageStatus, DriveItem, SharedDriveItem,
+    SharedWithMeItem, UploadChunkResponse, UploadSession, DEFAULT_UPLOAD_CHUNK_SIZE,
+    UPLOAD_CHUNK_ALIGNMENT,
 };
 use crate::quickxorhash::{quickxorhash_file, QuickXorHash};
 use crate::security::preserve_permissions_before_rename;
@@ -93,6 +94,18 @@ pub struct DriveMetadata {
 struct DriveListResponse {
     #[serde(default)]
     value: Vec<DriveMetadata>,
+}
+
+#[derive(Deserialize)]
+struct SharedWithMeResponse {
+    #[serde(default)]
+    value: Vec<SharedDriveItem>,
+}
+
+#[derive(Deserialize)]
+struct ChildrenListResponse {
+    #[serde(default)]
+    value: Vec<DriveItem>,
 }
 
 fn default_max_concurrent_transfers() -> usize {
@@ -403,6 +416,111 @@ impl HttpGraphClient {
         if let Some(ref limiter) = self.download_limiter {
             let _ = limiter.acquire(bytes);
         }
+    }
+
+    /// Clones this client targeting a different `DriveTarget` (e.g. a remote owner's drive from
+    /// `/me/drive/sharedWithMe`) while sharing the same `TokenManager` and bandwidth limiters.
+    pub fn for_drive_target(&self, drive_target: DriveTarget) -> Result<Self, CoreError> {
+        let mut cfg = self.config.clone();
+        cfg.drive_target = drive_target;
+        Self::with_shared_state(
+            cfg,
+            Arc::clone(&self.token_manager),
+            self.upload_limiter.clone(),
+            self.download_limiter.clone(),
+        )
+    }
+
+    /// Discovers items shared with the current user (`GET /me/drive/sharedWithMe`), returning
+    /// deterministic sorted `SharedWithMeItem` entries with validated names and permissions.
+    pub fn list_shared_with_me(&self) -> Result<Vec<SharedWithMeItem>, CoreError> {
+        let url = format!("{}/me/drive/sharedWithMe", self.config.graph_base_url);
+        let resp = self.execute_with_retry("me/drive/sharedWithMe", |token| {
+            self.auth_request("GET", &url, token)
+                .call()
+                .map_err(Box::new)
+        })?;
+        let body = resp.into_string()?;
+        let parsed: SharedWithMeResponse = serde_json::from_str(&body)?;
+        let mut items = Vec::with_capacity(parsed.value.len());
+        for raw in parsed.value {
+            items.push(raw.into_shared_item()?);
+        }
+        items.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.remote_drive_id.cmp(&b.remote_drive_id))
+                .then_with(|| a.remote_item_id.cmp(&b.remote_item_id))
+        });
+        Ok(items)
+    }
+
+    /// Lists direct children of a folder item by ID (`GET {drive}/items/{id}/children`).
+    pub fn list_children_by_id(&self, item_id: &str) -> Result<Vec<DriveItem>, CoreError> {
+        let encoded = percent_encode_segment(item_id);
+        let url = format!("{}/items/{encoded}/children", self.drive_base_url());
+        let resp = self.execute_with_retry(item_id, |token| {
+            self.auth_request("GET", &url, token)
+                .call()
+                .map_err(Box::new)
+        })?;
+        let body = resp.into_string()?;
+        let parsed: ChildrenListResponse = serde_json::from_str(&body)?;
+        let mut children = parsed.value;
+        children.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        Ok(children)
+    }
+
+    /// Uploads content directly to an item addressed by ID (`PUT {drive}/items/{id}/content`),
+    /// useful for writing back to read-write `sharedWithMe` files on a remote owner's drive.
+    pub fn upload_item_by_id_bytes(
+        &self,
+        item_id: &str,
+        bytes: &[u8],
+        if_match_etag: Option<&str>,
+    ) -> Result<DriveItem, CoreError> {
+        let encoded = percent_encode_segment(item_id);
+        let url = format!("{}/items/{encoded}/content", self.drive_base_url());
+        self.pace_upload(bytes.len() as u64);
+        let resp = self.execute_with_retry(item_id, |token| {
+            let mut req = self
+                .auth_request("PUT", &url, token)
+                .set("Content-Type", "application/octet-stream");
+            if let Some(etag) = if_match_etag {
+                req = req.set("If-Match", etag);
+            }
+            req.send_bytes(bytes).map_err(Box::new)
+        })?;
+        let body = resp.into_string()?;
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    /// Uploads a child file under `parent_item_id` (`PUT {drive}/items/{parent_id}:/{name}:/content`).
+    pub fn upload_child_by_parent_id(
+        &self,
+        parent_item_id: &str,
+        child_rel_path: &str,
+        bytes: &[u8],
+        if_match_etag: Option<&str>,
+    ) -> Result<DriveItem, CoreError> {
+        let enc_parent = percent_encode_segment(parent_item_id);
+        let enc_child = encode_graph_path_segments(child_rel_path);
+        let url = format!(
+            "{}/items/{enc_parent}:/{enc_child}:/content",
+            self.drive_base_url()
+        );
+        self.pace_upload(bytes.len() as u64);
+        let resp = self.execute_with_retry(child_rel_path, |token| {
+            let mut req = self
+                .auth_request("PUT", &url, token)
+                .set("Content-Type", "application/octet-stream");
+            if let Some(etag) = if_match_etag {
+                req = req.set("If-Match", etag);
+            }
+            req.send_bytes(bytes).map_err(Box::new)
+        })?;
+        let body = resp.into_string()?;
+        Ok(serde_json::from_str(&body)?)
     }
 
     /// Lists SharePoint document library drives for `site_id` (`GET /sites/{site-id}/drives`).
@@ -1155,6 +1273,9 @@ impl HttpGraphClient {
                             continue;
                         }
 
+                        let retry_after_hdr = resp
+                            .header("Retry-After")
+                            .and_then(|v| v.trim().parse::<u64>().ok());
                         let raw_message = resp.into_string().unwrap_or_default();
                         let message = self.redact(&raw_message);
                         if status == 410 || is_graph_resync_required(&raw_message) {
@@ -1163,6 +1284,13 @@ impl HttpGraphClient {
                         if status == 412 {
                             return Err(CoreError::PreconditionFailed {
                                 path: redact_secrets(resource_label),
+                                message,
+                            });
+                        }
+                        if status == 423 {
+                            return Err(CoreError::ItemLocked {
+                                path: redact_secrets(resource_label),
+                                retry_after_secs: retry_after_hdr,
                                 message,
                             });
                         }

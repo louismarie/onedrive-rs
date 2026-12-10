@@ -2,6 +2,7 @@
 
 mod pass4_eval;
 mod pass5_eval;
+mod pass6_eval;
 
 use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
@@ -127,9 +128,12 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
         "scale_10000_disk_sqlite" => eval_scale_10000_disk_sqlite(fixture),
         other => match pass4_eval::eval_pass4_fixture(other, fixture.clone()) {
             Some(res) => res,
-            None => match pass5_eval::eval_pass5_fixture(other, fixture) {
+            None => match pass5_eval::eval_pass5_fixture(other, fixture.clone()) {
                 Some(res) => res,
-                None => Err(format!("unknown parity fixture kind '{other}'").into()),
+                None => match pass6_eval::eval_pass6_fixture(other, fixture) {
+                    Some(res) => res,
+                    None => Err(format!("unknown parity fixture kind '{other}'").into()),
+                },
             },
         },
     }

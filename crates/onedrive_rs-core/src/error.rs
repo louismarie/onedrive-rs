@@ -82,4 +82,24 @@ pub enum CoreError {
 
     #[error("conflict resolution error for '{path}': {reason}")]
     ConflictResolution { path: String, reason: String },
+
+    #[error("item locked by remote co-authoring (HTTP 423 Locked) for '{path}': {message}")]
+    ItemLocked {
+        path: String,
+        retry_after_secs: Option<u64>,
+        message: String,
+    },
+
+    #[error("read-only item '{path}' cannot be modified: {reason}")]
+    ReadOnlyItem { path: String, reason: String },
+
+    #[error("content-addressed store error: {0}")]
+    Cas(String),
+
+    #[error("virtual filesystem error (errno {errno}) for '{path}': {reason}")]
+    Vfs {
+        errno: i32,
+        path: String,
+        reason: String,
+    },
 }

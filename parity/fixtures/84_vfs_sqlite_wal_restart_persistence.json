@@ -1,0 +1,5 @@
+{
+  "kind": "vfs_sqlite_wal_restart",
+  "path": "durable.txt",
+  "payload": "survives-vfs-restart-in-sqlite-wal"
+}

@@ -1,0 +1,4 @@
+{
+  "kind": "cas_bitrot_detection",
+  "payload": "integrity-checked-dual-hash-cas-blob"
+}

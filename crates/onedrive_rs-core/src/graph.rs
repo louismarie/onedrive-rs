@@ -125,6 +125,234 @@ pub struct ItemReference {
     pub path: Option<String>,
 }
 
+/// Microsoft Graph identity descriptor (`user` / `application` display name and ID).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct IdentityFacet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(
+        rename = "displayName",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub display_name: Option<String>,
+}
+
+/// Microsoft Graph identity set (`owner` / `sharedBy`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct IdentitySetFacet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<IdentityFacet>,
+}
+
+/// Microsoft Graph `shared` facet on items returned by `/me/drive/sharedWithMe`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SharedFacet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<IdentitySetFacet>,
+    #[serde(rename = "sharedBy", default, skip_serializing_if = "Option::is_none")]
+    pub shared_by: Option<IdentitySetFacet>,
+}
+
+/// Microsoft Graph `permission` facet indicating roles (`"read"`, `"write"`, `"owner"`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct PermissionFacet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+/// Microsoft Graph `remoteItem` facet attached to items in `/me/drive/sharedWithMe`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct RemoteItemFacet {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(rename = "eTag", default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileFacet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<FolderFacet>,
+    #[serde(
+        rename = "parentReference",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_reference: Option<ItemReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<SharedFacet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Vec<PermissionFacet>>,
+    #[serde(rename = "readOnly", default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+}
+
+/// Effective access level of a `/me/drive/sharedWithMe` remote mount point.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedPermission {
+    ReadOnly,
+    ReadWrite,
+}
+
+impl SharedPermission {
+    /// Returns `true` if mutations are forbidden on this shared mount point.
+    #[must_use]
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
+}
+
+/// Raw Graph item entry returned inside `GET /me/drive/sharedWithMe` (`{ "value": [...] }`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SharedDriveItem {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "eTag", default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileFacet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<FolderFacet>,
+    #[serde(
+        rename = "remoteItem",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub remote_item: Option<RemoteItemFacet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<SharedFacet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Vec<PermissionFacet>>,
+    #[serde(rename = "readOnly", default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+}
+
+/// Normalized, security-validated representation of a `/me/drive/sharedWithMe` remote item.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SharedWithMeItem {
+    pub remote_drive_id: String,
+    pub remote_item_id: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub permission: SharedPermission,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quickxorhash: Option<String>,
+    pub size: u64,
+}
+
+impl SharedDriveItem {
+    /// Parses and validates a raw `/me/drive/sharedWithMe` item into a deterministic `SharedWithMeItem`.
+    pub fn into_shared_item(self) -> Result<SharedWithMeItem, CoreError> {
+        let remote = self.remote_item.as_ref();
+        let remote_drive_id = remote
+            .and_then(|r| r.parent_reference.as_ref())
+            .and_then(|p| p.drive_id.clone())
+            .filter(|d| !d.trim().is_empty())
+            .ok_or_else(|| {
+                CoreError::DeltaProtocol(format!(
+                    "sharedWithMe item '{}' missing remoteItem.parentReference.driveId",
+                    self.id
+                ))
+            })?;
+        let remote_item_id = remote
+            .map(|r| r.id.clone())
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| self.id.clone());
+        let name = remote
+            .and_then(|r| r.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| self.name.clone());
+        if name.trim().is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+        {
+            return Err(CoreError::SecurityViolation {
+                path: name,
+                reason: "unsafe sharedWithMe item name rejected".into(),
+            });
+        }
+        let is_dir = remote
+            .map(|r| r.folder.is_some() && r.file.is_none())
+            .unwrap_or_else(|| self.folder.is_some() && self.file.is_none());
+        let size = remote.and_then(|r| r.size).or(self.size).unwrap_or(0);
+        let etag = remote.and_then(|r| r.etag.clone()).or(self.etag);
+        let quickxorhash = remote
+            .and_then(|r| r.file.as_ref())
+            .or(self.file.as_ref())
+            .and_then(|f| f.hashes.as_ref())
+            .and_then(|h| h.quick_xor_hash.clone());
+        let owner_display_name = remote
+            .and_then(|r| r.shared.as_ref())
+            .or(self.shared.as_ref())
+            .and_then(|s| s.owner.as_ref().or(s.shared_by.as_ref()))
+            .and_then(|id| id.user.as_ref())
+            .and_then(|u| u.display_name.clone());
+
+        let permission = resolve_shared_permission(
+            remote.and_then(|r| r.read_only).or(self.read_only),
+            remote
+                .and_then(|r| r.permissions.as_deref())
+                .or(self.permissions.as_deref()),
+        );
+
+        Ok(SharedWithMeItem {
+            remote_drive_id,
+            remote_item_id,
+            name,
+            is_dir,
+            permission,
+            owner_display_name,
+            etag,
+            quickxorhash,
+            size,
+        })
+    }
+}
+
+fn resolve_shared_permission(
+    explicit_read_only: Option<bool>,
+    permissions: Option<&[PermissionFacet]>,
+) -> SharedPermission {
+    if let Some(ro) = explicit_read_only {
+        return if ro {
+            SharedPermission::ReadOnly
+        } else {
+            SharedPermission::ReadWrite
+        };
+    }
+    if let Some(perms) = permissions {
+        let can_write = perms.iter().any(|p| {
+            p.roles.iter().any(|r| {
+                r.eq_ignore_ascii_case("write")
+                    || r.eq_ignore_ascii_case("owner")
+                    || r.eq_ignore_ascii_case("sp.full control")
+            })
+        });
+        if can_write {
+            return SharedPermission::ReadWrite;
+        }
+        return SharedPermission::ReadOnly;
+    }
+    // Fail-safe default: read-only when permissions are omitted.
+    SharedPermission::ReadOnly
+}
+
 impl DriveItem {
     /// Returns `true` if this item represents the drive root container itself.
     #[must_use]

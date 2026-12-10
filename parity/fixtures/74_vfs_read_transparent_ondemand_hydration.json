@@ -1,0 +1,8 @@
+{
+  "kind": "vfs_read_ondemand_hydration",
+  "path": "media/manual.txt",
+  "payload": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-onedrive-vfs-hydrate",
+  "slice_offset": 10,
+  "slice_len": 16,
+  "expected_slice": "ABCDEFGHIJKLMNOP"
+}

@@ -1,11 +1,12 @@
 use crate::auth::TokenManager;
+use crate::cas::ContentAddressedStore;
 use crate::db::{
-    current_time_ns, ConflictRecord, DriveRecord, PendingDownload, PendingUpload, PlaceholderState,
-    SyncDb, TrackedItem, VaultItemMeta, STATE_DB_FILENAME,
+    current_time_ns, ConflictRecord, DriveRecord, LockedItemRecord, PendingDownload, PendingUpload,
+    PlaceholderState, SharedMountRecord, SyncDb, TrackedItem, VaultItemMeta, STATE_DB_FILENAME,
 };
 use crate::graph::{
     DeltaAccumulator, DriveItem, FileFacet, FolderFacet, HashesFacet, ItemReference,
-    UploadChunkResponse, UploadSessionState,
+    SharedWithMeItem, UploadChunkResponse, UploadSessionState,
 };
 use crate::http_graph::{
     download_part_path, DownloadResult, DriveTarget, HttpGraphClient, HttpGraphConfig,
@@ -53,6 +54,10 @@ pub struct DiskSyncConfig {
     /// Skipped during JSON serialization to uphold zero-key-leak invariants.
     #[serde(skip)]
     pub vault_keyring: Option<VaultKeyRing>,
+    /// Optional shared Content-Addressed Block Deduplication Store directory.
+    /// When set, hydrated/downloaded/uploaded files are deduplicated by `(QuickXorHash, SHA-256)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_dir: Option<PathBuf>,
 }
 
 impl DiskSyncConfig {
@@ -75,6 +80,7 @@ impl DiskSyncConfig {
             graph_config: HttpGraphConfig::with_base_url(graph_base_url),
             files_on_demand: false,
             vault_keyring: None,
+            cas_dir: None,
         }
     }
 
@@ -100,6 +106,7 @@ impl DiskSyncConfig {
             graph_config,
             files_on_demand: false,
             vault_keyring: None,
+            cas_dir: None,
         }
     }
 
@@ -107,6 +114,13 @@ impl DiskSyncConfig {
     #[must_use]
     pub fn with_vault(mut self, keyring: VaultKeyRing) -> Self {
         self.vault_keyring = Some(keyring);
+        self
+    }
+
+    /// Attaches a shared Content-Addressed Block Deduplication Store directory.
+    #[must_use]
+    pub fn with_cas_dir(mut self, cas_dir: impl Into<PathBuf>) -> Self {
+        self.cas_dir = Some(cas_dir.into());
         self
     }
 }
@@ -183,6 +197,28 @@ pub struct SyncRunOptions {
     pub crash_after_chunks: Option<usize>,
     /// Fault-injection hook: interrupt streaming downloads after writing this many bytes (keeping `.part`).
     pub crash_after_download_bytes: Option<u64>,
+    /// When `true`, retry deferred `HTTP 423 Locked` items immediately regardless of `next_retry_at_ns`.
+    #[serde(default)]
+    pub force_retry_locked: bool,
+}
+
+/// Report returned by `DiskSyncClient::sync_shared_mounts`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SharedMountSyncReport {
+    pub mounts_synced: usize,
+    pub files_downloaded: usize,
+    pub files_uploaded: usize,
+    pub read_only_writes_blocked: usize,
+    pub cas_dedup_hits: usize,
+}
+
+/// Report returned by `DiskSyncClient::retry_locked_items`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct LockedRetryReport {
+    pub attempted: usize,
+    pub recovered: usize,
+    pub still_locked: usize,
+    pub conflicts_412: usize,
 }
 
 /// Structured report returned by a live disk-to-Graph sync cycle.
@@ -207,6 +243,10 @@ pub struct DiskSyncReport {
     #[serde(default)]
     pub cloud_only_placeholders_created: usize,
     pub conflicts_412_resolved: usize,
+    #[serde(default)]
+    pub deferred_423_locked: usize,
+    #[serde(default)]
+    pub locked_items_recovered: usize,
     #[serde(default)]
     pub resync_410_recovered: bool,
     #[serde(default)]
@@ -233,6 +273,7 @@ pub struct DiskSyncClient {
     config: DiskSyncConfig,
     db: SyncDb,
     graph: HttpGraphClient,
+    cas_store: Option<Arc<ContentAddressedStore>>,
 }
 
 impl DiskSyncClient {
@@ -243,15 +284,46 @@ impl DiskSyncClient {
         let mut db = SyncDb::open_for_drive(&config.db_path, &drive_id)?;
         register_config_drive(&mut db, &config, &drive_id)?;
         let graph = HttpGraphClient::new(config.graph_config.clone())?;
-        Ok(Self { config, db, graph })
+        let cas_store = match &config.cas_dir {
+            Some(dir) => Some(Arc::new(ContentAddressedStore::open(dir, &config.db_path)?)),
+            None => None,
+        };
+        Ok(Self {
+            config,
+            db,
+            graph,
+            cas_store,
+        })
     }
 
-    /// Opens a `DiskSyncClient` sharing a `TokenManager` and optional upload/download rate limiters.
+    /// Opens a `DiskSyncClient` sharing a `TokenManager`, optional upload/download rate limiters,
+    /// and optional shared `ContentAddressedStore`.
     pub fn open_with_shared(
         config: DiskSyncConfig,
         token_manager: Arc<TokenManager>,
         upload_limiter: Option<Arc<RateLimiter>>,
         download_limiter: Option<Arc<RateLimiter>>,
+    ) -> Result<Self, CoreError> {
+        let cas_store = match &config.cas_dir {
+            Some(dir) => Some(Arc::new(ContentAddressedStore::open(dir, &config.db_path)?)),
+            None => None,
+        };
+        Self::open_with_shared_cas(
+            config,
+            token_manager,
+            upload_limiter,
+            download_limiter,
+            cas_store,
+        )
+    }
+
+    /// Opens a `DiskSyncClient` sharing credentials, bandwidth limiters, and an explicit shared `ContentAddressedStore`.
+    pub fn open_with_shared_cas(
+        config: DiskSyncConfig,
+        token_manager: Arc<TokenManager>,
+        upload_limiter: Option<Arc<RateLimiter>>,
+        download_limiter: Option<Arc<RateLimiter>>,
+        cas_store: Option<Arc<ContentAddressedStore>>,
     ) -> Result<Self, CoreError> {
         fs::create_dir_all(&config.root_dir)?;
         let drive_id = config.graph_config.drive_target.db_drive_id();
@@ -263,7 +335,328 @@ impl DiskSyncClient {
             upload_limiter,
             download_limiter,
         )?;
-        Ok(Self { config, db, graph })
+        Ok(Self {
+            config,
+            db,
+            graph,
+            cas_store,
+        })
+    }
+
+    /// Returns a reference to the attached Content-Addressed Block Deduplication Store, if configured.
+    #[must_use]
+    pub fn cas_store(&self) -> Option<&Arc<ContentAddressedStore>> {
+        self.cas_store.as_ref()
+    }
+
+    /// Lists all active `HTTP 423 Locked` deferred items in SQLite for this drive.
+    pub fn list_locked_items(&self) -> Result<Vec<LockedItemRecord>, CoreError> {
+        self.db.list_locked_items()
+    }
+
+    /// Discovers items shared with the current user via `GET /me/drive/sharedWithMe`.
+    pub fn discover_shared_with_me(&self) -> Result<Vec<SharedWithMeItem>, CoreError> {
+        self.graph.list_shared_with_me()
+    }
+
+    /// Persists a `/me/drive/sharedWithMe` remote mount point in SQLite WAL (preserving read-only vs read-write permissions).
+    pub fn mount_shared_item(
+        &mut self,
+        item: &SharedWithMeItem,
+        mount_rel_path: Option<&str>,
+    ) -> Result<SharedMountRecord, CoreError> {
+        let mount_path = mount_rel_path
+            .map(normalize_rel_path)
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| format!("SharedWithMe/{}", item.name));
+        let rec = SharedMountRecord {
+            mount_path,
+            remote_drive_id: item.remote_drive_id.clone(),
+            remote_item_id: item.remote_item_id.clone(),
+            name: item.name.clone(),
+            is_dir: item.is_dir,
+            read_only: item.permission.is_read_only(),
+            owner_display_name: item.owner_display_name.clone(),
+            etag: item.etag.clone(),
+            quickxorhash: item.quickxorhash.clone(),
+            size: item.size,
+            mounted_at_ns: current_time_ns(),
+        };
+        self.db.upsert_shared_mount(&rec)?;
+        self.db.append_audit(
+            "shared_mount_added",
+            Some(&rec.mount_path),
+            Some(&rec.remote_item_id),
+            &format!(
+                "mounted sharedWithMe item from drive={} (is_dir={}, read_only={})",
+                rec.remote_drive_id, rec.is_dir, rec.read_only
+            ),
+        )?;
+        Ok(rec)
+    }
+
+    /// Lists all persisted `sharedWithMe` remote mount points in deterministic order.
+    pub fn list_shared_mounts(&self) -> Result<Vec<SharedMountRecord>, CoreError> {
+        self.db.list_shared_mounts()
+    }
+
+    /// Synchronizes all mounted `/me/drive/sharedWithMe` remote items (files and folders).
+    ///
+    /// - **Read-only mounts:** pulls remote updates locally; if local disk bytes diverge from
+    ///   remote, NEVER uploads or deletes remote (increments `read_only_writes_blocked` and logs audit).
+    /// - **Read-write mounts:** downloads new/updated remote files and uploads local edits back
+    ///   to the owner's remote drive (`/drives/{remote_drive_id}/items/{remote_item_id}`).
+    /// - Deduplicates content through the shared `ContentAddressedStore` when configured.
+    pub fn sync_shared_mounts(&mut self) -> Result<SharedMountSyncReport, CoreError> {
+        let mounts = self.db.list_shared_mounts()?;
+        let mut report = SharedMountSyncReport::default();
+
+        for mut mount in mounts {
+            let remote_client = self.graph.for_drive_target(DriveTarget::Drive {
+                drive_id: mount.remote_drive_id.clone(),
+            })?;
+            let mount_drive_key = format!("shared:{}", mount.remote_drive_id);
+
+            if mount.is_dir {
+                let local_dir = resolve_confined_path(&self.config.root_dir, &mount.mount_path)?;
+                fs::create_dir_all(&local_dir)?;
+                let children = remote_client.list_children_by_id(&mount.remote_item_id)?;
+                let mut remote_by_name: BTreeMap<String, DriveItem> = BTreeMap::new();
+                for child in children {
+                    if child.file.is_some() {
+                        remote_by_name.insert(child.name.clone(), child);
+                    }
+                }
+                for (child_name, remote_child) in &remote_by_name {
+                    let rel = format!("{}/{}", mount.mount_path, child_name);
+                    let disk_path = resolve_confined_path(&self.config.root_dir, &rel)?;
+                    let remote_qxh = remote_child.quick_xor_hash().map(String::from);
+                    let local_exists = disk_path.is_file();
+                    let local_qxh = if local_exists {
+                        Some(quickxorhash_file(&disk_path)?)
+                    } else {
+                        None
+                    };
+                    if !local_exists {
+                        let _ = remote_client.download_item_to_file(
+                            &remote_child.id,
+                            &disk_path,
+                            remote_qxh.as_deref(),
+                        )?;
+                        if let Some(cas) = &self.cas_store {
+                            let info =
+                                cas.put_file_and_attach(&mount_drive_key, &rel, &disk_path)?;
+                            if info.deduplicated {
+                                report.cas_dedup_hits += 1;
+                            }
+                        }
+                        report.files_downloaded += 1;
+                    } else if local_qxh != remote_qxh {
+                        if mount.read_only {
+                            report.read_only_writes_blocked += 1;
+                            self.db.append_audit(
+                                "shared_readonly_write_blocked",
+                                Some(&rel),
+                                Some(&remote_child.id),
+                                "blocked local write on read-only sharedWithMe folder item",
+                            )?;
+                        } else {
+                            let bytes = fs::read(&disk_path)?;
+                            let _ = remote_client.upload_item_by_id_bytes(
+                                &remote_child.id,
+                                &bytes,
+                                remote_child.etag.as_deref(),
+                            )?;
+                            if let Some(cas) = &self.cas_store {
+                                let info = cas.put_and_attach(&mount_drive_key, &rel, &bytes)?;
+                                if info.deduplicated {
+                                    report.cas_dedup_hits += 1;
+                                }
+                            }
+                            report.files_uploaded += 1;
+                        }
+                    }
+                }
+
+                // Check for locally created files inside the shared folder mount.
+                let mut local_entries = Vec::new();
+                for entry in fs::read_dir(&local_dir)? {
+                    local_entries.push(entry?.path());
+                }
+                local_entries.sort();
+                for lp in local_entries {
+                    if !lp.is_file() {
+                        continue;
+                    }
+                    let Some(fname) = lp.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if fname.starts_with('.') || remote_by_name.contains_key(fname) {
+                        continue;
+                    }
+                    let rel = format!("{}/{}", mount.mount_path, fname);
+                    if mount.read_only {
+                        report.read_only_writes_blocked += 1;
+                        self.db.append_audit(
+                            "shared_readonly_write_blocked",
+                            Some(&rel),
+                            Some(&mount.remote_item_id),
+                            "blocked local file creation inside read-only sharedWithMe folder",
+                        )?;
+                    } else {
+                        let bytes = fs::read(&lp)?;
+                        let _ = remote_client.upload_child_by_parent_id(
+                            &mount.remote_item_id,
+                            fname,
+                            &bytes,
+                            None,
+                        )?;
+                        if let Some(cas) = &self.cas_store {
+                            let info = cas.put_and_attach(&mount_drive_key, &rel, &bytes)?;
+                            if info.deduplicated {
+                                report.cas_dedup_hits += 1;
+                            }
+                        }
+                        report.files_uploaded += 1;
+                    }
+                }
+            } else {
+                let disk_path = resolve_confined_path(&self.config.root_dir, &mount.mount_path)?;
+                let remote_di = remote_client.get_item_by_id(&mount.remote_item_id)?;
+                let remote_qxh = remote_di.quick_xor_hash().map(String::from);
+                let local_exists = disk_path.is_file();
+                let local_qxh = if local_exists {
+                    Some(quickxorhash_file(&disk_path)?)
+                } else {
+                    None
+                };
+
+                if !local_exists
+                    || (mount.read_only
+                        && local_qxh == mount.quickxorhash
+                        && remote_qxh != mount.quickxorhash)
+                {
+                    let dl = remote_client.download_item_to_file(
+                        &mount.remote_item_id,
+                        &disk_path,
+                        remote_qxh.as_deref(),
+                    )?;
+                    if let Some(cas) = &self.cas_store {
+                        let info = cas.put_file_and_attach(
+                            &mount_drive_key,
+                            &mount.mount_path,
+                            &disk_path,
+                        )?;
+                        if info.deduplicated {
+                            report.cas_dedup_hits += 1;
+                        }
+                    }
+                    mount.etag = remote_di.etag.clone();
+                    mount.quickxorhash = Some(dl.quickxorhash);
+                    mount.size = dl.bytes_written;
+                    self.db.upsert_shared_mount(&mount)?;
+                    report.files_downloaded += 1;
+                } else if local_qxh != remote_qxh {
+                    let remote_changed =
+                        mount.quickxorhash.is_some() && remote_qxh != mount.quickxorhash;
+                    let local_changed =
+                        mount.quickxorhash.is_some() && local_qxh != mount.quickxorhash;
+                    if mount.read_only {
+                        if local_changed {
+                            report.read_only_writes_blocked += 1;
+                            self.db.append_audit(
+                                "shared_readonly_write_blocked",
+                                Some(&mount.mount_path),
+                                Some(&mount.remote_item_id),
+                                "blocked local write on read-only sharedWithMe file",
+                            )?;
+                        } else if remote_changed {
+                            let dl = remote_client.download_item_to_file(
+                                &mount.remote_item_id,
+                                &disk_path,
+                                remote_qxh.as_deref(),
+                            )?;
+                            if let Some(cas) = &self.cas_store {
+                                let info = cas.put_file_and_attach(
+                                    &mount_drive_key,
+                                    &mount.mount_path,
+                                    &disk_path,
+                                )?;
+                                if info.deduplicated {
+                                    report.cas_dedup_hits += 1;
+                                }
+                            }
+                            mount.etag = remote_di.etag.clone();
+                            mount.quickxorhash = Some(dl.quickxorhash);
+                            mount.size = dl.bytes_written;
+                            self.db.upsert_shared_mount(&mount)?;
+                            report.files_downloaded += 1;
+                        }
+                    } else if local_changed {
+                        let bytes = fs::read(&disk_path)?;
+                        let updated = remote_client.upload_item_by_id_bytes(
+                            &mount.remote_item_id,
+                            &bytes,
+                            mount.etag.as_deref(),
+                        )?;
+                        if let Some(cas) = &self.cas_store {
+                            let info =
+                                cas.put_and_attach(&mount_drive_key, &mount.mount_path, &bytes)?;
+                            if info.deduplicated {
+                                report.cas_dedup_hits += 1;
+                            }
+                        }
+                        mount.etag = updated.etag.clone();
+                        mount.quickxorhash = Some(quickxorhash_base64(&bytes));
+                        mount.size = bytes.len() as u64;
+                        self.db.upsert_shared_mount(&mount)?;
+                        report.files_uploaded += 1;
+                    } else if remote_changed {
+                        let dl = remote_client.download_item_to_file(
+                            &mount.remote_item_id,
+                            &disk_path,
+                            remote_qxh.as_deref(),
+                        )?;
+                        if let Some(cas) = &self.cas_store {
+                            let info = cas.put_file_and_attach(
+                                &mount_drive_key,
+                                &mount.mount_path,
+                                &disk_path,
+                            )?;
+                            if info.deduplicated {
+                                report.cas_dedup_hits += 1;
+                            }
+                        }
+                        mount.etag = remote_di.etag.clone();
+                        mount.quickxorhash = Some(dl.quickxorhash);
+                        mount.size = dl.bytes_written;
+                        self.db.upsert_shared_mount(&mount)?;
+                        report.files_downloaded += 1;
+                    }
+                }
+            }
+            report.mounts_synced += 1;
+        }
+        Ok(report)
+    }
+
+    /// Retries all deferred `HTTP 423 Locked` items for this drive immediately.
+    pub fn retry_locked_items(&mut self) -> Result<LockedRetryReport, CoreError> {
+        let locked = self.db.list_locked_items()?;
+        let mut rep = LockedRetryReport::default();
+        if locked.is_empty() {
+            return Ok(rep);
+        }
+        let sync_rep = self.sync_once_with_options(SyncRunOptions {
+            force_retry_locked: true,
+            ..SyncRunOptions::default()
+        })?;
+        let remaining = self.db.list_locked_items()?;
+        rep.attempted = locked.len();
+        rep.still_locked = remaining.len();
+        rep.recovered = sync_rep.locked_items_recovered;
+        rep.conflicts_412 = sync_rep.conflicts_412_resolved;
+        Ok(rep)
     }
 
     /// Returns the local sync root directory.
@@ -809,6 +1202,8 @@ impl DiskSyncClient {
                 concurrent_transfers: 0,
                 cloud_only_placeholders_created: 0,
                 conflicts_412_resolved: 0,
+                deferred_423_locked: 0,
+                locked_items_recovered: 0,
                 resync_410_recovered,
                 selective_sync_evicted,
                 skipped_special_entries,
@@ -845,6 +1240,8 @@ impl DiskSyncClient {
         let mut concurrent_transfers = 0usize;
         let mut cloud_only_placeholders_created = 0usize;
         let mut conflicts_412_resolved = 0usize;
+        let mut deferred_423_locked = 0usize;
+        let mut locked_items_recovered = 0usize;
         let mut crashed = false;
 
         let mut known_paths: BTreeSet<String> = BTreeSet::new();
@@ -897,6 +1294,8 @@ impl DiskSyncClient {
                     &mut chunks_uploaded,
                     &mut uploads_resumed,
                     &mut conflicts_412_resolved,
+                    &mut deferred_423_locked,
+                    &mut locked_items_recovered,
                     &mut concurrent_transfers,
                 )? {
                     applied_actions += consumed;
@@ -922,6 +1321,8 @@ impl DiskSyncClient {
                 &mut downloads_etag_restarted,
                 &mut cloud_only_placeholders_created,
                 &mut conflicts_412_resolved,
+                &mut deferred_423_locked,
+                &mut locked_items_recovered,
             )?;
 
             if step_outcome == ActionOutcome::Crashed {
@@ -1024,6 +1425,8 @@ impl DiskSyncClient {
             concurrent_transfers,
             cloud_only_placeholders_created,
             conflicts_412_resolved,
+            deferred_423_locked,
+            locked_items_recovered,
             resync_410_recovered,
             selective_sync_evicted,
             skipped_special_entries,
@@ -1128,6 +1531,7 @@ impl DiskSyncClient {
             if job.prev_exec {
                 apply_executable_bit(&job.local_path, true)?;
             }
+            self.record_cas_file(&job.path, &job.local_path)?;
             if dl.resumed_from_offset > 0 {
                 *downloads_resumed += 1;
             }
@@ -1213,6 +1617,8 @@ impl DiskSyncClient {
         chunks_uploaded: &mut usize,
         uploads_resumed: &mut usize,
         conflicts_412_resolved: &mut usize,
+        deferred_423_locked: &mut usize,
+        locked_items_recovered: &mut usize,
         concurrent_transfers: &mut usize,
     ) -> Result<Option<usize>, CoreError> {
         struct SimpleUploadJob {
@@ -1289,6 +1695,8 @@ impl DiskSyncClient {
         let mut upserts = Vec::with_capacity(batch_len);
         let mut audit_details: Vec<(String, String, String)> = Vec::with_capacity(batch_len);
         let mut conflict_paths: Vec<String> = Vec::new();
+        let mut locked_paths: Vec<(String, Option<u64>, String)> = Vec::new();
+        let mut uploaded_cas_paths: Vec<(String, PathBuf)> = Vec::new();
 
         for (job, res) in outcomes {
             match res {
@@ -1301,14 +1709,22 @@ impl DiskSyncClient {
                         Some(now_ns),
                     );
                     audit_details.push((
-                        job.path,
+                        job.path.clone(),
                         di.id,
                         format!("uploaded {size} bytes via concurrent simple PUT"),
                     ));
+                    uploaded_cas_paths.push((job.path, job.local_path));
                     upserts.push(tracked);
                 }
                 Err(CoreError::PreconditionFailed { .. }) => {
                     conflict_paths.push(job.path);
+                }
+                Err(CoreError::ItemLocked {
+                    retry_after_secs,
+                    message,
+                    ..
+                }) => {
+                    locked_paths.push((job.path, retry_after_secs, message));
                 }
                 Err(e) => return Err(e),
             }
@@ -1328,6 +1744,28 @@ impl DiskSyncClient {
                 .collect();
             self.db
                 .commit_sync_batch(&upserts, &[], None, &audit_refs)?;
+            for (p, lp) in &uploaded_cas_paths {
+                self.record_cas_file(p, lp)?;
+                if self.clear_locked_item_if_present(p)? {
+                    *locked_items_recovered += 1;
+                }
+            }
+        }
+
+        for (path, retry_after_secs, msg) in locked_paths {
+            let existing_id = self.db.get_item_by_path(&path)?.map(|t| t.item_id);
+            let local_hash = resolve_confined_path(&self.config.root_dir, &path)
+                .ok()
+                .and_then(|p| quickxorhash_file(&p).ok());
+            self.defer_locked_item(
+                &path,
+                existing_id.as_deref(),
+                "upload",
+                local_hash.as_deref(),
+                retry_after_secs,
+                &msg,
+            )?;
+            *deferred_423_locked += 1;
         }
 
         for path in conflict_paths {
@@ -1338,6 +1776,7 @@ impl DiskSyncClient {
                 chunks_uploaded,
                 uploads_resumed,
             )?;
+            let _ = self.clear_locked_item_if_present(&path)?;
             *conflicts_412_resolved += 1;
         }
 
@@ -1697,6 +2136,7 @@ impl DiskSyncClient {
         if item.is_executable {
             apply_executable_bit(&local_path, true)?;
         }
+        self.record_cas_file(rel_path, &local_path)?;
 
         if item.placeholder_state.is_cloud_only() {
             item.placeholder_state = PlaceholderState::Hydrated;
@@ -1793,6 +2233,8 @@ impl DiskSyncClient {
         downloads_etag_restarted: &mut usize,
         cloud_only_placeholders_created: &mut usize,
         conflicts_412_resolved: &mut usize,
+        deferred_423_locked: &mut usize,
+        locked_items_recovered: &mut usize,
     ) -> Result<ActionOutcome, CoreError> {
         let lookup_remote = |plain_path: &str| -> Option<&DriveItem> {
             remote_item_by_plain
@@ -1902,6 +2344,12 @@ impl DiskSyncClient {
                             plain_override,
                         );
                         self.db.upsert_item(&tracked)?;
+                        if let Ok(lp) = resolve_confined_path(&self.config.root_dir, path) {
+                            self.record_cas_file(path, &lp)?;
+                        }
+                        if self.clear_locked_item_if_present(path)? {
+                            *locked_items_recovered += 1;
+                        }
                     }
                     Ok(UploadOutcome::CrashedMidUpload) => {
                         return Ok(ActionOutcome::Crashed);
@@ -1914,7 +2362,26 @@ impl DiskSyncClient {
                             chunks_uploaded,
                             uploads_resumed,
                         )?;
+                        let _ = self.clear_locked_item_if_present(path)?;
                         *conflicts_412_resolved += 1;
+                    }
+                    Err(CoreError::ItemLocked {
+                        retry_after_secs,
+                        message,
+                        ..
+                    }) => {
+                        let local_hash = resolve_confined_path(&self.config.root_dir, path)
+                            .ok()
+                            .and_then(|p| quickxorhash_file(&p).ok());
+                        self.defer_locked_item(
+                            path,
+                            existing_tracked.as_ref().map(|t| t.item_id.as_str()),
+                            "upload",
+                            local_hash.as_deref(),
+                            retry_after_secs,
+                            &message,
+                        )?;
+                        *deferred_423_locked += 1;
                     }
                     Err(e) => return Err(e),
                 }
@@ -2069,6 +2536,7 @@ impl DiskSyncClient {
                     if prev_exec {
                         apply_executable_bit(&local_path, true)?;
                     }
+                    self.record_cas_file(path, &local_path)?;
                     let placeholder = existing
                         .as_ref()
                         .map(|t| t.placeholder_state)
@@ -2287,12 +2755,39 @@ impl DiskSyncClient {
                                 prev_accessed,
                             );
                             self.db.upsert_item(&tracked)?;
+                            if let Ok(lp) = resolve_confined_path(&self.config.root_dir, to) {
+                                self.detach_cas_path(from)?;
+                                self.record_cas_file(to, &lp)?;
+                            }
+                            if self.clear_locked_item_if_present(from)?
+                                || self.clear_locked_item_if_present(to)?
+                            {
+                                *locked_items_recovered += 1;
+                            }
                             self.db.append_audit(
                                 "rename_remote",
                                 Some(to),
                                 Some(&id),
                                 &format!("{from} -> {to} (case_only={case_only})"),
                             )?;
+                        }
+                        Err(CoreError::ItemLocked {
+                            retry_after_secs,
+                            message,
+                            ..
+                        }) => {
+                            let local_hash = resolve_confined_path(&self.config.root_dir, to)
+                                .ok()
+                                .and_then(|p| quickxorhash_file(&p).ok());
+                            self.defer_locked_item(
+                                from,
+                                Some(&id),
+                                "rename",
+                                local_hash.as_deref(),
+                                retry_after_secs,
+                                &message,
+                            )?;
+                            *deferred_423_locked += 1;
                         }
                         Err(CoreError::PreconditionFailed { .. })
                         | Err(CoreError::GraphApi { status: 404, .. }) => {
@@ -2398,12 +2893,39 @@ impl DiskSyncClient {
                                 prev_accessed,
                             );
                             self.db.upsert_item(&tracked)?;
+                            if let Ok(lp) = resolve_confined_path(&self.config.root_dir, to) {
+                                self.detach_cas_path(from)?;
+                                self.record_cas_file(to, &lp)?;
+                            }
+                            if self.clear_locked_item_if_present(from)?
+                                || self.clear_locked_item_if_present(to)?
+                            {
+                                *locked_items_recovered += 1;
+                            }
                             self.db.append_audit(
                                 "move_remote",
                                 Some(to),
                                 Some(&id),
                                 &format!("{from} -> {to}"),
                             )?;
+                        }
+                        Err(CoreError::ItemLocked {
+                            retry_after_secs,
+                            message,
+                            ..
+                        }) => {
+                            let local_hash = resolve_confined_path(&self.config.root_dir, to)
+                                .ok()
+                                .and_then(|p| quickxorhash_file(&p).ok());
+                            self.defer_locked_item(
+                                from,
+                                Some(&id),
+                                "move",
+                                local_hash.as_deref(),
+                                retry_after_secs,
+                                &message,
+                            )?;
+                            *deferred_423_locked += 1;
                         }
                         Err(CoreError::PreconditionFailed { .. })
                         | Err(CoreError::GraphApi { status: 404, .. }) => {
@@ -2440,6 +2962,7 @@ impl DiskSyncClient {
                 }
                 remove_entry(&resolve_confined_path(&self.config.root_dir, path)?, *kind)?;
                 let _ = self.db.delete_item_by_path(path)?;
+                self.detach_cas_path(path)?;
                 self.db
                     .append_audit("delete_local", Some(path), None, "deleted local item")?;
             }
@@ -2455,12 +2978,31 @@ impl DiskSyncClient {
                         Ok(()) | Err(CoreError::GraphApi { status: 404, .. }) => {
                             let _ = self.db.delete_vault_item_meta(&id_str);
                             let _ = self.db.delete_item_by_path(path)?;
+                            self.detach_cas_path(path)?;
+                            if self.clear_locked_item_if_present(path)? {
+                                *locked_items_recovered += 1;
+                            }
                             self.db.append_audit(
                                 "delete_remote",
                                 Some(path),
                                 Some(&id_str),
                                 "deleted remote item",
                             )?;
+                        }
+                        Err(CoreError::ItemLocked {
+                            retry_after_secs,
+                            message,
+                            ..
+                        }) => {
+                            self.defer_locked_item(
+                                path,
+                                Some(&id_str),
+                                "delete",
+                                None,
+                                retry_after_secs,
+                                &message,
+                            )?;
+                            *deferred_423_locked += 1;
                         }
                         Err(CoreError::PreconditionFailed { .. }) => {
                             // Another client modified this file concurrently: preserve the remote edit!
@@ -2699,6 +3241,76 @@ impl DiskSyncClient {
             }
         }
         Ok(ActionOutcome::Completed)
+    }
+
+    fn record_cas_file(&self, rel_path: &str, local_path: &Path) -> Result<(), CoreError> {
+        let Some(ref cas) = self.cas_store else {
+            return Ok(());
+        };
+        if !local_path.is_file() {
+            return Ok(());
+        }
+        let _ = cas.put_file_and_attach(self.db.active_drive_id(), rel_path, local_path)?;
+        Ok(())
+    }
+
+    fn detach_cas_path(&self, rel_path: &str) -> Result<(), CoreError> {
+        let Some(ref cas) = self.cas_store else {
+            return Ok(());
+        };
+        let _ = cas.detach_ref(self.db.active_drive_id(), rel_path)?;
+        Ok(())
+    }
+
+    fn defer_locked_item(
+        &mut self,
+        path: &str,
+        item_id: Option<&str>,
+        operation: &str,
+        local_hash: Option<&str>,
+        retry_after_secs: Option<u64>,
+        message: &str,
+    ) -> Result<(), CoreError> {
+        let now_ns = current_time_ns();
+        let delay_secs = retry_after_secs.unwrap_or(5);
+        let delay_ns = i64::try_from(delay_secs.saturating_mul(1_000_000_000)).unwrap_or(i64::MAX);
+        let next_retry_at_ns = now_ns.saturating_add(delay_ns);
+        let rec = LockedItemRecord {
+            drive_id: self.db.active_drive_id().to_string(),
+            path: path.to_string(),
+            item_id: item_id.map(String::from),
+            operation: operation.to_string(),
+            local_hash: local_hash.map(String::from),
+            retry_count: 1,
+            retry_after_secs,
+            next_retry_at_ns,
+            locked_since_ns: now_ns,
+            last_error: message.to_string(),
+        };
+        self.db.upsert_locked_item(&rec)?;
+        self.db.append_audit(
+            "locked_deferred",
+            Some(path),
+            item_id,
+            &format!(
+                "HTTP 423 Locked during {operation}; deferred without conflict copy (retry_after={:?}s): {message}",
+                retry_after_secs
+            ),
+        )?;
+        Ok(())
+    }
+
+    fn clear_locked_item_if_present(&mut self, path: &str) -> Result<bool, CoreError> {
+        let removed = self.db.remove_locked_item(path)?;
+        if removed {
+            self.db.append_audit(
+                "locked_recovered",
+                Some(path),
+                None,
+                "remote 423 lock released; deferred operation converged cleanly",
+            )?;
+        }
+        Ok(removed)
     }
 
     fn resolve_412_conflict(
@@ -3224,12 +3836,14 @@ impl DiskSyncClient {
 }
 
 /// Manages multiple isolated OneDrive and SharePoint document libraries sharing a single
-/// SQLite WAL database, a single OAuth2 `TokenManager`, and optional shared bandwidth caps.
+/// SQLite WAL database, a single OAuth2 `TokenManager`, optional shared bandwidth caps,
+/// and an optional shared Content-Addressed Block Deduplication Store (`ContentAddressedStore`).
 pub struct MultiDriveManager {
     db_path: PathBuf,
     token_manager: Arc<TokenManager>,
     upload_limiter: Option<Arc<RateLimiter>>,
     download_limiter: Option<Arc<RateLimiter>>,
+    cas_store: Option<Arc<ContentAddressedStore>>,
     drives: BTreeMap<String, DiskSyncClient>,
 }
 
@@ -3253,19 +3867,38 @@ impl MultiDriveManager {
             token_manager,
             upload_limiter,
             download_limiter,
+            cas_store: None,
             drives: BTreeMap::new(),
         }
+    }
+
+    /// Attaches a shared `ContentAddressedStore` deduplicating hydrated blobs across all drives
+    /// (personal OneDrive + SharePoint document libraries) registered in this manager.
+    pub fn with_cas_dir(mut self, cas_dir: impl Into<PathBuf>) -> Result<Self, CoreError> {
+        let store = ContentAddressedStore::open(cas_dir, &self.db_path)?;
+        self.cas_store = Some(Arc::new(store));
+        Ok(self)
+    }
+
+    /// Returns a reference to the shared `ContentAddressedStore`, if attached.
+    #[must_use]
+    pub fn cas_store(&self) -> Option<&Arc<ContentAddressedStore>> {
+        self.cas_store.as_ref()
     }
 
     /// Registers a drive (personal OneDrive or SharePoint document library) and opens its
     /// isolated `DiskSyncClient` inside the shared SQLite WAL database.
     pub fn add_drive(&mut self, mut config: DiskSyncConfig) -> Result<String, CoreError> {
         config.db_path = self.db_path.clone();
-        let client = DiskSyncClient::open_with_shared(
+        if let Some(ref cas) = self.cas_store {
+            config.cas_dir = Some(cas.root_dir().to_path_buf());
+        }
+        let client = DiskSyncClient::open_with_shared_cas(
             config,
             Arc::clone(&self.token_manager),
             self.upload_limiter.clone(),
             self.download_limiter.clone(),
+            self.cas_store.clone(),
         )?;
         let drive_id = client.drive_id().to_string();
         self.drives.insert(drive_id.clone(), client);
