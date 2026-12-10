@@ -2,28 +2,31 @@
 
 use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
-    collect_all_accounts_status, collect_status_report, current_time_ns, load_chunked_manifest,
-    load_ignore_rules, quickxorhash_file, reconstruct_to_file, redact_secrets,
-    render_combined_prometheus, run_doctor, run_watch_loop, store_chunked_file,
-    sync_local_with_mock_remote, three_way_semantic_merge, validate_directory_tree, AccountsConfig,
-    BandwidthSchedule, ConflictResolutionStrategy, ContentAddressedStore, CredentialStore,
-    DiskSyncClient, DiskSyncConfig, DriveTarget, FastCdcConfig, HttpGraphClient, HttpGraphConfig,
-    IgnoreRules, MassDeletePolicy, MetricsHttpServer, MigrationOptions, MultiAccountOrchestrator,
-    PersonalVaultOverlay, ScheduledBandwidthThrottler, ScrubOptions, SemanticMergeFormat,
-    SemanticMergeOptions, SemanticMergeOutcome, SharePointLibraryBinding, SharePointOrgBinder,
-    SyncAction, SyncAllOptions, SyncConfig, SyncDb, SyncList, SyncRunOptions, SyncStorageMode,
-    ThrottleConfig, VaultInitOptions, VaultKey, VaultKeyRing, WatchConfig, WatchShutdownToken,
-    DEFAULT_CDC_AVG_SIZE, DEFAULT_CDC_MAX_SIZE, DEFAULT_CDC_MIN_SIZE,
-    DEFAULT_CDC_NORMALIZATION_LEVEL, DEFAULT_CRYPT_CHUNK_SIZE, DEFAULT_CRYPT_KDF_ITERATIONS,
-    DEFAULT_CRYPT_VAULT_ID, DEFAULT_DRIVE_ID, DEFAULT_GRAPH_BASE_URL,
-    DEFAULT_MASS_DELETE_MIN_FILES, DEFAULT_MAX_CONCURRENT_TRANSFERS,
-    DEFAULT_PERSONAL_VAULT_AUTO_LOCK_SECS, DEFAULT_THROTTLE_BURST_MS, STATE_DB_FILENAME,
-    VAULT_SESSION_KEY_FILENAME,
+    collect_all_accounts_status, collect_status_report, current_time_ns, export_compliance_audit,
+    load_chunked_manifest, load_ignore_rules, parse_since_timestamp_ns, query_compliance_audit,
+    quickxorhash_file, reconstruct_to_file, redact_secrets, render_combined_prometheus, run_doctor,
+    run_watch_loop, store_chunked_file, sync_local_with_mock_remote, three_way_semantic_merge,
+    validate_directory_tree, verify_audit_chain_with_expected_head, AccountsConfig,
+    AuditExportFormat, AuditQueryFilter, BandwidthSchedule, ConflictResolutionStrategy,
+    ContentAddressedStore, CredentialStore, DiskSyncClient, DiskSyncConfig, DriveTarget,
+    FastCdcConfig, HttpGraphClient, HttpGraphConfig, IgnoreRules, LanPeerClient, LanPeerEndpoint,
+    LanPeerServer, LanPeerServerConfig, LanWorkspaceKey, MassDeletePolicy, MetricsHttpServer,
+    MigrationOptions, MultiAccountOrchestrator, PersonalVaultOverlay, ScheduledBandwidthThrottler,
+    ScrubOptions, SemanticMergeFormat, SemanticMergeOptions, SemanticMergeOutcome,
+    SharePointLibraryBinding, SharePointOrgBinder, SyncAction, SyncAllOptions, SyncConfig, SyncDb,
+    SyncList, SyncRunOptions, SyncStorageMode, ThrottleConfig, VaultInitOptions, VaultKey,
+    VaultKeyRing, WatchConfig, WatchShutdownToken, DEFAULT_CDC_AVG_SIZE, DEFAULT_CDC_MAX_SIZE,
+    DEFAULT_CDC_MIN_SIZE, DEFAULT_CDC_NORMALIZATION_LEVEL, DEFAULT_CRYPT_CHUNK_SIZE,
+    DEFAULT_CRYPT_KDF_ITERATIONS, DEFAULT_CRYPT_VAULT_ID, DEFAULT_DRIVE_ID, DEFAULT_GRAPH_BASE_URL,
+    DEFAULT_LAN_SYNC_PORT, DEFAULT_LAN_WORKSPACE_ID, DEFAULT_MASS_DELETE_MIN_FILES,
+    DEFAULT_MAX_CONCURRENT_TRANSFERS, DEFAULT_PERSONAL_VAULT_AUTO_LOCK_SECS,
+    DEFAULT_THROTTLE_BURST_MS, STATE_DB_FILENAME, VAULT_SESSION_KEY_FILENAME,
 };
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -1158,6 +1161,186 @@ enum Command {
         site_id: Option<String>,
 
         /// Output structured JSON throttler snapshot
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Serve FastCDC CAS blocks over authenticated LAN TCP (ODLP1 HMAC-SHA256 challenge-response)
+    LanServe {
+        /// Local TCP listen address (`ip:port`, use `127.0.0.1:0` for ephemeral port)
+        #[arg(long, default_value_t = format!("127.0.0.1:{DEFAULT_LAN_SYNC_PORT}"))]
+        listen: String,
+
+        /// Content-Addressed Store directory holding FastCDC chunks & manifests
+        #[arg(long)]
+        cas_dir: Option<PathBuf>,
+
+        /// Optional local sync root directory (resolves default CAS & SQLite WAL DB)
+        #[arg(long)]
+        local: Option<PathBuf>,
+
+        /// Optional explicit SQLite WAL sync database path
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Workspace identifier bound into mutual HMAC-SHA256 peer authentication
+        #[arg(long, default_value = DEFAULT_LAN_WORKSPACE_ID)]
+        workspace_id: String,
+
+        /// Pre-shared workspace key (`hex:<64hex>`, `file:<path>`, or passphrase; or `ONEDRIVE_LAN_PSK`)
+        #[arg(long)]
+        psk: Option<String>,
+
+        /// Path to a `0600` file containing the workspace PSK
+        #[arg(long)]
+        psk_file: Option<PathBuf>,
+
+        /// Logical peer identifier announced during mutual auth handshake
+        #[arg(long, default_value = "lan-peer-server")]
+        peer_id: String,
+
+        /// Optional connection cap (exit cleanly after serving N peer connections)
+        #[arg(long)]
+        max_requests: Option<usize>,
+
+        /// Optional file path where the bound `ip:port` is atomically written once listening
+        #[arg(long)]
+        port_file: Option<PathBuf>,
+
+        /// Output structured JSON server report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Pull missing FastCDC delta blocks from an authenticated LAN peer (100% WAN offload)
+    LanPull {
+        /// Remote LAN peer TCP address (`ip:port`)
+        #[arg(long)]
+        peer: String,
+
+        /// Drive-relative logical path of the FastCDC file manifest to pull
+        #[arg(long)]
+        logical_path: Option<String>,
+
+        /// List available FastCDC manifests advertised by the authenticated LAN peer
+        #[arg(long)]
+        list: bool,
+
+        /// Target drive ID (default: `me`)
+        #[arg(long, default_value = DEFAULT_DRIVE_ID)]
+        drive_id: String,
+
+        /// Local Content-Addressed Store directory for delta reuse & verified chunk storage
+        #[arg(long)]
+        cas_dir: Option<PathBuf>,
+
+        /// Optional local sync root directory (resolves default CAS & compliance audit SQLite DB)
+        #[arg(long)]
+        local: Option<PathBuf>,
+
+        /// Optional SQLite WAL database path for CAS index and compliance `lan_peer_pull` logging
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional destination file path to reconstruct & QuickXorHash-verify the pulled file
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// Optional expected full-file Microsoft OneDrive QuickXorHash to assert against
+        #[arg(long)]
+        expected_quickxorhash: Option<String>,
+
+        /// Workspace identifier bound into mutual HMAC-SHA256 peer authentication
+        #[arg(long, default_value = DEFAULT_LAN_WORKSPACE_ID)]
+        workspace_id: String,
+
+        /// Pre-shared workspace key (`hex:<64hex>`, `file:<path>`, or passphrase; or `ONEDRIVE_LAN_PSK`)
+        #[arg(long)]
+        psk: Option<String>,
+
+        /// Path to a `0600` file containing the workspace PSK
+        #[arg(long)]
+        psk_file: Option<PathBuf>,
+
+        /// Logical client peer identifier
+        #[arg(long, default_value = "lan-peer-client")]
+        peer_id: String,
+
+        /// Optional actor recorded in the hash-chained compliance audit journal
+        #[arg(long)]
+        actor: Option<String>,
+
+        /// Output structured JSON pull report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Query and export the tamper-evident SHA-256 hash-chained compliance audit log
+    AuditLog {
+        /// Local sync root directory (defaults DB to `<local>/.onedrive-rs-state.db`)
+        #[arg(long)]
+        local: Option<PathBuf>,
+
+        /// Explicit path to the SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Filter entries at or after this timestamp (RFC 3339, Unix epoch, or relative e.g. `24h`, `7d`)
+        #[arg(long)]
+        since: Option<String>,
+
+        /// Filter entries at or before this timestamp (RFC 3339, Unix epoch, or relative)
+        #[arg(long)]
+        until: Option<String>,
+
+        /// Filter by compliance action (repeatable or comma-separated: upload, download, delete, semantic_merge, conflict_copy, office_lock_deferred, sharepoint_checkout_blocked, retention_delete_blocked, vault_locked, lan_peer_pull)
+        #[arg(long = "action")]
+        actions: Vec<String>,
+
+        /// Optional drive ID filter
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional actor filter
+        #[arg(long)]
+        actor: Option<String>,
+
+        /// Optional path prefix filter
+        #[arg(long)]
+        path_prefix: Option<String>,
+
+        /// Optional maximum number of entries to return
+        #[arg(long)]
+        limit: Option<usize>,
+
+        /// Export format: `json`, `jsonl`, or `csv` (CSV output is OWASP formula-injection safe)
+        #[arg(long)]
+        export: Option<String>,
+
+        /// Optional output file path (defaults to stdout)
+        #[arg(long)]
+        output: Option<PathBuf>,
+
+        /// Shorthand for `--export json`
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Cryptographically verify the SHA-256 hash-chained compliance audit log (detects edits, reorders, or deletions)
+    VerifyChain {
+        /// Local sync root directory (defaults DB to `<local>/.onedrive-rs-state.db`)
+        #[arg(long)]
+        local: Option<PathBuf>,
+
+        /// Explicit path to the SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional externally pinned expected chain head SHA-256 hex digest
+        #[arg(long)]
+        expected_head_hash: Option<String>,
+
+        /// Output structured JSON verification report
         #[arg(long)]
         json: bool,
     },
@@ -3118,9 +3301,301 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Some(Command::LanServe {
+            listen,
+            cas_dir,
+            local,
+            db,
+            workspace_id,
+            psk,
+            psk_file,
+            peer_id,
+            max_requests,
+            port_file,
+            json,
+        }) => {
+            let key = resolve_lan_psk(&workspace_id, psk, psk_file)?;
+            let resolved_cas = match (cas_dir, local.as_ref()) {
+                (Some(c), _) => c,
+                (None, Some(loc)) => loc.join(".onedrive-rs-cas"),
+                (None, None) => return Err("lan-serve requires --cas-dir or --local".into()),
+            };
+            let cas = match (db, local.as_ref()) {
+                (Some(db_path), _) => {
+                    Arc::new(ContentAddressedStore::open(&resolved_cas, db_path)?)
+                }
+                (None, Some(loc)) => Arc::new(ContentAddressedStore::open(
+                    &resolved_cas,
+                    loc.join(STATE_DB_FILENAME),
+                )?),
+                (None, None) => Arc::new(ContentAddressedStore::open_standalone(&resolved_cas)?),
+            };
+            let mut srv_cfg = LanPeerServerConfig::new(listen, workspace_id.clone(), key);
+            srv_cfg.peer_id = peer_id;
+            srv_cfg.max_connections = max_requests;
+
+            let srv = LanPeerServer::start(srv_cfg, cas)?;
+            let bound = srv.addr();
+            if let Some(pf) = port_file {
+                if let Some(parent) = pf.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                let tmp = pf.with_extension("tmp");
+                fs::write(&tmp, format!("{bound}\n"))?;
+                fs::rename(&tmp, &pf)?;
+            }
+            if !json {
+                eprintln!(
+                    "[LAN-SERVE] listening on {bound} workspace='{workspace_id}' (HMAC-SHA256 mutual auth active)"
+                );
+            }
+            let stats = srv.wait();
+            if json {
+                #[derive(Serialize)]
+                struct LanServeOut {
+                    listen_addr: String,
+                    workspace_id: String,
+                    stats: onedrive_rs_core::LanPeerServerStats,
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&LanServeOut {
+                        listen_addr: bound.to_string(),
+                        workspace_id,
+                        stats,
+                    })?
+                );
+            } else {
+                println!(
+                    "[LAN-SERVE-DONE] addr={bound} accepted={} auth_ok={} auth_rejected={} chunks_served={} bytes_served={}",
+                    stats.connections_accepted,
+                    stats.auth_succeeded,
+                    stats.auth_rejected,
+                    stats.chunks_served,
+                    stats.bytes_served
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::LanPull {
+            peer,
+            logical_path,
+            list,
+            drive_id,
+            cas_dir,
+            local,
+            db,
+            output,
+            expected_quickxorhash,
+            workspace_id,
+            psk,
+            psk_file,
+            peer_id,
+            actor,
+            json,
+        }) => {
+            let key = resolve_lan_psk(&workspace_id, psk, psk_file)?;
+            let mut endpoint = LanPeerEndpoint::new(peer, workspace_id, key);
+            endpoint.peer_id = peer_id;
+
+            let mut client = LanPeerClient::connect(endpoint)?;
+            if list {
+                let manifests = client.list_manifests()?;
+                client.close();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&manifests)?);
+                } else {
+                    for m in &manifests {
+                        println!(
+                            "{}:{} ({} bytes, {} chunks, qxh={})",
+                            m.drive_id,
+                            m.logical_path,
+                            m.total_size,
+                            m.chunk_count,
+                            m.file_quickxorhash
+                        );
+                    }
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            let Some(path_str) = logical_path else {
+                client.close();
+                return Err("lan-pull requires --logical-path <path> (or --list)".into());
+            };
+            let resolved_cas = match (cas_dir, local.as_ref()) {
+                (Some(c), _) => c,
+                (None, Some(loc)) => loc.join(".onedrive-rs-cas"),
+                (None, None) => return Err("lan-pull requires --cas-dir or --local".into()),
+            };
+            let resolved_db_path = match (db, local.as_ref()) {
+                (Some(d), _) => Some(d),
+                (None, Some(loc)) => Some(loc.join(STATE_DB_FILENAME)),
+                (None, None) => None,
+            };
+            let cas = match &resolved_db_path {
+                Some(db_p) => ContentAddressedStore::open(&resolved_cas, db_p)?,
+                None => ContentAddressedStore::open_standalone(&resolved_cas)?,
+            };
+            let mut audit_db = match &resolved_db_path {
+                Some(db_p) => Some(SyncDb::open_for_drive(db_p, &drive_id)?),
+                None => None,
+            };
+
+            let report = client.pull_file(
+                &drive_id,
+                &path_str,
+                &cas,
+                output.as_deref(),
+                expected_quickxorhash.as_deref(),
+                audit_db.as_mut(),
+                actor.as_deref(),
+            )?;
+            client.close();
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "[LAN-PULL:{}] path='{}' size={} local_reused={} lan_pulled={} ({} B) wan_needed={}B offload={:.2}% qxh={}",
+                    if report.complete { "OK" } else { "PARTIAL" },
+                    report.logical_path,
+                    report.total_size,
+                    report.local_reused_chunks,
+                    report.lan_pulled_chunks,
+                    report.lan_pulled_bytes,
+                    report.wan_bytes_needed,
+                    report.wan_offload_pct,
+                    report.file_quickxorhash
+                );
+            }
+            if report.complete {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
+        Some(Command::AuditLog {
+            local,
+            db,
+            since,
+            until,
+            actions,
+            drive_id,
+            actor,
+            path_prefix,
+            limit,
+            export,
+            output,
+            json,
+        }) => {
+            let db_path = resolve_optional_db_path(local, db)?;
+            let sync_db = SyncDb::open(&db_path)?;
+            let now_ns = current_time_ns();
+            let since_ns = match since {
+                Some(s) => Some(parse_since_timestamp_ns(&s, now_ns)?),
+                None => None,
+            };
+            let until_ns = match until {
+                Some(u) => Some(parse_since_timestamp_ns(&u, now_ns)?),
+                None => None,
+            };
+            let mut parsed_actions = Vec::new();
+            for raw_act in actions {
+                for piece in raw_act.split(',') {
+                    let trimmed = piece.trim();
+                    if !trimmed.is_empty() {
+                        parsed_actions.push(trimmed.to_string());
+                    }
+                }
+            }
+            let filter = AuditQueryFilter {
+                since_ns,
+                until_ns,
+                actions: parsed_actions,
+                drive_id,
+                actor,
+                path_prefix,
+                limit,
+            };
+            let entries = query_compliance_audit(&sync_db, &filter)?;
+            let format = match export {
+                Some(fmt_s) => Some(AuditExportFormat::parse(&fmt_s)?),
+                None if json => Some(AuditExportFormat::Json),
+                None => None,
+            };
+
+            let rendered = if let Some(fmt) = format {
+                export_compliance_audit(&entries, fmt)?
+            } else {
+                let mut lines = String::new();
+                for e in &entries {
+                    lines.push_str(&format!(
+                        "#{} {} [{}] actor={} path={} hash={} entry_hash={}\n",
+                        e.seq,
+                        e.timestamp_rfc3339,
+                        e.action,
+                        e.actor,
+                        e.path,
+                        e.content_hash,
+                        &e.entry_hash[..16.min(e.entry_hash.len())]
+                    ));
+                }
+                lines
+            };
+
+            if let Some(out_path) = output {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::write(&out_path, rendered)?;
+            } else {
+                print!("{rendered}");
+                if !rendered.ends_with('\n') && !rendered.is_empty() {
+                    println!();
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::VerifyChain {
+            local,
+            db,
+            expected_head_hash,
+            json,
+        }) => {
+            let db_path = resolve_optional_db_path(local, db)?;
+            let sync_db = SyncDb::open(&db_path)?;
+            let report =
+                verify_audit_chain_with_expected_head(&sync_db, expected_head_hash.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "[VERIFY-CHAIN:{}] entries={}/{} head_seq={} head_hash={} violations={}",
+                    if report.valid { "VALID" } else { "TAMPERED" },
+                    report.verified_entries,
+                    report.total_entries,
+                    report.head_seq,
+                    report.head_hash,
+                    report.violations.len()
+                );
+                for v in &report.violations {
+                    eprintln!("  - seq={} kind={:?}: {}", v.seq, v.kind, v.detail);
+                }
+            }
+            if report.valid {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
         None => {
             println!(
-                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync`, `sync-all`, `migrate-mode`, `semantic-merge`, `sharepoint-bind`, `sharepoint-governance`, `vault-init`, `vault-lock`, `vault-unlock`, `vault-verify`, `pause`, `resume`, `throttle`, `hydrate`, `dehydrate`, `pin`, `unpin`, `watch`, `conflicts`, `resolve`, `status`, `doctor`, `metrics`, `cas-stats`, `cas-gc`, `cdc-store`, `cdc-reconstruct`, `shared`, `locked`, `trash`, `versions`, `scrub` (use `--help` for details).",
+                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync`, `sync-all`, `lan-serve`, `lan-pull`, `audit-log`, `verify-chain`, `migrate-mode`, `semantic-merge`, `sharepoint-bind`, `sharepoint-governance`, `vault-init`, `vault-lock`, `vault-unlock`, `vault-verify`, `pause`, `resume`, `throttle`, `hydrate`, `dehydrate`, `pin`, `unpin`, `watch`, `conflicts`, `resolve`, `status`, `doctor`, `metrics`, `cas-stats`, `cas-gc`, `cdc-store`, `cdc-reconstruct`, `shared`, `locked`, `trash`, `versions`, `scrub` (use `--help` for details).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(ExitCode::SUCCESS)
@@ -3194,6 +3669,39 @@ fn format_action(action: &SyncAction) -> String {
             format!("reject-invalid-path {path}: {reason}")
         }
     }
+}
+
+fn resolve_lan_psk(
+    workspace_id: &str,
+    psk: Option<String>,
+    psk_file: Option<PathBuf>,
+) -> Result<LanWorkspaceKey, Box<dyn std::error::Error>> {
+    if let Some(pf) = psk_file {
+        let spec = format!("file:{}", pf.display());
+        return Ok(LanWorkspaceKey::parse_spec(workspace_id, &spec)?);
+    }
+    if let Some(raw) = psk {
+        return Ok(LanWorkspaceKey::parse_spec(workspace_id, &raw)?);
+    }
+    if let Ok(env_val) = std::env::var("ONEDRIVE_LAN_PSK") {
+        if !env_val.trim().is_empty() {
+            return Ok(LanWorkspaceKey::parse_spec(workspace_id, &env_val)?);
+        }
+    }
+    Err("missing workspace PSK: supply --psk, --psk-file, or ONEDRIVE_LAN_PSK".into())
+}
+
+fn resolve_optional_db_path(
+    local: Option<PathBuf>,
+    db: Option<PathBuf>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(explicit) = db {
+        return Ok(explicit);
+    }
+    if let Some(loc) = local {
+        return Ok(loc.join(STATE_DB_FILENAME));
+    }
+    Err("specify --db <path> or --local <sync-root>".into())
 }
 
 fn main() -> ExitCode {

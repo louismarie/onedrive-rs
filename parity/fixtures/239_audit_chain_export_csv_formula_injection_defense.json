@@ -1,0 +1,14 @@
+{
+  "kind": "audit_chain_export_csv_formula_injection_safe",
+  "payloads": [
+    "=CMD|' /C calc'!A0",
+    "+2+3+cmd|' /C calc'!A0",
+    "-2+3+cmd|' /C calc'!A0",
+    "@SUM(1+1)*cmd|' /C calc'!A0",
+    "\t=1+1",
+    "\r+1+1",
+    "   =HYPERLINK(\"http://evil.example\",\"click\")",
+    "|calc.exe",
+    "quote\"and,comma\nand-newline"
+  ]
+}

@@ -1356,6 +1356,23 @@ impl PersonalVaultOverlay {
                 self.record.vault_id, self.record.key_id_hex
             ),
         )?;
+        let _ = crate::audit_log::record_compliance_event_at(
+            db,
+            Some(&self.record.drive_id),
+            now_ns,
+            if is_auto_lock {
+                "personal-vault-autolock"
+            } else {
+                "personal-vault"
+            },
+            crate::audit_log::ComplianceAction::VaultLocked,
+            &self.record.vault_id,
+            &self.record.key_id_hex,
+            &format!(
+                "vault_id={} key_id={} reason={reason}",
+                self.record.vault_id, self.record.key_id_hex
+            ),
+        )?;
         Ok(self.status_at(now_ns))
     }
 

@@ -5,6 +5,7 @@
 )]
 
 pub mod accounts;
+pub mod audit_log;
 pub mod auth;
 pub mod cas;
 pub mod cdc;
@@ -16,6 +17,7 @@ pub mod error;
 pub mod graph;
 pub mod http_graph;
 pub mod journal;
+pub mod lan_sync;
 pub mod local_sync;
 pub mod metrics;
 pub mod migrate;
@@ -39,6 +41,16 @@ pub use accounts::{
     AccountSyncOutcome, AccountType, AccountsConfig, MultiAccountOrchestrator,
     MultiAccountStatusReport, SyncAllOptions, SyncAllReport, DEFAULT_MAX_CONCURRENT_ACCOUNTS,
     MAX_CONCURRENT_ACCOUNTS_LIMIT,
+};
+pub use audit_log::{
+    compute_compliance_entry_hash, escape_csv_field, export_compliance_audit,
+    format_timestamp_rfc3339, parse_rfc3339_ns, parse_since_timestamp_ns, query_compliance_audit,
+    record_compliance_event, record_compliance_event_at, record_compliance_event_redacted,
+    record_compliance_events_batch, sanitize_csv_formula_cell, verify_audit_chain,
+    verify_audit_chain_with_expected_head, AuditExportFormat, AuditQueryFilter, ChainTamperKind,
+    ChainVerificationReport, ChainViolation, ComplianceAction, ComplianceAuditEntry,
+    ComplianceEventInput, ALL_COMPLIANCE_ACTIONS, AUDIT_GENESIS_PREV_HASH,
+    COMPLIANCE_AUDIT_CSV_HEADER,
 };
 
 pub use auth::{
@@ -75,11 +87,11 @@ pub use crypt::{
     DEFAULT_PERSONAL_VAULT_AUTO_LOCK_SECS, MAX_CRYPT_CHUNK_SIZE, VAULT_SESSION_KEY_FILENAME,
 };
 pub use db::{
-    current_time_ns, AuditLogEntry, CasBlobRow, CasRefRow, ConflictRecord, DriveRecord,
-    LockedItemRecord, ModeMigrationItemRecord, ModeMigrationRecord, PendingDownload, PendingUpload,
-    PlaceholderState, SharePointGovernanceRecord, SharePointLibraryRecord, SharedMountRecord,
-    SyncDb, ThrottleStateRecord, TrackedItem, VaultItemMeta, VaultOverlayRecord, VfsInodeRow,
-    VfsPendingOpRow, DB_SCHEMA_VERSION, DEFAULT_DRIVE_ID, STATE_DB_FILENAME,
+    current_time_ns, AuditLogEntry, CasBlobRow, CasRefRow, ComplianceAuditRow, ConflictRecord,
+    DriveRecord, LockedItemRecord, ModeMigrationItemRecord, ModeMigrationRecord, PendingDownload,
+    PendingUpload, PlaceholderState, SharePointGovernanceRecord, SharePointLibraryRecord,
+    SharedMountRecord, SyncDb, ThrottleStateRecord, TrackedItem, VaultItemMeta, VaultOverlayRecord,
+    VfsInodeRow, VfsPendingOpRow, DB_SCHEMA_VERSION, DEFAULT_DRIVE_ID, STATE_DB_FILENAME,
 };
 pub use disk_sync::{
     ConflictResolutionReport, ConflictResolutionStrategy, DehydrationReport, DiskSyncClient,
@@ -103,6 +115,13 @@ pub use http_graph::{
 };
 pub use journal::{
     JournalStep, JournalStepStatus, RecoveryReport, SyncJournal, JOURNAL_SCHEMA_VERSION,
+};
+pub use lan_sync::{
+    read_raw_odlp_frame, write_raw_odlp_frame, LanHandshakeInfo, LanHaveResponse,
+    LanManifestSummary, LanPeerClient, LanPeerEndpoint, LanPeerServer, LanPeerServerConfig,
+    LanPeerServerStats, LanPullReport, LanWorkspaceKey, DEFAULT_LAN_IO_TIMEOUT_MS,
+    DEFAULT_LAN_SYNC_PORT, DEFAULT_LAN_WORKSPACE_ID, LAN_AUTH_NONCE_LEN, LAN_SYNC_PROTOCOL_VERSION,
+    MAX_LAN_FRAME_BYTES,
 };
 pub use local_sync::{
     load_ignore_rules, load_sync_list, scan_directory_tree, scan_directory_tree_with_report,

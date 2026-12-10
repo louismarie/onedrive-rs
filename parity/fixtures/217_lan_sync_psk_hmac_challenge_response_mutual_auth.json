@@ -1,0 +1,7 @@
+{
+  "kind": "lan_sync_psk_mutual_auth",
+  "workspace_id": "office-hq-lan",
+  "passphrase": "pass11-mutual-auth-secret",
+  "sample_path": "shared/blueprint.bin",
+  "sample_size": 196608
+}

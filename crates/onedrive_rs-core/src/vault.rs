@@ -727,6 +727,11 @@ pub fn base32_decode(encoded: &str) -> Result<Vec<u8>, CoreError> {
             out.push(((acc >> bits) & 0xFF) as u8);
         }
     }
+    if bits >= 5 || (bits > 0 && (acc & ((1u32 << bits) - 1)) != 0) {
+        return Err(CoreError::VaultCrypto(
+            "non-canonical trailing bits in Base32 encrypted vault path".into(),
+        ));
+    }
     Ok(out)
 }
 

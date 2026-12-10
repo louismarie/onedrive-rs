@@ -158,12 +158,13 @@ pub struct CasVerifyReport {
 /// reference counting across personal OneDrive, SharePoint document libraries, `sharedWithMe`
 /// mounts, and POSIX VFS projections. Copy-on-write edits always allocate a new immutable blob and
 /// atomically rebind references so shared blobs are never mutated in-place.
+static GLOBAL_CAS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 pub struct ContentAddressedStore {
     root_dir: PathBuf,
     db_path: PathBuf,
     db: Mutex<SyncDb>,
-    tmp_seq: AtomicU64,
 }
 
 impl ContentAddressedStore {
@@ -181,7 +182,6 @@ impl ContentAddressedStore {
             root_dir,
             db_path,
             db: Mutex::new(db),
-            tmp_seq: AtomicU64::new(1),
         })
     }
 
@@ -202,7 +202,6 @@ impl ContentAddressedStore {
             db_path: root_dir.join(":memory:"),
             root_dir,
             db: Mutex::new(db),
-            tmp_seq: AtomicU64::new(1),
         })
     }
 
@@ -439,7 +438,7 @@ impl ContentAddressedStore {
                 fs::create_dir_all(parent)?;
             }
         }
-        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = GLOBAL_CAS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = dest_path.with_file_name(format!(
             ".onedrive-rs-cas-mat-{}-{seq}.tmp",
             std::process::id()
@@ -534,6 +533,54 @@ impl ContentAddressedStore {
             .lock()
             .map_err(|_| CoreError::Cas("CAS SQLite mutex poisoned".into()))?;
         db.list_cas_refs()
+    }
+
+    /// Lists all indexed CAS blobs in deterministic order.
+    pub fn list_blobs(&self) -> Result<Vec<CasBlobRow>, CoreError> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| CoreError::Cas("CAS SQLite mutex poisoned".into()))?;
+        db.list_cas_blobs()
+    }
+
+    /// Returns a deterministic `sha256_hex -> CasKey` index of all blobs currently present on disk.
+    pub fn index_present_blobs_by_sha256(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, CasKey>, CoreError> {
+        let blobs = self.list_blobs()?;
+        let mut index = std::collections::BTreeMap::new();
+        for b in blobs {
+            let key = CasKey {
+                quickxorhash: b.quickxorhash,
+                sha256_hex: b.sha256_hex.to_ascii_lowercase(),
+            };
+            if self.blob_exists(&key)? {
+                index.entry(key.sha256_hex.clone()).or_insert(key);
+            }
+        }
+        Ok(index)
+    }
+
+    /// Looks up an on-disk `CasKey` matching `sha256_hex` (case-insensitive), if present.
+    pub fn lookup_by_sha256(&self, sha256_hex: &str) -> Result<Option<CasKey>, CoreError> {
+        let needle = sha256_hex.trim().to_ascii_lowercase();
+        if needle.len() != 64 || !needle.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let blobs = self.list_blobs()?;
+        for b in blobs {
+            if b.sha256_hex.eq_ignore_ascii_case(&needle) {
+                let key = CasKey {
+                    quickxorhash: b.quickxorhash,
+                    sha256_hex: b.sha256_hex.to_ascii_lowercase(),
+                };
+                if self.blob_exists(&key)? {
+                    return Ok(Some(key));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Computes deduplication & space-savings statistics across all logical references and physical blobs.
@@ -647,7 +694,7 @@ impl ContentAddressedStore {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = GLOBAL_CAS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = dest.with_file_name(format!(".cas-write-{}-{seq}.tmp", std::process::id()));
         {
             let mut f = File::create(&tmp)?;
@@ -667,7 +714,7 @@ impl ContentAddressedStore {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = GLOBAL_CAS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = dest.with_file_name(format!(".cas-copy-{}-{seq}.tmp", std::process::id()));
         {
             let mut reader = File::open(src)?;

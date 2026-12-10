@@ -1,0 +1,5 @@
+{
+  "kind": "audit_chain_concurrent_wal_appends",
+  "threads": 4,
+  "entries_per_thread": 25
+}

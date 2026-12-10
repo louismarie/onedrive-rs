@@ -15,11 +15,9 @@ pub const STATE_DB_FILENAME: &str = ".onedrive-rs-state.db";
 /// Default drive identifier for personal OneDrive (`/me/drive`) in the multi-drive SQLite schema.
 pub const DEFAULT_DRIVE_ID: &str = "me";
 
-/// Current SQLite schema version (v8 adds persistent `vault_overlays` for zero-knowledge
-/// encrypted folder overlays & Personal Vault inactivity auto-lock state, `throttle_state` for
-/// scheduled bandwidth throttler windows & pause/resume persistence across daemon restarts, and
-/// `sync_metrics_counters` for Prometheus telemetry counters).
-pub const DB_SCHEMA_VERSION: u32 = 8;
+/// Current SQLite schema version (v9 adds the append-only SHA-256 hash-chained
+/// `compliance_audit_chain` table for tamper-evident security/governance compliance logging).
+pub const DB_SCHEMA_VERSION: u32 = 9;
 
 /// Files On-Demand placeholder hydration state persisted per tracked item.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -818,6 +816,25 @@ impl SyncDb {
                 updated_at_ns INTEGER NOT NULL,
                 PRIMARY KEY (drive_id, metric_name)
             );
+
+            CREATE TABLE IF NOT EXISTS compliance_audit_chain (
+                seq          INTEGER PRIMARY KEY,
+                drive_id     TEXT NOT NULL DEFAULT 'me',
+                timestamp_ns INTEGER NOT NULL,
+                actor        TEXT NOT NULL,
+                action       TEXT NOT NULL,
+                path         TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                detail       TEXT NOT NULL DEFAULT '',
+                prev_hash    TEXT NOT NULL,
+                entry_hash   TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_compliance_audit_ts
+                ON compliance_audit_chain(timestamp_ns, seq);
+            CREATE INDEX IF NOT EXISTS idx_compliance_audit_action
+                ON compliance_audit_chain(action, seq);
+            CREATE INDEX IF NOT EXISTS idx_compliance_audit_drive
+                ON compliance_audit_chain(drive_id, seq);
             ",
         )?;
 
@@ -3503,6 +3520,271 @@ impl SyncDb {
         }
         Ok(out)
     }
+
+    /// Atomically appends a tamper-evident SHA-256 hash-chained row into `compliance_audit_chain`
+    /// inside a `BEGIN IMMEDIATE` transaction (preventing sequence races or forked chains under
+    /// concurrent WAL writers) and updates the persisted chain head anchor in `sync_meta`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_compliance_chain_row(
+        &mut self,
+        drive_id: Option<&str>,
+        timestamp_ns: i64,
+        actor: &str,
+        action: &str,
+        path: &str,
+        content_hash: &str,
+        detail: &str,
+        compute_hash: impl FnOnce(&str, u64, i64, &str, &str, &str, &str) -> String,
+        genesis_prev_hash: &str,
+    ) -> Result<ComplianceAuditRow, CoreError> {
+        let effective_drive = drive_id
+            .map(normalize_drive_id)
+            .unwrap_or_else(|| self.active_drive_id.clone());
+        let safe_actor = redact_secrets(actor);
+        let safe_path = redact_secrets(path);
+        let safe_content_hash = redact_secrets(content_hash);
+        let safe_detail = redact_secrets(detail);
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let last: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT seq, entry_hash FROM compliance_audit_chain ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let (next_seq, prev_hash) = match last {
+            Some((last_seq, last_hash)) => (i64_to_u64(last_seq).saturating_add(1), last_hash),
+            None => (1u64, genesis_prev_hash.to_string()),
+        };
+
+        let entry_hash = compute_hash(
+            &prev_hash,
+            next_seq,
+            timestamp_ns,
+            &safe_actor,
+            action,
+            &safe_path,
+            &safe_content_hash,
+        );
+
+        tx.execute(
+            "INSERT INTO compliance_audit_chain (
+                seq, drive_id, timestamp_ns, actor, action, path, content_hash, detail, prev_hash, entry_hash
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                u64_to_i64(next_seq),
+                effective_drive,
+                timestamp_ns,
+                safe_actor,
+                action,
+                safe_path,
+                safe_content_hash,
+                safe_detail,
+                prev_hash,
+                entry_hash,
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO sync_meta (key, value) VALUES ('compliance_chain_head_seq', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![next_seq.to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO sync_meta (key, value) VALUES ('compliance_chain_head_hash', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![entry_hash],
+        )?;
+        tx.commit()?;
+
+        Ok(ComplianceAuditRow {
+            seq: next_seq,
+            drive_id: effective_drive,
+            timestamp_ns,
+            actor: safe_actor,
+            action: action.to_string(),
+            path: safe_path,
+            content_hash: safe_content_hash,
+            detail: safe_detail,
+            prev_hash,
+            entry_hash,
+        })
+    }
+
+    /// Reads every row from `compliance_audit_chain` in strict `seq ASC` order.
+    pub fn list_all_compliance_chain_rows(&self) -> Result<Vec<ComplianceAuditRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, drive_id, timestamp_ns, actor, action, path, content_hash, detail, prev_hash, entry_hash
+             FROM compliance_audit_chain ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_compliance_audit)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Reads the persisted `(head_seq, head_hash)` compliance chain anchor from `sync_meta`, if present.
+    pub fn get_compliance_chain_anchor(&self) -> Result<(Option<u64>, Option<String>), CoreError> {
+        let seq_raw = self.get_meta("compliance_chain_head_seq")?;
+        let seq = seq_raw.and_then(|s| s.parse::<u64>().ok());
+        let hash = self.get_meta("compliance_chain_head_hash")?;
+        Ok((seq, hash))
+    }
+
+    /// Atomically appends a batch of hash-chained compliance rows in a single `BEGIN IMMEDIATE`
+    /// SQLite WAL transaction, preserving exact sequential `seq` and `prev_hash` links.
+    pub fn append_compliance_chain_batch<F>(
+        &mut self,
+        rows_in: &[ComplianceChainBatchItem<'_>],
+        compute_hash: F,
+        genesis_prev_hash: &str,
+    ) -> Result<Vec<ComplianceAuditRow>, CoreError>
+    where
+        F: Fn(&str, u64, i64, &str, &str, &str, &str) -> String,
+    {
+        if rows_in.is_empty() {
+            return Ok(Vec::new());
+        }
+        let default_drive = self.active_drive_id.clone();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let last: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT seq, entry_hash FROM compliance_audit_chain ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let (mut next_seq, mut prev_hash) = match last {
+            Some((last_seq, last_hash)) => (i64_to_u64(last_seq).saturating_add(1), last_hash),
+            None => (1u64, genesis_prev_hash.to_string()),
+        };
+
+        let mut out = Vec::with_capacity(rows_in.len());
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO compliance_audit_chain (
+                    seq, drive_id, timestamp_ns, actor, action, path, content_hash, detail, prev_hash, entry_hash
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for item in rows_in {
+                let effective_drive = item
+                    .drive_id
+                    .map(normalize_drive_id)
+                    .unwrap_or_else(|| default_drive.clone());
+                let safe_actor = redact_secrets(item.actor);
+                let safe_path = redact_secrets(item.path);
+                let safe_content_hash = redact_secrets(item.content_hash);
+                let safe_detail = redact_secrets(item.detail);
+
+                let entry_hash = compute_hash(
+                    &prev_hash,
+                    next_seq,
+                    item.timestamp_ns,
+                    &safe_actor,
+                    item.action,
+                    &safe_path,
+                    &safe_content_hash,
+                );
+
+                stmt.execute(params![
+                    u64_to_i64(next_seq),
+                    effective_drive,
+                    item.timestamp_ns,
+                    safe_actor,
+                    item.action,
+                    safe_path,
+                    safe_content_hash,
+                    safe_detail,
+                    prev_hash,
+                    entry_hash,
+                ])?;
+
+                out.push(ComplianceAuditRow {
+                    seq: next_seq,
+                    drive_id: effective_drive,
+                    timestamp_ns: item.timestamp_ns,
+                    actor: safe_actor,
+                    action: item.action.to_string(),
+                    path: safe_path,
+                    content_hash: safe_content_hash,
+                    detail: safe_detail,
+                    prev_hash: prev_hash.clone(),
+                    entry_hash: entry_hash.clone(),
+                });
+
+                prev_hash = entry_hash;
+                next_seq = next_seq.saturating_add(1);
+            }
+        }
+
+        if let Some(last_row) = out.last() {
+            tx.execute(
+                "INSERT INTO sync_meta (key, value) VALUES ('compliance_chain_head_seq', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![last_row.seq.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO sync_meta (key, value) VALUES ('compliance_chain_head_hash', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![last_row.entry_hash],
+            )?;
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+}
+
+/// Borrowed input row for transactional batch insertion into `compliance_audit_chain`.
+#[derive(Debug, Clone, Copy)]
+pub struct ComplianceChainBatchItem<'a> {
+    pub drive_id: Option<&'a str>,
+    pub timestamp_ns: i64,
+    pub actor: &'a str,
+    pub action: &'a str,
+    pub path: &'a str,
+    pub content_hash: &'a str,
+    pub detail: &'a str,
+}
+
+/// Persistent row in the append-only SHA-256 hash-chained `compliance_audit_chain` SQLite table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComplianceAuditRow {
+    pub seq: u64,
+    pub drive_id: String,
+    pub timestamp_ns: i64,
+    pub actor: String,
+    pub action: String,
+    pub path: String,
+    pub content_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    pub prev_hash: String,
+    pub entry_hash: String,
+}
+
+fn row_to_compliance_audit(row: &rusqlite::Row<'_>) -> rusqlite::Result<ComplianceAuditRow> {
+    let seq_raw: i64 = row.get(0)?;
+    Ok(ComplianceAuditRow {
+        seq: i64_to_u64(seq_raw),
+        drive_id: row.get(1)?,
+        timestamp_ns: row.get(2)?,
+        actor: row.get(3)?,
+        action: row.get(4)?,
+        path: row.get(5)?,
+        content_hash: row.get(6)?,
+        detail: row.get(7)?,
+        prev_hash: row.get(8)?,
+        entry_hash: row.get(9)?,
+    })
 }
 
 fn row_to_vault_overlay(row: &rusqlite::Row<'_>) -> rusqlite::Result<VaultOverlayRecord> {

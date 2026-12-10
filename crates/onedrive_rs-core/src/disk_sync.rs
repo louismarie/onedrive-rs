@@ -1,6 +1,9 @@
+use crate::audit_log::{
+    record_compliance_event, record_compliance_events_batch, ComplianceAction, ComplianceEventInput,
+};
 use crate::auth::TokenManager;
 use crate::cas::ContentAddressedStore;
-use crate::cdc::store_chunked_bytes;
+use crate::cdc::{store_chunked_bytes, store_chunked_file, FastCdcConfig};
 use crate::conflict_merge::{
     is_office_lock_or_temp_file, three_way_semantic_merge, SemanticMergeOptions,
     SemanticMergeOutcome,
@@ -22,6 +25,7 @@ use crate::http_graph::{
     download_part_path, DownloadResult, DriveTarget, HttpGraphClient, HttpGraphConfig,
     ResumableDownloadResult,
 };
+use crate::lan_sync::{LanPeerClient, LanPeerEndpoint};
 use crate::local_sync::{load_ignore_rules, load_sync_list, scan_directory_tree_with_report};
 use crate::metrics::{
     collect_metrics_snapshot, render_combined_prometheus, MetricsSnapshot, METRIC_BYTES_DOWNLOADED,
@@ -106,6 +110,14 @@ pub struct DiskSyncConfig {
     /// Enforce SharePoint Retention / Hold Label protection (never delete/purge retention-locked items).
     #[serde(default = "default_true_flag")]
     pub enforce_retention_labels: bool,
+    /// Optional authenticated LAN peer endpoint for FastCDC delta block offload before WAN Graph download.
+    /// Skipped during JSON serialization to uphold zero-key-leak invariants.
+    #[serde(skip)]
+    pub lan_peer: Option<LanPeerEndpoint>,
+    /// When `true`, synced files recorded into `cas_dir` are also chunked via FastCDC so a local
+    /// `LanPeerServer` can serve their manifests & delta chunks to authenticated LAN peers.
+    #[serde(default)]
+    pub enable_lan_fastcdc_publish: bool,
 }
 
 fn default_true_flag() -> bool {
@@ -140,6 +152,8 @@ impl DiskSyncConfig {
             current_user_id: None,
             enforce_checkout_locks: true,
             enforce_retention_labels: true,
+            lan_peer: None,
+            enable_lan_fastcdc_publish: false,
         }
     }
 
@@ -173,6 +187,8 @@ impl DiskSyncConfig {
             current_user_id: None,
             enforce_checkout_locks: true,
             enforce_retention_labels: true,
+            lan_peer: None,
+            enable_lan_fastcdc_publish: false,
         }
     }
 
@@ -359,6 +375,12 @@ pub struct DiskSyncReport {
     /// Relative paths whose delete/purge/overwrite was blocked by a SharePoint Retention / Hold Label.
     #[serde(default)]
     pub retention_locked_paths: Vec<String>,
+    /// Number of downloads satisfied 100% over authenticated LAN FastCDC peer sync (zero WAN bytes).
+    #[serde(default)]
+    pub lan_peer_pulls: usize,
+    /// Total file bytes offloaded from WAN Microsoft Graph downloads via authenticated LAN peer sync.
+    #[serde(default)]
+    pub lan_peer_bytes_offloaded: u64,
     pub crashed: bool,
 }
 
@@ -396,10 +418,15 @@ impl DiskSyncClient {
         let graph = HttpGraphClient::new(config.graph_config.clone())?;
         let cas_store = match &config.cas_dir {
             Some(dir) => Some(Arc::new(ContentAddressedStore::open(dir, &config.db_path)?)),
-            None if config.semantic_merge => Some(Arc::new(ContentAddressedStore::open(
-                config.root_dir.join(".onedrive-rs-cas"),
-                &config.db_path,
-            )?)),
+            None if config.semantic_merge
+                || config.lan_peer.is_some()
+                || config.enable_lan_fastcdc_publish =>
+            {
+                Some(Arc::new(ContentAddressedStore::open(
+                    config.root_dir.join(".onedrive-rs-cas"),
+                    &config.db_path,
+                )?))
+            }
             None => None,
         };
         let personal_vault = load_personal_vault_best_effort(&mut db, current_time_ns());
@@ -445,7 +472,11 @@ impl DiskSyncClient {
         if config.graph_config.current_user_id.is_none() {
             config.graph_config.current_user_id = config.current_user_id.clone();
         }
-        if cas_store.is_none() && config.semantic_merge {
+        if cas_store.is_none()
+            && (config.semantic_merge
+                || config.lan_peer.is_some()
+                || config.enable_lan_fastcdc_publish)
+        {
             let cas_root = config
                 .cas_dir
                 .clone()
@@ -2510,6 +2541,8 @@ impl DiskSyncClient {
                 office_deferred_paths: Vec::new(),
                 checked_out_deferred_paths: Vec::new(),
                 retention_locked_paths: Vec::new(),
+                lan_peer_pulls: 0,
+                lan_peer_bytes_offloaded: 0,
                 crashed: false,
             });
         }
@@ -2585,6 +2618,8 @@ impl DiskSyncClient {
         let mut office_deferred_paths: Vec<String> = Vec::new();
         let mut checked_out_deferred_paths: Vec<String> = Vec::new();
         let mut retention_locked_paths: Vec<String> = Vec::new();
+        let mut lan_peer_pulls = 0usize;
+        let mut lan_peer_bytes_offloaded = 0u64;
         let mut crashed = false;
 
         let mut known_paths: BTreeSet<String> = BTreeSet::new();
@@ -2600,7 +2635,8 @@ impl DiskSyncClient {
             && self.config.vault_keyring.is_none()
             && self.personal_vault.is_none()
             && !self.config.semantic_merge
-            && self.config.current_user_id.is_none();
+            && self.config.current_user_id.is_none()
+            && self.config.lan_peer.is_none();
 
         let mut idx = 0usize;
         while idx < plan.actions.len() {
@@ -2674,6 +2710,8 @@ impl DiskSyncClient {
                 &mut office_deferred_paths,
                 &mut checked_out_deferred_paths,
                 &mut retention_locked_paths,
+                &mut lan_peer_pulls,
+                &mut lan_peer_bytes_offloaded,
             )?;
 
             if step_outcome == ActionOutcome::Crashed {
@@ -2794,6 +2832,8 @@ impl DiskSyncClient {
             office_deferred_paths,
             checked_out_deferred_paths,
             retention_locked_paths,
+            lan_peer_pulls,
+            lan_peer_bytes_offloaded,
             crashed,
         })
     }
@@ -2968,6 +3008,21 @@ impl DiskSyncClient {
             .collect();
         self.db
             .commit_sync_batch(&upserts, &[], None, &audit_refs)?;
+        let actor = self.compliance_actor();
+        let drive_id = self.db.active_drive_id().to_string();
+        let comp_batch: Vec<ComplianceEventInput> = upserts
+            .iter()
+            .map(|t| ComplianceEventInput {
+                drive_id: Some(drive_id.clone()),
+                timestamp_ns: now_ns,
+                actor: actor.clone(),
+                action: ComplianceAction::Download,
+                path: t.path.clone(),
+                content_hash: t.quickxorhash.clone().unwrap_or_default(),
+                detail: format!("downloaded {} bytes via concurrent pool", t.size),
+            })
+            .collect();
+        let _ = record_compliance_events_batch(&mut self.db, &comp_batch)?;
         if total_downloaded_bytes > 0 {
             self.db
                 .increment_metric_counter(METRIC_BYTES_DOWNLOADED, total_downloaded_bytes)?;
@@ -3116,6 +3171,21 @@ impl DiskSyncClient {
                 .collect();
             self.db
                 .commit_sync_batch(&upserts, &[], None, &audit_refs)?;
+            let actor = self.compliance_actor();
+            let drive_id = self.db.active_drive_id().to_string();
+            let comp_batch: Vec<ComplianceEventInput> = upserts
+                .iter()
+                .map(|t| ComplianceEventInput {
+                    drive_id: Some(drive_id.clone()),
+                    timestamp_ns: now_ns,
+                    actor: actor.clone(),
+                    action: ComplianceAction::Upload,
+                    path: t.path.clone(),
+                    content_hash: t.quickxorhash.clone().unwrap_or_default(),
+                    detail: format!("uploaded {} bytes via concurrent simple PUT", t.size),
+                })
+                .collect();
+            let _ = record_compliance_events_batch(&mut self.db, &comp_batch)?;
             if total_uploaded_bytes > 0 {
                 self.db
                     .increment_metric_counter(METRIC_BYTES_UPLOADED, total_uploaded_bytes)?;
@@ -3546,6 +3616,12 @@ impl DiskSyncClient {
                 dl.restarted_due_to_etag_change
             ),
         )?;
+        self.record_compliance(
+            ComplianceAction::Download,
+            rel_path,
+            &dl.quickxorhash,
+            &format!("hydrated {} bytes", dl.bytes_written),
+        )?;
         Ok(dl)
     }
 
@@ -3622,6 +3698,8 @@ impl DiskSyncClient {
         office_deferred_paths: &mut Vec<String>,
         checked_out_deferred_paths: &mut Vec<String>,
         retention_locked_paths: &mut Vec<String>,
+        lan_peer_pulls: &mut usize,
+        lan_peer_bytes_offloaded: &mut u64,
     ) -> Result<ActionOutcome, CoreError> {
         let lookup_remote = |plain_path: &str| -> Option<&DriveItem> {
             remote_item_by_plain
@@ -3781,11 +3859,22 @@ impl DiskSyncClient {
                     }
                     Err(CoreError::CheckedOutByOther { checked_out_by, .. }) => {
                         checked_out_deferred_paths.push(path.clone());
+                        let detail =
+                            format!("blocked overwrite of file checked out by '{checked_out_by}'");
                         self.db.append_audit(
                             "sharepoint_checkout_blocked",
                             Some(path),
                             existing_tracked.as_ref().map(|t| t.item_id.as_str()),
-                            &format!("blocked overwrite of file checked out by '{checked_out_by}'"),
+                            &detail,
+                        )?;
+                        self.record_compliance(
+                            ComplianceAction::SharepointCheckoutBlocked,
+                            path,
+                            existing_tracked
+                                .as_ref()
+                                .and_then(|t| t.quickxorhash.as_deref())
+                                .unwrap_or(""),
+                            &detail,
                         )?;
                     }
                     Err(CoreError::RetentionLocked {
@@ -3795,13 +3884,23 @@ impl DiskSyncClient {
                         let _ = self
                             .db
                             .increment_metric_counter(METRIC_SHAREPOINT_RETENTION_BLOCKED, 1);
+                        let detail = format!(
+                            "retention/record label '{label_name}' blocked overwrite: {reason}"
+                        );
                         self.db.append_audit(
                             "sharepoint_retention_locked",
                             Some(path),
                             existing_tracked.as_ref().map(|t| t.item_id.as_str()),
-                            &format!(
-                                "retention/record label '{label_name}' blocked overwrite: {reason}"
-                            ),
+                            &detail,
+                        )?;
+                        self.record_compliance(
+                            ComplianceAction::RetentionDeleteBlocked,
+                            path,
+                            existing_tracked
+                                .as_ref()
+                                .and_then(|t| t.quickxorhash.as_deref())
+                                .unwrap_or(""),
+                            &detail,
                         )?;
                     }
                     Err(CoreError::ItemLocked {
@@ -3913,51 +4012,122 @@ impl DiskSyncClient {
                     } else {
                         Some(hash.as_str())
                     };
-                    let dl_res = if is_vault {
-                        let remote_enc_path = remote_di
-                            .and_then(DriveItem::relative_path)
-                            .unwrap_or(self.to_remote_path(path)?);
-                        self.download_and_decrypt_vault_file(
-                            path,
-                            &resolved_id,
-                            &remote_enc_path,
-                            &local_path,
+                    // Attempt authenticated LAN peer FastCDC delta pull BEFORE hitting WAN Graph!
+                    let mut fulfilled_via_lan = false;
+                    let mut lan_dl: Option<ResumableDownloadResult> = None;
+                    if !is_vault && crash_after_download_bytes.is_none() {
+                        if let (Some(endpoint), Some(exp_qxh), Some(cas)) = (
+                            self.config.lan_peer.clone(),
                             expected_qxh,
-                            resume_etag.as_deref(),
-                            crash_after_download_bytes,
-                        )
-                    } else {
-                        self.graph.download_item_resumable(
-                            &resolved_id,
-                            &local_path,
-                            expected_qxh,
-                            resume_etag.as_deref(),
-                            crash_after_download_bytes,
-                        )
-                    };
-                    let dl = match dl_res {
-                        Ok(d) => d,
-                        Err(CoreError::DownloadInterrupted { offset, .. }) => {
-                            let part = download_part_path(&local_path);
-                            self.db.upsert_pending_download(&PendingDownload {
-                                local_path: path.clone(),
-                                item_id: resolved_id.clone(),
-                                etag: resume_etag,
-                                total_size: remote_di.and_then(|d| d.size),
-                                bytes_downloaded: offset,
-                                expected_quickxorhash: expected_qxh.map(String::from),
-                                part_path: part.display().to_string(),
-                                updated_at_ns: current_time_ns(),
-                            })?;
-                            self.db.append_audit(
-                                "download_interrupted",
-                                Some(path),
-                                Some(&resolved_id),
-                                &format!("download interrupted at offset {offset}; .part kept for Range resume"),
-                            )?;
-                            return Ok(ActionOutcome::Crashed);
+                            self.cas_store.clone(),
+                        ) {
+                            let drive_id_str = self.db.active_drive_id().to_string();
+                            let actor = self.compliance_actor();
+                            match LanPeerClient::connect(endpoint) {
+                                Ok(mut peer) => {
+                                    let pull_res = peer.pull_file(
+                                        &drive_id_str,
+                                        path,
+                                        &cas,
+                                        Some(&local_path),
+                                        Some(exp_qxh),
+                                        Some(&mut self.db),
+                                        Some(&actor),
+                                    );
+                                    peer.close();
+                                    match pull_res {
+                                        Ok(rep) if rep.complete => {
+                                            fulfilled_via_lan = true;
+                                            *lan_peer_pulls += 1;
+                                            *lan_peer_bytes_offloaded = lan_peer_bytes_offloaded
+                                                .saturating_add(rep.total_size);
+                                            lan_dl = Some(ResumableDownloadResult {
+                                                bytes_written: rep.total_size,
+                                                quickxorhash: rep.file_quickxorhash,
+                                                resumed_from_offset: 0,
+                                                restarted_due_to_etag_change: false,
+                                                etag: remote_di.and_then(|d| d.etag.clone()),
+                                            });
+                                        }
+                                        Ok(_) => {
+                                            let _ = self.db.append_audit(
+                                                "lan_peer_fallback",
+                                                Some(path),
+                                                Some(&resolved_id),
+                                                "LAN peer held partial chunks; falling back to WAN Graph download",
+                                            );
+                                        }
+                                        Err(err) => {
+                                            let _ = self.db.append_audit(
+                                                "lan_peer_fallback",
+                                                Some(path),
+                                                Some(&resolved_id),
+                                                &format!("LAN peer pull unavailable ({err}); falling back to WAN Graph download"),
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = self.db.append_audit(
+                                        "lan_peer_fallback",
+                                        Some(path),
+                                        Some(&resolved_id),
+                                        &format!("LAN peer connection/auth failed ({err}); falling back to WAN Graph download"),
+                                    );
+                                }
+                            }
                         }
-                        Err(e) => return Err(e),
+                    }
+
+                    let dl = if let Some(d) = lan_dl {
+                        d
+                    } else {
+                        let dl_res = if is_vault {
+                            let remote_enc_path = remote_di
+                                .and_then(DriveItem::relative_path)
+                                .unwrap_or(self.to_remote_path(path)?);
+                            self.download_and_decrypt_vault_file(
+                                path,
+                                &resolved_id,
+                                &remote_enc_path,
+                                &local_path,
+                                expected_qxh,
+                                resume_etag.as_deref(),
+                                crash_after_download_bytes,
+                            )
+                        } else {
+                            self.graph.download_item_resumable(
+                                &resolved_id,
+                                &local_path,
+                                expected_qxh,
+                                resume_etag.as_deref(),
+                                crash_after_download_bytes,
+                            )
+                        };
+                        match dl_res {
+                            Ok(d) => d,
+                            Err(CoreError::DownloadInterrupted { offset, .. }) => {
+                                let part = download_part_path(&local_path);
+                                self.db.upsert_pending_download(&PendingDownload {
+                                    local_path: path.clone(),
+                                    item_id: resolved_id.clone(),
+                                    etag: resume_etag,
+                                    total_size: remote_di.and_then(|d| d.size),
+                                    bytes_downloaded: offset,
+                                    expected_quickxorhash: expected_qxh.map(String::from),
+                                    part_path: part.display().to_string(),
+                                    updated_at_ns: current_time_ns(),
+                                })?;
+                                self.db.append_audit(
+                                    "download_interrupted",
+                                    Some(path),
+                                    Some(&resolved_id),
+                                    &format!("download interrupted at offset {offset}; .part kept for Range resume"),
+                                )?;
+                                return Ok(ActionOutcome::Crashed);
+                            }
+                            Err(e) => return Err(e),
+                        }
                     };
 
                     let _ = self.db.remove_pending_download(path)?;
@@ -3971,9 +4141,19 @@ impl DiskSyncClient {
                         apply_executable_bit(&local_path, true)?;
                     }
                     if !self.is_personal_vault_path(path) {
-                        self.record_cas_file(path, &local_path)?;
+                        if !fulfilled_via_lan {
+                            self.record_cas_file(path, &local_path)?;
+                        } else if self.config.semantic_merge {
+                            if let Some(ref cas) = self.cas_store {
+                                let _ = cas.put_file_and_attach(
+                                    self.db.active_drive_id(),
+                                    path,
+                                    &local_path,
+                                )?;
+                            }
+                        }
                     }
-                    if !is_vault && dl.bytes_written > 0 {
+                    if !is_vault && !fulfilled_via_lan && dl.bytes_written > 0 {
                         self.db
                             .increment_metric_counter(METRIC_BYTES_DOWNLOADED, dl.bytes_written)?;
                     }
@@ -4024,16 +4204,29 @@ impl DiskSyncClient {
                     };
                     self.db.upsert_item(&tracked)?;
                     self.db.append_audit(
-                        "download",
+                        if fulfilled_via_lan {
+                            "lan_peer_pull"
+                        } else {
+                            "download"
+                        },
                         Some(path),
                         Some(&resolved_id),
                         &format!(
-                            "downloaded {} bytes (resumed_offset={}, etag_restart={})",
+                            "downloaded {} bytes (lan_offload={}, resumed_offset={}, etag_restart={})",
                             dl.bytes_written,
+                            fulfilled_via_lan,
                             dl.resumed_from_offset,
                             dl.restarted_due_to_etag_change
                         ),
                     )?;
+                    if !fulfilled_via_lan {
+                        self.record_compliance(
+                            ComplianceAction::Download,
+                            path,
+                            &dl.quickxorhash,
+                            &format!("downloaded {} bytes", dl.bytes_written),
+                        )?;
+                    }
                 }
             }
             SyncAction::RenameLocal {
@@ -4213,13 +4406,23 @@ impl DiskSyncClient {
                         }
                         Err(CoreError::CheckedOutByOther { checked_out_by, .. }) => {
                             checked_out_deferred_paths.push(from.clone());
+                            let detail = format!(
+                                "blocked remote rename of file checked out by '{checked_out_by}'"
+                            );
                             self.db.append_audit(
                                 "sharepoint_checkout_blocked",
                                 Some(from),
                                 Some(&id),
-                                &format!(
-                                    "blocked remote rename of file checked out by '{checked_out_by}'"
-                                ),
+                                &detail,
+                            )?;
+                            self.record_compliance(
+                                ComplianceAction::SharepointCheckoutBlocked,
+                                from,
+                                existing
+                                    .as_ref()
+                                    .and_then(|t| t.quickxorhash.as_deref())
+                                    .unwrap_or(""),
+                                &detail,
                             )?;
                         }
                         Err(CoreError::RetentionLocked {
@@ -4229,13 +4432,23 @@ impl DiskSyncClient {
                             let _ = self
                                 .db
                                 .increment_metric_counter(METRIC_SHAREPOINT_RETENTION_BLOCKED, 1);
+                            let detail = format!(
+                                "retention label '{label_name}' blocked remote rename: {reason}"
+                            );
                             self.db.append_audit(
                                 "sharepoint_retention_locked",
                                 Some(from),
                                 Some(&id),
-                                &format!(
-                                    "retention label '{label_name}' blocked remote rename: {reason}"
-                                ),
+                                &detail,
+                            )?;
+                            self.record_compliance(
+                                ComplianceAction::RetentionDeleteBlocked,
+                                from,
+                                existing
+                                    .as_ref()
+                                    .and_then(|t| t.quickxorhash.as_deref())
+                                    .unwrap_or(""),
+                                &detail,
                             )?;
                         }
                         Err(CoreError::ItemLocked {
@@ -4378,13 +4591,23 @@ impl DiskSyncClient {
                         }
                         Err(CoreError::CheckedOutByOther { checked_out_by, .. }) => {
                             checked_out_deferred_paths.push(from.clone());
+                            let detail = format!(
+                                "blocked remote move of file checked out by '{checked_out_by}'"
+                            );
                             self.db.append_audit(
                                 "sharepoint_checkout_blocked",
                                 Some(from),
                                 Some(&id),
-                                &format!(
-                                    "blocked remote move of file checked out by '{checked_out_by}'"
-                                ),
+                                &detail,
+                            )?;
+                            self.record_compliance(
+                                ComplianceAction::SharepointCheckoutBlocked,
+                                from,
+                                existing
+                                    .as_ref()
+                                    .and_then(|t| t.quickxorhash.as_deref())
+                                    .unwrap_or(""),
+                                &detail,
                             )?;
                         }
                         Err(CoreError::RetentionLocked {
@@ -4394,13 +4617,23 @@ impl DiskSyncClient {
                             let _ = self
                                 .db
                                 .increment_metric_counter(METRIC_SHAREPOINT_RETENTION_BLOCKED, 1);
+                            let detail = format!(
+                                "retention label '{label_name}' blocked remote move: {reason}"
+                            );
                             self.db.append_audit(
                                 "sharepoint_retention_locked",
                                 Some(from),
                                 Some(&id),
-                                &format!(
-                                    "retention label '{label_name}' blocked remote move: {reason}"
-                                ),
+                                &detail,
+                            )?;
+                            self.record_compliance(
+                                ComplianceAction::RetentionDeleteBlocked,
+                                from,
+                                existing
+                                    .as_ref()
+                                    .and_then(|t| t.quickxorhash.as_deref())
+                                    .unwrap_or(""),
+                                &detail,
                             )?;
                         }
                         Err(CoreError::ItemLocked {
@@ -4451,9 +4684,12 @@ impl DiskSyncClient {
                 }
             }
             SyncAction::DeleteLocal { path, kind } => {
-                if let Some(existing) = self.db.get_item_by_path(path)? {
+                let prev_hash = if let Some(existing) = self.db.get_item_by_path(path)? {
                     let _ = self.db.delete_vault_item_meta(&existing.item_id);
-                }
+                    existing.quickxorhash.unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 remove_entry(
                     &resolve_local_path_nfc_aware(&self.config.root_dir, path)?,
                     *kind,
@@ -4466,9 +4702,19 @@ impl DiskSyncClient {
                 self.detach_cas_path(path)?;
                 self.db
                     .append_audit("delete_local", Some(path), None, "deleted local item")?;
+                self.record_compliance(
+                    ComplianceAction::Delete,
+                    path,
+                    &prev_hash,
+                    "deleted local item",
+                )?;
             }
             SyncAction::DeleteRemote { path, item_id, .. } => {
                 let existing = self.db.get_item_by_path(path)?;
+                let prev_hash = existing
+                    .as_ref()
+                    .and_then(|t| t.quickxorhash.clone())
+                    .unwrap_or_default();
                 let id = item_id
                     .clone()
                     .or_else(|| existing.as_ref().map(|t| t.item_id.clone()))
@@ -4489,16 +4735,29 @@ impl DiskSyncClient {
                                 Some(&id_str),
                                 "deleted remote item",
                             )?;
+                            self.record_compliance(
+                                ComplianceAction::Delete,
+                                path,
+                                &prev_hash,
+                                "deleted remote item",
+                            )?;
                         }
                         Err(CoreError::CheckedOutByOther { checked_out_by, .. }) => {
                             checked_out_deferred_paths.push(path.clone());
+                            let detail = format!(
+                                "blocked remote delete of file checked out by '{checked_out_by}'"
+                            );
                             self.db.append_audit(
                                 "sharepoint_checkout_blocked",
                                 Some(path),
                                 Some(&id_str),
-                                &format!(
-                                    "blocked remote delete of file checked out by '{checked_out_by}'"
-                                ),
+                                &detail,
+                            )?;
+                            self.record_compliance(
+                                ComplianceAction::SharepointCheckoutBlocked,
+                                path,
+                                &prev_hash,
+                                &detail,
                             )?;
                         }
                         Err(CoreError::RetentionLocked {
@@ -4508,13 +4767,20 @@ impl DiskSyncClient {
                             let _ = self
                                 .db
                                 .increment_metric_counter(METRIC_SHAREPOINT_RETENTION_BLOCKED, 1);
+                            let detail = format!(
+                                "server HTTP 403 retention label '{label_name}' blocked remote delete: {reason}"
+                            );
                             self.db.append_audit(
                                 "sharepoint_retention_locked",
                                 Some(path),
                                 Some(&id_str),
-                                &format!(
-                                    "server HTTP 403 retention label '{label_name}' blocked remote delete: {reason}"
-                                ),
+                                &detail,
+                            )?;
+                            self.record_compliance(
+                                ComplianceAction::RetentionDeleteBlocked,
+                                path,
+                                &prev_hash,
+                                &detail,
                             )?;
                         }
                         Err(CoreError::ItemLocked {
@@ -4704,6 +4970,12 @@ impl DiskSyncClient {
                     Some(&remote_di.id),
                     &format!("preserved local edit as '{conflict_copy_path}'"),
                 )?;
+                self.record_compliance(
+                    ComplianceAction::ConflictCopy,
+                    conflict_copy_path,
+                    tracked_conflict.quickxorhash.as_deref().unwrap_or(""),
+                    &format!("edit-edit conflict for '{path}' preserved as '{conflict_copy_path}'"),
+                )?;
             }
             SyncAction::ResolveEditDeleteConflict {
                 path,
@@ -4785,6 +5057,12 @@ impl DiskSyncClient {
                         Some(&tracked.item_id),
                         "restored surviving remote edit",
                     )?;
+                    self.record_compliance(
+                        ComplianceAction::Download,
+                        path,
+                        tracked.quickxorhash.as_deref().unwrap_or(""),
+                        "restored surviving remote edit from edit-delete conflict",
+                    )?;
                 }
             },
             SyncAction::ResolveUnicodeCollision {
@@ -4844,11 +5122,14 @@ impl DiskSyncClient {
             SyncAction::DeferOfficeLocked { path, lock_file } => {
                 *office_lock_deferrals += 1;
                 office_deferred_paths.push(path.clone());
-                self.db.append_audit(
-                    "office_lock_deferred",
-                    Some(path),
-                    None,
-                    &format!("deferred sync while Office lock '{lock_file}' is active"),
+                let detail = format!("deferred sync while Office lock '{lock_file}' is active");
+                self.db
+                    .append_audit("office_lock_deferred", Some(path), None, &detail)?;
+                self.record_compliance(
+                    ComplianceAction::OfficeLockDeferred,
+                    path,
+                    lock_file,
+                    &detail,
                 )?;
             }
             SyncAction::CheckedOutByOther {
@@ -4858,13 +5139,20 @@ impl DiskSyncClient {
                 attempted_operation,
             } => {
                 checked_out_deferred_paths.push(path.clone());
+                let detail = format!(
+                    "blocked {attempted_operation} because SharePoint item is checked out by '{checked_out_by}'"
+                );
                 self.db.append_audit(
                     "sharepoint_checkout_blocked",
                     Some(path),
                     item_id.as_deref(),
-                    &format!(
-                        "blocked {attempted_operation} because SharePoint item is checked out by '{checked_out_by}'"
-                    ),
+                    &detail,
+                )?;
+                self.record_compliance(
+                    ComplianceAction::SharepointCheckoutBlocked,
+                    path,
+                    item_id.as_deref().unwrap_or(""),
+                    &detail,
                 )?;
             }
             SyncAction::RetentionLocked {
@@ -4878,13 +5166,20 @@ impl DiskSyncClient {
                 let _ = self
                     .db
                     .increment_metric_counter(METRIC_SHAREPOINT_RETENTION_BLOCKED, 1);
+                let detail = format!(
+                    "blocked {attempted_operation} due to SharePoint retention label '{label_name}': {reason}"
+                );
                 self.db.append_audit(
                     "sharepoint_retention_locked",
                     Some(path),
                     item_id.as_deref(),
-                    &format!(
-                        "blocked {attempted_operation} due to SharePoint retention label '{label_name}': {reason}"
-                    ),
+                    &detail,
+                )?;
+                self.record_compliance(
+                    ComplianceAction::RetentionDeleteBlocked,
+                    path,
+                    item_id.as_deref().unwrap_or(""),
+                    &detail,
                 )?;
             }
             SyncAction::RejectInvalidPath { path, reason } => {
@@ -4975,18 +5270,25 @@ impl DiskSyncClient {
                 let _ = self
                     .db
                     .increment_metric_counter(METRIC_CONFLICTS_AUTO_MERGED, 1);
+                let detail = format!(
+                    "auto-merged {} conflict cleanly (local_edits={} remote_edits={} converged={} qxh={})",
+                    format.as_str(),
+                    stats.local_edits_applied,
+                    stats.remote_edits_applied,
+                    stats.identical_edits_converged,
+                    stats.merged_quickxorhash
+                );
                 self.db.append_audit(
                     "semantic_merge_resolved",
                     Some(target_path),
                     Some(&tracked.item_id),
-                    &format!(
-                        "auto-merged {} conflict cleanly (local_edits={} remote_edits={} converged={} qxh={})",
-                        format.as_str(),
-                        stats.local_edits_applied,
-                        stats.remote_edits_applied,
-                        stats.identical_edits_converged,
-                        stats.merged_quickxorhash
-                    ),
+                    &detail,
+                )?;
+                self.record_compliance(
+                    ComplianceAction::SemanticMerge,
+                    target_path,
+                    &stats.merged_quickxorhash,
+                    &detail,
                 )?;
                 Ok(true)
             }
@@ -5011,6 +5313,25 @@ impl DiskSyncClient {
         }
     }
 
+    fn compliance_actor(&self) -> String {
+        self.config
+            .current_user_id
+            .clone()
+            .unwrap_or_else(|| self.config.sync_config.host_name.clone())
+    }
+
+    fn record_compliance(
+        &mut self,
+        action: ComplianceAction,
+        path: &str,
+        content_hash: &str,
+        detail: &str,
+    ) -> Result<(), CoreError> {
+        let actor = self.compliance_actor();
+        let _ = record_compliance_event(&mut self.db, &actor, action, path, content_hash, detail)?;
+        Ok(())
+    }
+
     fn record_cas_file(&self, rel_path: &str, local_path: &Path) -> Result<(), CoreError> {
         let Some(ref cas) = self.cas_store else {
             return Ok(());
@@ -5019,6 +5340,15 @@ impl DiskSyncClient {
             return Ok(());
         }
         let _ = cas.put_file_and_attach(self.db.active_drive_id(), rel_path, local_path)?;
+        if self.config.enable_lan_fastcdc_publish {
+            let _ = store_chunked_file(
+                cas,
+                self.db.active_drive_id(),
+                rel_path,
+                local_path,
+                &FastCdcConfig::default(),
+            )?;
+        }
         Ok(())
     }
 
@@ -5151,6 +5481,7 @@ impl DiskSyncClient {
             remote_plain_override,
         );
         self.db.upsert_item(&tracked_remote)?;
+        let conflict_local_hash = local_hash_for_conflict.clone().unwrap_or_default();
         self.db.upsert_conflict(&ConflictRecord {
             drive_id: self.db.active_drive_id().to_string(),
             original_path: path.to_string(),
@@ -5162,11 +5493,14 @@ impl DiskSyncClient {
             resolved_at_ns: None,
             resolution: None,
         })?;
-        self.db.append_audit(
-            "conflict_412",
-            Some(path),
-            Some(&remote_di.id),
-            &format!("HTTP 412 eTag conflict resolved; local saved as '{conflict_copy}'"),
+        let detail = format!("HTTP 412 eTag conflict resolved; local saved as '{conflict_copy}'");
+        self.db
+            .append_audit("conflict_412", Some(path), Some(&remote_di.id), &detail)?;
+        self.record_compliance(
+            ComplianceAction::ConflictCopy,
+            &conflict_copy,
+            &conflict_local_hash,
+            &detail,
         )?;
         Ok(())
     }
@@ -5409,9 +5743,15 @@ impl DiskSyncClient {
                 self.db.upsert_vault_item_meta(&VaultItemMeta {
                     item_id: item.id.clone(),
                     remote_path: remote_enc_path,
-                    remote_ciphertext_qxh: cipher_hash,
+                    remote_ciphertext_qxh: cipher_hash.clone(),
                     key_id_hex: pv.key_id_hex().to_string(),
                 })?;
+                self.record_compliance(
+                    ComplianceAction::Upload,
+                    rel_path,
+                    &plain_hash,
+                    &format!("uploaded ODC1 vault file ({plain_size} plaintext bytes)"),
+                )?;
 
                 return Ok(UploadOutcome::Completed {
                     item: Box::new(item),
@@ -5523,9 +5863,15 @@ impl DiskSyncClient {
                 self.db.upsert_vault_item_meta(&VaultItemMeta {
                     item_id: item.id.clone(),
                     remote_path: remote_enc_path,
-                    remote_ciphertext_qxh: cipher_hash,
+                    remote_ciphertext_qxh: cipher_hash.clone(),
                     key_id_hex: ring.active_key().key_id_hex(),
                 })?;
+                self.record_compliance(
+                    ComplianceAction::Upload,
+                    rel_path,
+                    &plain_hash,
+                    &format!("uploaded vault file ({plain_size} plaintext bytes)"),
+                )?;
 
                 return Ok(UploadOutcome::Completed {
                     item: Box::new(item),
@@ -5565,6 +5911,12 @@ impl DiskSyncClient {
                 "upload_simple",
                 Some(rel_path),
                 Some(&item.id),
+                &format!("uploaded {total_size} bytes via simple PUT"),
+            )?;
+            self.record_compliance(
+                ComplianceAction::Upload,
+                rel_path,
+                &local_hash,
                 &format!("uploaded {total_size} bytes via simple PUT"),
             )?;
             return Ok(UploadOutcome::Completed {
@@ -5717,6 +6069,12 @@ impl DiskSyncClient {
             Some(rel_path),
             Some(&item.id),
             &format!("completed chunked upload ({total_size} bytes, qxh={local_hash})"),
+        )?;
+        self.record_compliance(
+            ComplianceAction::Upload,
+            rel_path,
+            &local_hash,
+            &format!("completed chunked upload ({total_size} bytes)"),
         )?;
         Ok(UploadOutcome::Completed {
             item: Box::new(item),

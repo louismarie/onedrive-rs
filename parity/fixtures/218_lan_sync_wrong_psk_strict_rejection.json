@@ -1,0 +1,7 @@
+{
+  "kind": "lan_sync_wrong_psk_rejected",
+  "workspace_id": "office-hq-lan",
+  "right_psk": "correct-workspace-secret-218",
+  "wrong_psk": "wrong-workspace-secret-218",
+  "wrong_workspace": "other-office-lan"
+}

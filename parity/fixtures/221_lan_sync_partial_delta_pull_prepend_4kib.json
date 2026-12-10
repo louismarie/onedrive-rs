@@ -1,0 +1,7 @@
+{
+  "kind": "lan_sync_delta_pull_prepend_4kib",
+  "base_size_bytes": 2097152,
+  "prepend_bytes": 4096,
+  "min_local_reuse_pct": 95.0,
+  "seed": 2212026
+}

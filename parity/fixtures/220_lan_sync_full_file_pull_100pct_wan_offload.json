@@ -1,0 +1,6 @@
+{
+  "kind": "lan_sync_full_pull_100pct_wan_offload",
+  "file_size_bytes": 1048576,
+  "logical_path": "engineering/firmware-v1.bin",
+  "seed": 2202026
+}

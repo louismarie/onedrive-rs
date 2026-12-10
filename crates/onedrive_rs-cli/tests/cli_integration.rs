@@ -570,3 +570,186 @@ fn cli_exposes_vault_lifecycle_pause_resume_throttle_and_prometheus_metrics() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_exposes_lan_serve_lan_pull_audit_log_and_verify_chain() {
+    let dir = temp_dir("pass11-cli");
+    let peer_a = dir.join("peer-a");
+    let peer_b = dir.join("peer-b");
+    let cas_a = peer_a.join("cas");
+    let cas_b = peer_b.join("cas");
+    fs::create_dir_all(&peer_a).expect("mkdir a");
+    fs::create_dir_all(&peer_b).expect("mkdir b");
+
+    let src_file = peer_a.join("payload.bin");
+    let mut payload = vec![0u8; 192 * 1024];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(17) ^ (i >> 4)) & 0xFF) as u8;
+    }
+    fs::write(&src_file, &payload).expect("write payload");
+
+    // 1. Store file via FastCDC into Peer A's CAS.
+    let cdc = Command::new(bin())
+        .args([
+            "cdc-store",
+            src_file.to_str().expect("utf8"),
+            "--logical-path",
+            "shared/payload.bin",
+            "--cas-dir",
+            cas_a.to_str().expect("utf8"),
+            "--json",
+        ])
+        .output()
+        .expect("cdc-store");
+    assert!(
+        cdc.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&cdc.stderr)
+    );
+
+    // 2. Spawn `onedrive-rs lan-serve` on ephemeral port expecting 2 connections (1 wrong key + 1 valid pull).
+    let port_file = dir.join("lan.port");
+    let srv_child = Command::new(bin())
+        .args([
+            "lan-serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--cas-dir",
+            cas_a.to_str().expect("utf8"),
+            "--workspace-id",
+            "cli-lan-ws",
+            "--psk",
+            "correct-cli-psk-11",
+            "--max-requests",
+            "2",
+            "--port-file",
+            port_file.to_str().expect("utf8"),
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn lan-serve");
+
+    let mut peer_addr = String::new();
+    for _ in 0..200 {
+        if let Ok(s) = fs::read_to_string(&port_file) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                peer_addr = trimmed.to_string();
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!peer_addr.is_empty(), "lan-serve did not publish port file");
+
+    let out_file = peer_b.join("pulled.bin");
+    let db_b = peer_b.join(".onedrive-rs-state.db");
+
+    // 3. Wrong PSK must fail with non-zero exit code!
+    let bad_pull = Command::new(bin())
+        .args([
+            "lan-pull",
+            "--peer",
+            &peer_addr,
+            "--logical-path",
+            "shared/payload.bin",
+            "--cas-dir",
+            cas_b.to_str().expect("utf8"),
+            "--db",
+            db_b.to_str().expect("utf8"),
+            "--output",
+            out_file.to_str().expect("utf8"),
+            "--workspace-id",
+            "cli-lan-ws",
+            "--psk",
+            "wrong-cli-psk",
+        ])
+        .output()
+        .expect("bad lan-pull");
+    assert!(!bad_pull.status.success());
+    assert!(!out_file.exists());
+
+    // 4. Valid PSK pulls 100% of file over LAN TCP and records compliance `lan_peer_pull`!
+    let ok_pull = Command::new(bin())
+        .args([
+            "lan-pull",
+            "--peer",
+            &peer_addr,
+            "--logical-path",
+            "shared/payload.bin",
+            "--cas-dir",
+            cas_b.to_str().expect("utf8"),
+            "--db",
+            db_b.to_str().expect("utf8"),
+            "--output",
+            out_file.to_str().expect("utf8"),
+            "--workspace-id",
+            "cli-lan-ws",
+            "--psk",
+            "correct-cli-psk-11",
+            "--actor",
+            "bob@example.com",
+            "--json",
+        ])
+        .output()
+        .expect("ok lan-pull");
+    assert!(
+        ok_pull.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&ok_pull.stderr)
+    );
+    assert_eq!(fs::read(&out_file).expect("read pulled"), payload);
+
+    let srv_out = srv_child.wait_with_output().expect("wait lan-serve");
+    assert!(srv_out.status.success());
+
+    // 5. Query compliance audit-log in jsonl and csv formats and run verify-chain!
+    let al_jsonl = Command::new(bin())
+        .args([
+            "audit-log",
+            "--db",
+            db_b.to_str().expect("utf8"),
+            "--action",
+            "lan_peer_pull",
+            "--export",
+            "jsonl",
+        ])
+        .output()
+        .expect("audit-log jsonl");
+    assert!(al_jsonl.status.success());
+    let jsonl_txt = String::from_utf8(al_jsonl.stdout).expect("utf8");
+    assert_eq!(jsonl_txt.lines().count(), 1);
+    assert!(jsonl_txt.contains("\"action\":\"lan_peer_pull\""));
+
+    let al_csv = Command::new(bin())
+        .args([
+            "audit-log",
+            "--db",
+            db_b.to_str().expect("utf8"),
+            "--export",
+            "csv",
+        ])
+        .output()
+        .expect("audit-log csv");
+    assert!(al_csv.status.success());
+    let csv_txt = String::from_utf8(al_csv.stdout).expect("utf8");
+    assert!(csv_txt.starts_with("seq,timestamp_ns,timestamp_rfc3339,"));
+    assert!(csv_txt.contains("lan_peer_pull"));
+
+    let vc_ok = Command::new(bin())
+        .args([
+            "verify-chain",
+            "--db",
+            db_b.to_str().expect("utf8"),
+            "--json",
+        ])
+        .output()
+        .expect("verify-chain");
+    assert!(vc_ok.status.success());
+    let vc_json: serde_json::Value = serde_json::from_slice(&vc_ok.stdout).expect("vc json");
+    assert_eq!(vc_json["valid"].as_bool(), Some(true));
+
+    let _ = fs::remove_dir_all(&dir);
+}

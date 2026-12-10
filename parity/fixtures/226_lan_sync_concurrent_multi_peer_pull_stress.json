@@ -1,0 +1,5 @@
+{
+  "kind": "lan_sync_concurrent_multi_peer_pull",
+  "peer_count": 4,
+  "file_size_bytes": 262144
+}

@@ -1298,6 +1298,186 @@
       "category": "security-observability",
       "description": "Combined Pass 10 end-to-end invariant suite verifying zero-knowledge Personal Vault auto-lock, FastCDC CAS dedup, semantic merge, retention lock, pause/resume, and live Prometheus /metrics",
       "fixture": "fixtures/216_pass10_combined_security_throttle_metrics_invariants.json"
+    },
+    {
+      "id": "217_lan_sync_psk_hmac_challenge_response_mutual_auth",
+      "category": "lan-sync",
+      "description": "Mutual HMAC-SHA256 PSK challenge-response over loopback TCP negotiates unique per-session nonces, authenticates peers, and never leaks PSK in Debug",
+      "fixture": "fixtures/217_lan_sync_psk_hmac_challenge_response_mutual_auth.json"
+    },
+    {
+      "id": "218_lan_sync_wrong_psk_strict_rejection",
+      "category": "lan-sync",
+      "description": "LAN peer strictly rejects wrong passphrase, 1-bit flipped hex key, and mismatched workspace_id without leaking PSK or serving any chunks",
+      "fixture": "fixtures/218_lan_sync_wrong_psk_strict_rejection.json"
+    },
+    {
+      "id": "219_lan_sync_unauthenticated_peer_skip_handshake_rejected",
+      "category": "lan-sync",
+      "description": "Unauthenticated raw TCP peer attempting to skip handshake and issue LIST/MANIFEST/HAVE/WANT directly is strictly rejected with AUTH_REQUIRED",
+      "fixture": "fixtures/219_lan_sync_unauthenticated_peer_skip_handshake_rejected.json"
+    },
+    {
+      "id": "220_lan_sync_full_file_pull_100pct_wan_offload",
+      "category": "lan-sync",
+      "description": "Isolated LAN receiver pulls 100% of FastCDC chunks of a 1 MiB binary file over loopback TCP, verifies SHA-256 + QuickXorHash, achieving 100% WAN offload",
+      "fixture": "fixtures/220_lan_sync_full_file_pull_100pct_wan_offload.json"
+    },
+    {
+      "id": "221_lan_sync_partial_delta_pull_prepend_4kib",
+      "category": "lan-sync",
+      "description": "Receiver holding v1 pulls only delta FastCDC chunks for v2 (4 KiB prepended onto 2 MiB binary), reusing >95% chunks locally with 100% WAN offload",
+      "fixture": "fixtures/221_lan_sync_partial_delta_pull_prepend_4kib.json"
+    },
+    {
+      "id": "222_lan_sync_partial_delta_pull_mid_edit_and_append",
+      "category": "lan-sync",
+      "description": "Receiver holding v1 pulls only modified mid-file and appended tail FastCDC chunks over authenticated LAN TCP with bit-exact QuickXorHash verification",
+      "fixture": "fixtures/222_lan_sync_partial_delta_pull_mid_edit_and_append.json"
+    },
+    {
+      "id": "223_lan_sync_corrupt_chunk_in_transit_strict_rejection",
+      "category": "lan-sync",
+      "description": "1-bit wire corruption in a transmitted FastCDC chunk is strictly rejected with LanPeerCorruptChunk leaving local CAS and pre-existing files untouched",
+      "fixture": "fixtures/223_lan_sync_corrupt_chunk_in_transit_strict_rejection.json"
+    },
+    {
+      "id": "224_lan_sync_corrupt_manifest_quickxorhash_mismatch_rejected",
+      "category": "lan-sync",
+      "description": "Mismatched expected QuickXorHash or forged manifest full-file QuickXorHash is strictly rejected with HashMismatch without committing output",
+      "fixture": "fixtures/224_lan_sync_corrupt_manifest_quickxorhash_mismatch_rejected.json"
+    },
+    {
+      "id": "225_lan_sync_partial_peer_availability_wan_fallback",
+      "category": "lan-sync",
+      "description": "Peer holding only a subset of manifest chunks reports accurate HAVE/WANT partial offload and exact missing_on_peer_keys for WAN fallback",
+      "fixture": "fixtures/225_lan_sync_partial_peer_availability_wan_fallback.json"
+    },
+    {
+      "id": "226_lan_sync_concurrent_multi_peer_pull_stress",
+      "category": "lan-sync",
+      "description": "4 concurrent authenticated receiver threads pull multi-chunk files simultaneously over loopback TCP with zero corruption and accurate server counters",
+      "fixture": "fixtures/226_lan_sync_concurrent_multi_peer_pull_stress.json"
+    },
+    {
+      "id": "227_lan_sync_edge_sizes_and_unicode_paths",
+      "category": "lan-sync",
+      "description": "Authenticated LAN FastCDC pull handles 0-byte empty, 1-byte, exact min/max chunk boundary sizes, and deeply nested Unicode paths losslessly",
+      "fixture": "fixtures/227_lan_sync_edge_sizes_and_unicode_paths.json"
+    },
+    {
+      "id": "228_lan_sync_disk_sync_client_live_100pct_wan_offload",
+      "category": "lan-sync",
+      "description": "Live 2-client DiskSyncClient pulls 100% of file bytes from authenticated LAN peer with ZERO WAN Graph /content downloads and logs lan_peer_pull",
+      "fixture": "fixtures/228_lan_sync_disk_sync_client_live_100pct_wan_offload.json"
+    },
+    {
+      "id": "229_lan_sync_disk_sync_wrong_key_graceful_wan_fallback",
+      "category": "lan-sync",
+      "description": "Live 2-client DiskSyncClient with mismatched LAN PSK rejects peer auth and cleanly falls back to Microsoft Graph WAN download without data loss",
+      "fixture": "fixtures/229_lan_sync_disk_sync_wrong_key_graceful_wan_fallback.json"
+    },
+    {
+      "id": "230_lan_sync_oversized_and_malformed_wire_frames_rejected",
+      "category": "lan-sync",
+      "description": "Oversized (>16 MiB), truncated, and malformed JSON ODLP1 wire frames are safely rejected without panicking or OOMing while legitimate peers succeed",
+      "fixture": "fixtures/230_lan_sync_oversized_and_malformed_wire_frames_rejected.json"
+    },
+    {
+      "id": "231_audit_chain_genesis_and_deterministic_sha256_formula",
+      "category": "compliance-audit",
+      "description": "Compliance audit journal chains from 64-zero genesis prev_hash with deterministic non-ambiguous SHA256(prev_hash || seq || timestamp || actor || action || path || content_hash)",
+      "fixture": "fixtures/231_audit_chain_genesis_and_deterministic_sha256_formula.json"
+    },
+    {
+      "id": "232_audit_chain_all_10_governance_events_recorded_live",
+      "category": "compliance-audit",
+      "description": "Live engine run records all 10 security/governance compliance actions (upload, download, delete, semantic_merge, conflict_copy, office_lock_deferred, sharepoint_checkout_blocked, retention_delete_blocked, vault_locked, lan_peer_pull) in a verified SHA-256 hash chain",
+      "fixture": "fixtures/232_audit_chain_all_10_governance_events_recorded_live.json"
+    },
+    {
+      "id": "233_audit_chain_detects_modified_row_every_field",
+      "category": "compliance-audit",
+      "description": "verify-chain detects direct SQLite modification of EVERY audited field (actor, action, path, content_hash, timestamp_ns, prev_hash, entry_hash)",
+      "fixture": "fixtures/233_audit_chain_detects_modified_row_every_field.json"
+    },
+    {
+      "id": "234_audit_chain_detects_deleted_genesis_middle_and_tail_rows",
+      "category": "compliance-audit",
+      "description": "verify-chain detects deletion of genesis row, middle row, tail row (via persisted chain head anchor), and complete table wipe",
+      "fixture": "fixtures/234_audit_chain_detects_deleted_genesis_middle_and_tail_rows.json"
+    },
+    {
+      "id": "235_audit_chain_detects_reordered_and_swapped_rows",
+      "category": "compliance-audit",
+      "description": "verify-chain detects reordered or swapped audit rows via both EntryHashMismatch and BrokenPrevHashLink violations",
+      "fixture": "fixtures/235_audit_chain_detects_reordered_and_swapped_rows.json"
+    },
+    {
+      "id": "236_audit_chain_detects_full_rewrite_via_expected_head_hash",
+      "category": "compliance-audit",
+      "description": "verify-chain --expected-head-hash detects full database wipe and internally consistent fake chain rewrite via external root-of-trust anchor",
+      "fixture": "fixtures/236_audit_chain_detects_full_rewrite_via_expected_head_hash.json"
+    },
+    {
+      "id": "237_audit_chain_query_since_and_action_filters",
+      "category": "compliance-audit",
+      "description": "audit-log query engine filters accurately by RFC 3339 --since, relative duration (24h), multi-action filter, actor, and path prefix",
+      "fixture": "fixtures/237_audit_chain_query_since_and_action_filters.json"
+    },
+    {
+      "id": "238_audit_chain_export_json_and_jsonl_roundtrip",
+      "category": "compliance-audit",
+      "description": "audit-log --export json and --export jsonl round-trip all 10 compliance event types identically in strict seq ASC order",
+      "fixture": "fixtures/238_audit_chain_export_json_and_jsonl_roundtrip.json"
+    },
+    {
+      "id": "239_audit_chain_export_csv_formula_injection_defense",
+      "category": "compliance-audit",
+      "description": "audit-log --export csv neutralizes all OWASP CSV formula-injection payloads (=, +, -, @, tab, CR, leading spaces, |) while maintaining strict RFC 4180 structure",
+      "fixture": "fixtures/239_audit_chain_export_csv_formula_injection_defense.json"
+    },
+    {
+      "id": "240_audit_chain_secret_redaction_zero_leak",
+      "category": "compliance-audit",
+      "description": "OAuth2 Bearer tokens, client secrets, vault passphrases, and LAN PSKs are redacted before hashing and never appear in SQLite or JSON/JSONL/CSV exports",
+      "fixture": "fixtures/240_audit_chain_secret_redaction_zero_leak.json"
+    },
+    {
+      "id": "241_audit_chain_concurrent_wal_appends_zero_fork",
+      "category": "compliance-audit",
+      "description": "4 concurrent WAL writer threads appending 100 total compliance entries via BEGIN IMMEDIATE produce strictly contiguous seq 1..100 with zero forked prev_hash links",
+      "fixture": "fixtures/241_audit_chain_concurrent_wal_appends_zero_fork.json"
+    },
+    {
+      "id": "242_audit_chain_restart_persistence_and_empty_db",
+      "category": "compliance-audit",
+      "description": "Empty DB verifies valid with genesis head hash and compliance hash chain remains strictly continuous across WAL checkpoints and daemon restarts",
+      "fixture": "fixtures/242_audit_chain_restart_persistence_and_empty_db.json"
+    },
+    {
+      "id": "243_audit_chain_rfc3339_leap_year_and_invalid_since_rejected",
+      "category": "compliance-audit",
+      "description": "Pure-Rust RFC 3339 calendar engine handles leap years, rejects non-leap Feb 29, normalizes +/-HH:MM offsets, and rejects malformed --since/action/export inputs",
+      "fixture": "fixtures/243_audit_chain_rfc3339_leap_year_and_invalid_since_rejected.json"
+    },
+    {
+      "id": "244_audit_chain_scale_2000_entries_verify_and_export_perf",
+      "category": "compliance-audit",
+      "description": "2,000-entry hash-chained compliance audit write, full cryptographic chain verification, and JSONL + CSV export complete cleanly within generous CI timing budget",
+      "fixture": "fixtures/244_audit_chain_scale_2000_entries_verify_and_export_perf.json"
+    },
+    {
+      "id": "245_sqlite_v8_to_v9_migration_and_cli_pass11_e2e",
+      "category": "cli",
+      "description": "Non-destructive SQLite WAL v8 -> v9 upgrade and compiled CLI end-to-end test of lan-serve, lan-pull (wrong-key rejection + verified pull), audit-log CSV/JSONL export, and verify-chain (valid + post-tamper failure)",
+      "fixture": "fixtures/245_sqlite_v8_to_v9_migration_and_cli_pass11_e2e.json"
+    },
+    {
+      "id": "246_pass11_combined_lan_sync_and_compliance_audit_invariants",
+      "category": "lan-sync-compliance",
+      "description": "Combined Pass 11 end-to-end invariant suite uniting 2-client authenticated LAN FastCDC delta offload, 3-way semantic merge, Office lock deferral, SharePoint retention lock, Personal Vault lock, formula-safe CSV audit export, and cryptographic verify-chain",
+      "fixture": "fixtures/246_pass11_combined_lan_sync_and_compliance_audit_invariants.json"
     }
   ]
 }

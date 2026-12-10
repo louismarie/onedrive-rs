@@ -1,0 +1,5 @@
+{
+  "kind": "audit_chain_scale_2000_entries_perf",
+  "entry_count": 2000,
+  "max_total_ms": 30000
+}

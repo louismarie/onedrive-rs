@@ -181,4 +181,24 @@ pub enum CoreError {
 
     #[error("invalid bandwidth throttler configuration: {0}")]
     ThrottleConfig(String),
+
+    #[error("LAN peer authentication failed: {reason}")]
+    LanPeerAuth { reason: String },
+
+    #[error("LAN peer protocol error: {reason}")]
+    LanPeerProtocol { reason: String },
+
+    #[error("LAN peer delivered corrupt FastCDC chunk '{sha256_hex}': {reason}")]
+    LanPeerCorruptChunk { sha256_hex: String, reason: String },
+
+    #[error("LAN peer does not have requested manifest or chunk '{path}'")]
+    LanPeerNotFound { path: String },
+
+    #[error(
+        "compliance audit hash chain verification failed ({violations} violation(s)): {reason}"
+    )]
+    AuditChainTampered { violations: usize, reason: String },
+
+    #[error("invalid compliance audit log query or export parameter: {0}")]
+    AuditQuery(String),
 }

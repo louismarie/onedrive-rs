@@ -1,0 +1,8 @@
+{
+  "kind": "lan_sync_delta_pull_mid_edit_append",
+  "base_size_bytes": 1048576,
+  "patch_offset": 393216,
+  "patch_len": 4096,
+  "append_len": 16384,
+  "seed": 2222026
+}
