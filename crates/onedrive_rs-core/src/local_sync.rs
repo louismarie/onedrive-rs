@@ -408,6 +408,20 @@ fn apply_action_on_disk(
                 )?;
             }
         },
+        SyncAction::ResolveUnicodeCollision {
+            source_path,
+            preserved_copy_path,
+            ..
+        } => {
+            let src = resolve_confined_path(local_dir, source_path)?;
+            let local_dst = resolve_confined_path(local_dir, preserved_copy_path)?;
+            let remote_dst = resolve_confined_path(remote_dir, preserved_copy_path)?;
+            if src.is_file() {
+                copy_file_atomic(&src, &local_dst)?;
+                copy_file_atomic(&src, &remote_dst)?;
+                fs::remove_file(&src)?;
+            }
+        }
         SyncAction::RejectInvalidPath { .. } => {}
     }
     Ok(())

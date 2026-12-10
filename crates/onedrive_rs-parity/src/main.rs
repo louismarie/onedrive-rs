@@ -4,6 +4,7 @@ mod pass4_eval;
 mod pass5_eval;
 mod pass6_eval;
 mod pass7_eval;
+mod pass8_eval;
 
 use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
@@ -133,9 +134,12 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
                 Some(res) => res,
                 None => match pass6_eval::eval_pass6_fixture(other, fixture.clone()) {
                     Some(res) => res,
-                    None => match pass7_eval::eval_pass7_fixture(other, fixture) {
+                    None => match pass7_eval::eval_pass7_fixture(other, fixture.clone()) {
                         Some(res) => res,
-                        None => Err(format!("unknown parity fixture kind '{other}'").into()),
+                        None => match pass8_eval::eval_pass8_fixture(other, fixture) {
+                            Some(res) => res,
+                            None => Err(format!("unknown parity fixture kind '{other}'").into()),
+                        },
                     },
                 },
             },
@@ -2426,6 +2430,41 @@ fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "50,000-file three-way sync plan + mass-delete guard: plan={} ms, guard={} ms (build={} ms, actions={}, breaker_tripped={})",
         r50k.plan_ms, r50k.guard_ms, r50k.build_ms, r50k.actions, r50k.mass_delete_tripped
+    );
+
+    // 3d. 100,000-file three-way sync planning + mass-delete circuit breaker benchmark
+    let scale100k = pass8_eval::Scale100000Fixture {
+        file_count: 100_000,
+        local_modifies: 500,
+        remote_modifies: 500,
+        local_renames: 200,
+        conflicts: 100,
+        mass_delete_probe_count: 30_000,
+        max_plan_ms: 30_000,
+    };
+    let r100k = pass8_eval::run_scale_100000_plan_and_guard(&scale100k);
+    println!(
+        "100,000-file three-way sync plan + mass-delete guard: plan={} ms, guard={} ms (build={} ms, actions={}, breaker_tripped={})",
+        r100k.plan_ms, r100k.guard_ms, r100k.build_ms, r100k.actions, r100k.mass_delete_tripped
+    );
+
+    // 3e. FastCDC 10 MiB chunking throughput & 4 KiB prepend delta dedup ratio
+    let cdc_spec = pass8_eval::FastCdcPrependFixture {
+        file_size_bytes: 10 * 1024 * 1024,
+        prepend_bytes: 4 * 1024,
+        min_reuse_pct: 95.0,
+        seed: 0x2026_0008,
+    };
+    let r_cdc = pass8_eval::run_fastcdc_10mib_prepend_bench(&cdc_spec)?;
+    println!(
+        "FastCDC (10 MiB + 4 KiB prepend): chunk={:.2} ms ({:.1} MiB/s), dedup={}/{} chunks ({:.2}% chunks, {:.2}% bytes, lossless_qxh={})",
+        r_cdc.chunk_ms,
+        r_cdc.throughput_mib_s,
+        r_cdc.dedup_chunks_v2,
+        r_cdc.total_chunks_v2,
+        r_cdc.chunk_reuse_pct,
+        r_cdc.byte_reuse_pct,
+        r_cdc.lossless_qxh_ok
     );
 
     // 4. Full parity corpus (3 iterations)

@@ -1,0 +1,7 @@
+{
+  "kind": "unicode_nfd_edit_propagates_nfc",
+  "nfc_path": "Résumé/café.txt",
+  "nfd_path": "Résumé/café.txt",
+  "base_hash": "qxh-v1",
+  "new_hash": "qxh-v2"
+}

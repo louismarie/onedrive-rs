@@ -1,0 +1,13 @@
+{
+  "kind": "unicode_policy_file_dir_collisions",
+  "paths": [
+    "café.txt",
+    "café.txt",
+    "Résumé/q1.pdf",
+    "Résumé/q2.pdf",
+    "Readme.md",
+    "README.md"
+  ],
+  "expected_unicode_collisions": 2,
+  "expected_case_collisions": 1
+}

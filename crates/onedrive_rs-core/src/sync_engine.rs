@@ -1,4 +1,5 @@
 use crate::policy::{validate_paths, IgnoreRules, SyncList, ValidationReport};
+use crate::unicode_norm::{canonical_unicode_key, is_nfc, to_nfc_cow};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -224,6 +225,15 @@ pub enum SyncAction {
         surviving_side: ConflictSide,
         hash: String,
     },
+    /// Safely preserves a colliding local NFC/NFD file at a deterministic OneDrive-safe
+    /// NFC copy path so neither colliding file is overwritten or lost.
+    ResolveUnicodeCollision {
+        source_path: String,
+        canonical_path: String,
+        preserved_copy_path: String,
+        hash: String,
+        size: u64,
+    },
     RejectInvalidPath {
         path: String,
         reason: String,
@@ -247,15 +257,39 @@ impl SyncPlan {
 }
 
 /// Computes a deterministic OneDrive-safe conflict copy path `<stem>-<host>-conflict.<ext>`,
-/// deduplicating with `-2`, `-3`, ... against `existing_paths` (case-insensitively).
+/// deduplicating with `-2`, `-3`, ... against `existing_paths` (case-insensitively and
+/// Unicode NFC-canonically).
 #[must_use]
 pub fn make_conflict_copy_path(
     original_path: &str,
     host_name: &str,
     existing_paths: &BTreeSet<String>,
 ) -> String {
-    let existing_lower: BTreeSet<String> =
-        existing_paths.iter().map(|p| p.to_lowercase()).collect();
+    make_suffixed_copy_path(original_path, host_name, "conflict", existing_paths)
+}
+
+/// Computes a deterministic OneDrive-safe NFC copy path `<stem>-<host>-unicode-conflict.<ext>`
+/// for preserving a colliding local NFC/NFD file without overwriting its sibling.
+#[must_use]
+pub fn make_unicode_collision_copy_path(
+    canonical_nfc_path: &str,
+    host_name: &str,
+    existing_paths: &BTreeSet<String>,
+) -> String {
+    let nfc_base = to_nfc_cow(canonical_nfc_path);
+    make_suffixed_copy_path(&nfc_base, host_name, "unicode-conflict", existing_paths)
+}
+
+fn make_suffixed_copy_path(
+    original_path: &str,
+    host_name: &str,
+    label: &str,
+    existing_paths: &BTreeSet<String>,
+) -> String {
+    let existing_keys: BTreeSet<String> = existing_paths
+        .iter()
+        .map(|p| canonical_unicode_key(p))
+        .collect();
     let safe_host: String = host_name
         .chars()
         .map(|c| {
@@ -282,16 +316,16 @@ pub fn make_conflict_copy_path(
     let mut suffix_idx: u32 = 1;
     loop {
         let candidate_name = match (suffix_idx, ext) {
-            (1, Some(e)) => format!("{stem}-{host}-conflict.{e}"),
-            (1, None) => format!("{stem}-{host}-conflict"),
-            (n, Some(e)) => format!("{stem}-{host}-conflict-{n}.{e}"),
-            (n, None) => format!("{stem}-{host}-conflict-{n}"),
+            (1, Some(e)) => format!("{stem}-{host}-{label}.{e}"),
+            (1, None) => format!("{stem}-{host}-{label}"),
+            (n, Some(e)) => format!("{stem}-{host}-{label}-{n}.{e}"),
+            (n, None) => format!("{stem}-{host}-{label}-{n}"),
         };
         let candidate_path = match parent {
             Some(p) => format!("{p}/{candidate_name}"),
             None => candidate_name,
         };
-        if !existing_lower.contains(&candidate_path.to_lowercase()) {
+        if !existing_keys.contains(&canonical_unicode_key(&candidate_path)) {
             return candidate_path;
         }
         suffix_idx = suffix_idx.saturating_add(1);
@@ -361,9 +395,22 @@ pub fn plan_three_way_sync(
         }
     }
 
-    // Step 2: Validate local paths against OneDrive filename/path policy & sibling case collisions
+    let mut dir_creates = Vec::new();
+    let mut renames_moves = Vec::new();
+    let mut transfers_conflicts = Vec::new();
+    let mut deletes = Vec::new();
+
+    // Track all known paths for conflict copy deduplication.
+    let mut known_paths: BTreeSet<String> = BTreeSet::new();
+    known_paths.extend(base_filtered.keys().cloned());
+    known_paths.extend(local_filtered.keys().cloned());
+    known_paths.extend(remote_filtered.keys().cloned());
+
+    // Step 2: Validate local paths against OneDrive filename/path policy, sibling case collisions,
+    // and cross-platform Unicode NFC/NFD collisions (preserving colliding NFC/NFD files safely!).
     let mut reject_actions = Vec::new();
     let mut invalid_local = BTreeSet::new();
+    let mut unicode_preserved_sources: BTreeSet<String> = BTreeSet::new();
     let validation = if config.validate_paths {
         let local_keys: Vec<&str> = local_filtered.keys().map(String::as_str).collect();
         let report = validate_paths(local_keys);
@@ -391,6 +438,72 @@ pub fn plan_three_way_sync(
             }
         }
 
+        // Preserve both files safely whenever two distinct local NFC/NFD paths collide!
+        if !report.unicode_collisions.is_empty() {
+            let mut sorted_uc = report.unicode_collisions.clone();
+            sorted_uc.sort_by(|a, b| {
+                path_depth(&a.canonical_nfc_path)
+                    .cmp(&path_depth(&b.canonical_nfc_path))
+                    .then_with(|| a.canonical_nfc_path.cmp(&b.canonical_nfc_path))
+            });
+            for uc in &sorted_uc {
+                // Deterministically choose the winning canonical prefix:
+                // 1) Already tracked in baseline or remote, 2) NFC form, 3) lexicographically smallest.
+                let winner = uc
+                    .colliding_paths
+                    .iter()
+                    .min_by_key(|p| {
+                        let in_synced =
+                            !(base_filtered.contains_key(*p) || remote_filtered.contains_key(*p));
+                        let non_nfc = !is_nfc(p);
+                        (in_synced, non_nfc, (*p).as_str())
+                    })
+                    .cloned();
+
+                let Some(winner_prefix) = winner else {
+                    continue;
+                };
+                let winner_nfc = to_nfc_cow(&winner_prefix).into_owned();
+
+                for colliding in &uc.colliding_paths {
+                    if colliding == &winner_prefix {
+                        continue;
+                    }
+                    let colliding_slash = format!("{colliding}/");
+                    for (lp, entry) in &local_filtered {
+                        if invalid_local.contains(lp) || unicode_preserved_sources.contains(lp) {
+                            continue;
+                        }
+                        let canonical_target = if lp == colliding {
+                            Some(winner_nfc.clone())
+                        } else {
+                            lp.strip_prefix(&colliding_slash)
+                                .map(|rest| format!("{winner_nfc}/{}", to_nfc_cow(rest)))
+                        };
+
+                        if let Some(canon_target) = canonical_target {
+                            unicode_preserved_sources.insert(lp.clone());
+                            if entry.kind == EntryKind::File {
+                                let preserved_copy = make_unicode_collision_copy_path(
+                                    &canon_target,
+                                    &config.host_name,
+                                    &known_paths,
+                                );
+                                known_paths.insert(preserved_copy.clone());
+                                transfers_conflicts.push(SyncAction::ResolveUnicodeCollision {
+                                    source_path: lp.clone(),
+                                    canonical_path: canon_target,
+                                    preserved_copy_path: preserved_copy,
+                                    hash: entry.hash.clone().unwrap_or_default(),
+                                    size: entry.size,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         for (path, mut reasons) in reasons_by_path {
             reasons.sort();
             reasons.dedup();
@@ -406,31 +519,176 @@ pub fn plan_three_way_sync(
 
     let mut local_active = TreeSnapshot::new();
     for (p, e) in local_filtered {
-        if !invalid_local.contains(&p) {
+        if !invalid_local.contains(&p) && !unicode_preserved_sources.contains(&p) {
             local_active.insert(p, e);
         }
     }
 
-    // Track all known paths for conflict copy deduplication.
-    let mut known_paths: BTreeSet<String> = BTreeSet::new();
-    known_paths.extend(base_filtered.keys().cloned());
-    known_paths.extend(local_active.keys().cloned());
-    known_paths.extend(remote_filtered.keys().cloned());
-
-    let mut dir_creates = Vec::new();
-    let mut renames_moves = Vec::new();
-    let mut transfers_conflicts = Vec::new();
-    let mut deletes = Vec::new();
-
-    // Paths already consumed by rename/move or cross-side case collision rules.
+    // Paths already consumed by Unicode canonical reconciliation, rename/move, or case collision rules.
     let mut consumed_paths: BTreeSet<String> = BTreeSet::new();
+
+    // Step 2.5: Cross-side canonical Unicode NFC/NFD reconciliation.
+    // Prevents infinite macOS (NFD `e\u{0301}`) <-> Windows/Linux/OneDrive (NFC `\u{00e9}`)
+    // rename ping-pong loops while preserving edits and divergent edit-edit conflicts safely.
+    let has_non_ascii = base_filtered.keys().any(|p| !p.is_ascii())
+        || local_active.keys().any(|p| !p.is_ascii())
+        || remote_filtered.keys().any(|p| !p.is_ascii());
+
+    if has_non_ascii {
+        let mut base_by_nfc: BTreeMap<String, String> = BTreeMap::new();
+        for p in base_filtered.keys() {
+            base_by_nfc
+                .entry(to_nfc_cow(p).into_owned())
+                .or_insert_with(|| p.clone());
+        }
+        let mut local_by_nfc: BTreeMap<String, String> = BTreeMap::new();
+        for p in local_active.keys() {
+            local_by_nfc
+                .entry(to_nfc_cow(p).into_owned())
+                .or_insert_with(|| p.clone());
+        }
+        let mut remote_by_nfc: BTreeMap<String, String> = BTreeMap::new();
+        for p in remote_filtered.keys() {
+            remote_by_nfc
+                .entry(to_nfc_cow(p).into_owned())
+                .or_insert_with(|| p.clone());
+        }
+
+        let mut all_nfc: BTreeSet<String> = BTreeSet::new();
+        all_nfc.extend(base_by_nfc.keys().cloned());
+        all_nfc.extend(local_by_nfc.keys().cloned());
+        all_nfc.extend(remote_by_nfc.keys().cloned());
+
+        for nfc_path in all_nfc {
+            let b_raw = base_by_nfc.get(&nfc_path);
+            let l_raw = local_by_nfc.get(&nfc_path);
+            let r_raw = remote_by_nfc.get(&nfc_path);
+
+            let mut distinct_raw: BTreeSet<&str> = BTreeSet::new();
+            if let Some(p) = b_raw {
+                distinct_raw.insert(p.as_str());
+            }
+            if let Some(p) = l_raw {
+                distinct_raw.insert(p.as_str());
+            }
+            if let Some(p) = r_raw {
+                distinct_raw.insert(p.as_str());
+            }
+
+            // Only handle paths where two or more sides disagree on NFC vs NFD byte encoding.
+            if distinct_raw.len() <= 1 {
+                continue;
+            }
+
+            if let Some(p) = b_raw {
+                consumed_paths.insert(p.clone());
+            }
+            if let Some(p) = l_raw {
+                consumed_paths.insert(p.clone());
+            }
+            if let Some(p) = r_raw {
+                consumed_paths.insert(p.clone());
+            }
+
+            let b_entry = b_raw.and_then(|p| base_filtered.get(p));
+            let l_entry = l_raw.and_then(|p| local_active.get(p));
+            let r_entry = r_raw.and_then(|p| remote_filtered.get(p));
+
+            match (b_entry, l_entry, r_entry) {
+                (Some(be), Some(le), Some(re)) => {
+                    if entries_same_content(le, re) {
+                        // Canonically identical path + identical content: ZERO actions (no ping-pong!).
+                    } else if entries_same_content(le, be) && !entries_same_content(re, be) {
+                        if re.kind == EntryKind::File {
+                            transfers_conflicts.push(SyncAction::Download {
+                                path: nfc_path,
+                                item_id: re.item_id.clone(),
+                                hash: re.hash.clone().unwrap_or_default(),
+                                size: re.size,
+                            });
+                        }
+                    } else if entries_same_content(re, be) && !entries_same_content(le, be) {
+                        if le.kind == EntryKind::File {
+                            transfers_conflicts.push(SyncAction::Upload {
+                                path: nfc_path,
+                                hash: le.hash.clone().unwrap_or_default(),
+                                size: le.size,
+                            });
+                        }
+                    } else {
+                        let conflict_copy =
+                            make_conflict_copy_path(&nfc_path, &config.host_name, &known_paths);
+                        known_paths.insert(conflict_copy.clone());
+                        transfers_conflicts.push(SyncAction::ResolveEditEditConflict {
+                            path: nfc_path.clone(),
+                            local_source_path: l_raw
+                                .filter(|lp| lp.as_str() != nfc_path.as_str())
+                                .cloned(),
+                            conflict_copy_path: conflict_copy,
+                            local_hash: le.hash.clone().unwrap_or_default(),
+                            remote_hash: re.hash.clone().unwrap_or_default(),
+                        });
+                    }
+                }
+                (None, Some(le), Some(re)) => {
+                    if entries_same_content(le, re) {
+                        // Created independently on macOS (NFD) and Windows (NFC) with identical bytes.
+                    } else {
+                        let conflict_copy =
+                            make_conflict_copy_path(&nfc_path, &config.host_name, &known_paths);
+                        known_paths.insert(conflict_copy.clone());
+                        transfers_conflicts.push(SyncAction::ResolveEditEditConflict {
+                            path: nfc_path.clone(),
+                            local_source_path: l_raw
+                                .filter(|lp| lp.as_str() != nfc_path.as_str())
+                                .cloned(),
+                            conflict_copy_path: conflict_copy,
+                            local_hash: le.hash.clone().unwrap_or_default(),
+                            remote_hash: re.hash.clone().unwrap_or_default(),
+                        });
+                    }
+                }
+                (Some(be), None, Some(re)) => {
+                    if entries_same_content(re, be) {
+                        deletes.push(SyncAction::DeleteRemote {
+                            path: r_raw.cloned().unwrap_or(nfc_path),
+                            kind: re.kind,
+                            item_id: re.item_id.clone(),
+                        });
+                    } else {
+                        transfers_conflicts.push(SyncAction::ResolveEditDeleteConflict {
+                            path: nfc_path,
+                            surviving_side: ConflictSide::Remote,
+                            hash: re.hash.clone().unwrap_or_default(),
+                        });
+                    }
+                }
+                (Some(be), Some(le), None) => {
+                    if entries_same_content(le, be) {
+                        deletes.push(SyncAction::DeleteLocal {
+                            path: l_raw.cloned().unwrap_or(nfc_path),
+                            kind: le.kind,
+                        });
+                    } else {
+                        transfers_conflicts.push(SyncAction::ResolveEditDeleteConflict {
+                            path: nfc_path,
+                            surviving_side: ConflictSide::Local,
+                            hash: le.hash.clone().unwrap_or_default(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 
     // Step 3A: Detect LOCAL renames & moves (propagated to REMOTE).
     // Candidate disappeared baseline entries: absent locally, present & unchanged remotely.
     let local_disappeared: Vec<String> = base_filtered
         .iter()
         .filter(|(p, b)| {
-            !local_active.contains_key(*p)
+            !consumed_paths.contains(*p)
+                && !local_active.contains_key(*p)
                 && remote_filtered
                     .get(*p)
                     .is_some_and(|r| entries_same_content(b, r))
@@ -440,17 +698,22 @@ pub fn plan_three_way_sync(
 
     // Candidate newly added local entries: absent in baseline & absent remotely,
     // and not case-colliding with a DIFFERENT active remote path.
-    let local_disappeared_lower: BTreeSet<String> =
-        local_disappeared.iter().map(|p| p.to_lowercase()).collect();
-    let remote_lower_set: BTreeSet<String> =
-        remote_filtered.keys().map(|p| p.to_lowercase()).collect();
+    let local_disappeared_lower: BTreeSet<String> = local_disappeared
+        .iter()
+        .map(|p| canonical_unicode_key(p))
+        .collect();
+    let remote_lower_set: BTreeSet<String> = remote_filtered
+        .keys()
+        .map(|p| canonical_unicode_key(p))
+        .collect();
     let local_added: Vec<String> = local_active
         .keys()
         .filter(|p| {
-            !base_filtered.contains_key(*p)
+            !consumed_paths.contains(*p)
+                && !base_filtered.contains_key(*p)
                 && !remote_filtered.contains_key(*p)
-                && (!remote_lower_set.contains(&p.to_lowercase())
-                    || local_disappeared_lower.contains(&p.to_lowercase()))
+                && (!remote_lower_set.contains(&canonical_unicode_key(p))
+                    || local_disappeared_lower.contains(&canonical_unicode_key(p)))
         })
         .cloned()
         .collect();
@@ -511,17 +774,20 @@ pub fn plan_three_way_sync(
 
     let remote_disappeared_lower: BTreeSet<String> = remote_disappeared
         .iter()
-        .map(|p| p.to_lowercase())
+        .map(|p| canonical_unicode_key(p))
         .collect();
-    let local_lower_set: BTreeSet<String> = local_active.keys().map(|p| p.to_lowercase()).collect();
+    let local_lower_set: BTreeSet<String> = local_active
+        .keys()
+        .map(|p| canonical_unicode_key(p))
+        .collect();
     let remote_added: Vec<String> = remote_filtered
         .keys()
         .filter(|p| {
             !consumed_paths.contains(*p)
                 && !base_filtered.contains_key(*p)
                 && !local_active.contains_key(*p)
-                && (!local_lower_set.contains(&p.to_lowercase())
-                    || remote_disappeared_lower.contains(&p.to_lowercase()))
+                && (!local_lower_set.contains(&canonical_unicode_key(p))
+                    || remote_disappeared_lower.contains(&canonical_unicode_key(p)))
         })
         .cloned()
         .collect();
@@ -566,13 +832,14 @@ pub fn plan_three_way_sync(
         }
     }
 
-    // Step 3C: Cross-side case-insensitive reconciliation for any remaining unmatched
-    // local/remote pair sharing the same case-folded path (e.g. concurrent case-only rename
-    // + remote/local edit, or independent creation of `Notes.txt` vs `notes.txt`).
+    // Step 3C: Cross-side case-insensitive & Unicode-canonical reconciliation for any remaining
+    // unmatched local/remote pair sharing the same canonical NFC+case-folded path (e.g. concurrent
+    // case-only rename + remote/local edit, or independent creation of `Notes.txt` vs `notes.txt`,
+    // or `Café.txt` NFC vs `cafe\u{0301}.txt` NFD).
     let mut remote_remaining_by_lower: BTreeMap<String, String> = BTreeMap::new();
     for p in remote_filtered.keys() {
         if !consumed_paths.contains(p) && !local_active.contains_key(p) {
-            remote_remaining_by_lower.insert(p.to_lowercase(), p.clone());
+            remote_remaining_by_lower.insert(canonical_unicode_key(p), p.clone());
         }
     }
     let local_remaining_candidates: Vec<String> = local_active
@@ -582,7 +849,7 @@ pub fn plan_three_way_sync(
         .collect();
 
     for l_path in local_remaining_candidates {
-        let lowered = l_path.to_lowercase();
+        let lowered = canonical_unicode_key(&l_path);
         if let Some(r_path) = remote_remaining_by_lower.get(&lowered).cloned() {
             if l_path != r_path && !consumed_paths.contains(&r_path) {
                 if let (Some(l_entry), Some(r_entry)) =
@@ -896,6 +1163,7 @@ fn action_path(action: &SyncAction) -> &str {
         | SyncAction::ResolveEditEditConflict { path, .. }
         | SyncAction::ResolveEditDeleteConflict { path, .. }
         | SyncAction::RejectInvalidPath { path, .. } => path,
+        SyncAction::ResolveUnicodeCollision { source_path, .. } => source_path,
         SyncAction::RenameLocal { from, .. }
         | SyncAction::RenameRemote { from, .. }
         | SyncAction::MoveLocal { from, .. }
@@ -937,12 +1205,12 @@ fn match_renames_and_moves(
     let mut added_by_lower: BTreeMap<String, Vec<&String>> = BTreeMap::new();
     for to in added {
         added_by_lower
-            .entry(to.to_lowercase())
+            .entry(canonical_unicode_key(to))
             .or_default()
             .push(to);
     }
     for from in disappeared {
-        let lower = from.to_lowercase();
+        let lower = canonical_unicode_key(from);
         if let Some(cands) = added_by_lower.get(&lower) {
             if cands.len() == 1 {
                 if let Some(&to) = cands.first() {

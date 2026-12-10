@@ -1,0 +1,6 @@
+{
+  "kind": "unicode_dir_and_case_collision",
+  "nfc_dir_file": "Café/report.txt",
+  "nfd_dir_file": "café/notes.txt",
+  "host_name": "linux-box"
+}

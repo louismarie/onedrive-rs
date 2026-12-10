@@ -1,0 +1,5 @@
+{
+  "kind": "accounts_toml_parse_validate",
+  "toml_content": "max_concurrent_accounts = 4\ndefault_host = \"dev-box\"\n\n[[accounts]]\nname = \"personal\"\naccount_type = \"personal\"\nenabled = true\nlocal_root = \"/tmp/od-toml-1\"\ndb_path = \"/tmp/od-toml-db-1.db\"\ncredentials_path = \"/tmp/od-toml-cred-1.json\"\ngraph_url = \"http://127.0.0.1:9001\"\nconflict_policy = \"keep-both\"\nbandwidth_schedule = \"mon-fri@09:00-18:00=512K/2M;default=unlimited\"\nmax_delete_percent = 20\n\n[[accounts]]\nname = \"work-sp\"\naccount_type = \"sharepoint\"\nenabled = true\nlocal_root = \"/tmp/od-toml-2\"\ndb_path = \"/tmp/od-toml-db-2.db\"\ncredentials_path = \"/tmp/od-toml-cred-2.json\"\ngraph_url = \"http://127.0.0.1:9002\"\nsite_id = \"site-eng\"\ndrive_id = \"drv-docs\"\nconflict_policy = \"keep-remote\"\nmax_upload_bps = 1048576\n",
+  "expected_account_count": 2
+}

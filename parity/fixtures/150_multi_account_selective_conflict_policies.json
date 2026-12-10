@@ -1,0 +1,6 @@
+{
+  "kind": "multi_account_conflict_policies",
+  "path": "notes.txt",
+  "local_body": "local-edited-content",
+  "remote_body": "remote-edited-content"
+}

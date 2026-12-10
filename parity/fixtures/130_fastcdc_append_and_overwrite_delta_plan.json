@@ -1,0 +1,9 @@
+{
+  "kind": "fastcdc_append_overwrite_delta",
+  "file_size_bytes": 6291456,
+  "overwrite_offset": 1048576,
+  "overwrite_bytes": 1024,
+  "append_bytes": 65536,
+  "min_reuse_pct": 95.0,
+  "seed": 130004
+}

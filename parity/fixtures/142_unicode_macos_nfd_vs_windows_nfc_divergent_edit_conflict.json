@@ -1,0 +1,9 @@
+{
+  "kind": "unicode_nfd_nfc_divergent_conflict",
+  "nfc_path": "notes/café.md",
+  "nfd_path": "notes/café.md",
+  "base_hash": "qxh-base",
+  "local_hash": "qxh-mac",
+  "remote_hash": "qxh-win",
+  "host_name": "macbook"
+}

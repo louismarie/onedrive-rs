@@ -1,0 +1,8 @@
+{
+  "kind": "unicode_two_local_files_preserved",
+  "nfc_path": "café.txt",
+  "nfd_path": "café.txt",
+  "nfc_hash": "qxh-linux",
+  "nfd_hash": "qxh-macos",
+  "host_name": "workstation"
+}

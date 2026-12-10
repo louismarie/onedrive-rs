@@ -1,0 +1,8 @@
+{
+  "kind": "fastcdc_custom_and_invalid_config",
+  "min_size": 4096,
+  "avg_size": 16384,
+  "max_size": 65536,
+  "file_size_bytes": 262144,
+  "seed": 135009
+}

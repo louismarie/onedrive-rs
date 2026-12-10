@@ -1,0 +1,6 @@
+{
+  "kind": "fastcdc_cross_drive_gc_safety",
+  "file_size_bytes": 1048576,
+  "prepend_bytes": 4096,
+  "seed": 132006
+}

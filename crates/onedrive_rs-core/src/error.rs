@@ -130,4 +130,10 @@ pub enum CoreError {
 
     #[error("invalid bandwidth schedule: {0}")]
     InvalidSchedule(String),
+
+    #[error("FastCDC chunking error: {0}")]
+    Cdc(String),
+
+    #[error("multi-account configuration error: {0}")]
+    AccountConfig(String),
 }

@@ -1,0 +1,17 @@
+{
+  "kind": "unicode_nfc_nfd_hangul_kana",
+  "pairs": [
+    [
+      "한글.docx",
+      "한글.docx"
+    ],
+    [
+      "パソコン.pdf",
+      "パソコン.pdf"
+    ],
+    [
+      "がぎぐ.txt",
+      "がぎぐ.txt"
+    ]
+  ]
+}

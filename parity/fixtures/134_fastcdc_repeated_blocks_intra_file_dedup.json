@@ -1,0 +1,6 @@
+{
+  "kind": "fastcdc_repeated_blocks_dedup",
+  "block_size": 131072,
+  "repeat_count": 8,
+  "seed": 134008
+}

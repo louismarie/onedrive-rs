@@ -1,0 +1,10 @@
+{
+  "kind": "fastcdc_middle_insert_delete",
+  "file_size_bytes": 4194304,
+  "insert_offset": 1048576,
+  "insert_bytes": 8192,
+  "delete_offset": 3145728,
+  "delete_bytes": 3072,
+  "min_reuse_pct": 95.0,
+  "seed": 129003
+}

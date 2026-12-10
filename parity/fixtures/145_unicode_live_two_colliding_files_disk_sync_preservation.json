@@ -1,0 +1,7 @@
+{
+  "kind": "unicode_live_colliding_disk_sync",
+  "nfc_path": "café.txt",
+  "nfd_path": "café.txt",
+  "nfc_body": "distinct-nfc-payload-linux",
+  "nfd_body": "distinct-nfd-payload-macos"
+}

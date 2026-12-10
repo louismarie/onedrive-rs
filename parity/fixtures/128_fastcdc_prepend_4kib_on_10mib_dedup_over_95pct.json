@@ -1,0 +1,7 @@
+{
+  "kind": "fastcdc_prepend_4kib_10mib",
+  "file_size_bytes": 10485760,
+  "prepend_bytes": 4096,
+  "min_reuse_pct": 95.0,
+  "seed": 128002
+}

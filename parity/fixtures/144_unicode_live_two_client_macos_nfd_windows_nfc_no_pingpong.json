@@ -1,0 +1,9 @@
+{
+  "kind": "unicode_live_two_client_no_pingpong",
+  "nfd_path": "Résumé/café.txt",
+  "nfc_path": "Résumé/café.txt",
+  "v1_body": "initial-from-macos-nfd",
+  "v2_body": "edited-by-windows-nfc",
+  "v3_body": "updated-again-by-macos-nfd",
+  "idle_cycles": 5
+}

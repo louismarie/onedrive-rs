@@ -1,0 +1,4 @@
+{
+  "kind": "multi_account_fault_isolation_0644",
+  "secret_token": "tok-super-sensitive-must-never-leak-998877"
+}

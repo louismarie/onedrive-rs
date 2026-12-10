@@ -758,6 +758,186 @@
       "category": "scale",
       "description": "50,000-file three-way sync planning (modifies, renames, conflicts, path validation) plus mass-delete safety circuit breaker evaluation over 50k entries",
       "fixture": "fixtures/126_scale_50000_files_three_way_plan_and_mass_delete.json"
+    },
+    {
+      "id": "127_fastcdc_chunk_size_bounds_and_determinism",
+      "category": "fastcdc",
+      "description": "FastCDC Gear-hash chunking enforces 16 KiB / 64 KiB / 256 KiB bounds, determinism, and streaming-vs-slice byte-exact equivalence",
+      "fixture": "fixtures/127_fastcdc_chunk_size_bounds_and_determinism.json"
+    },
+    {
+      "id": "128_fastcdc_prepend_4kib_on_10mib_dedup_over_95pct",
+      "category": "fastcdc",
+      "description": "Inserting 4 KiB at byte offset 0 of a 10 MiB binary file achieves >95% FastCDC chunk deduplication in CAS and reproduces byte-identical files with exact QuickXorHash",
+      "fixture": "fixtures/128_fastcdc_prepend_4kib_on_10mib_dedup_over_95pct.json"
+    },
+    {
+      "id": "129_fastcdc_middle_insert_and_delete_shift_invariance",
+      "category": "fastcdc",
+      "description": "FastCDC shift-invariance preserves >95% chunk deduplication after mid-file 8 KiB insertion and 3 KiB deletion on a 4 MiB binary file",
+      "fixture": "fixtures/129_fastcdc_middle_insert_and_delete_shift_invariance.json"
+    },
+    {
+      "id": "130_fastcdc_append_and_overwrite_delta_plan",
+      "category": "fastcdc",
+      "description": "FastCDC manifest delta planner computes exact reused vs transfer bytes (>95% savings) across mid-file overwrite and 64 KiB append",
+      "fixture": "fixtures/130_fastcdc_append_and_overwrite_delta_plan.json"
+    },
+    {
+      "id": "131_fastcdc_streaming_file_roundtrip_and_reconstruct",
+      "category": "fastcdc",
+      "description": "Streaming FastCDC file ingest and atomic disk reconstruction reproduce exact bytes and QuickXorHash",
+      "fixture": "fixtures/131_fastcdc_streaming_file_roundtrip_and_reconstruct.json"
+    },
+    {
+      "id": "132_fastcdc_cross_drive_chunk_dedup_and_gc_safety",
+      "category": "fastcdc",
+      "description": "Cross-drive FastCDC chunk deduplication between Personal OneDrive and SharePoint safely retains shared chunks during reference-counted CAS GC",
+      "fixture": "fixtures/132_fastcdc_cross_drive_chunk_dedup_and_gc_safety.json"
+    },
+    {
+      "id": "133_fastcdc_corrupted_chunk_bitrot_rejection",
+      "category": "fastcdc",
+      "description": "Flipping 1 bit in a physical FastCDC chunk blob triggers immediate HashMismatch rejection on both memory and atomic file reconstruction",
+      "fixture": "fixtures/133_fastcdc_corrupted_chunk_bitrot_rejection.json"
+    },
+    {
+      "id": "134_fastcdc_repeated_blocks_intra_file_dedup",
+      "category": "fastcdc",
+      "description": "Repeated 128 KiB blocks inside a single binary image deduplicate intra-file in CAS while reconstructing losslessly",
+      "fixture": "fixtures/134_fastcdc_repeated_blocks_intra_file_dedup.json"
+    },
+    {
+      "id": "135_fastcdc_custom_config_and_invalid_config_rejection",
+      "category": "fastcdc",
+      "description": "Custom FastCDC chunk bounds (4 KiB / 16 KiB / 64 KiB) succeed while invalid chunk size or normalization configs return typed CoreError",
+      "fixture": "fixtures/135_fastcdc_custom_config_and_invalid_config_rejection.json"
+    },
+    {
+      "id": "136_fastcdc_update_rebind_and_obsolete_chunk_gc",
+      "category": "fastcdc",
+      "description": "In-place logical file updates V1 -> V2 -> V3 safely rebind CAS chunk refs, reclaim obsolete chunks via GC, and reconstruct V3 losslessly",
+      "fixture": "fixtures/136_fastcdc_update_rebind_and_obsolete_chunk_gc.json"
+    },
+    {
+      "id": "137_unicode_nfc_nfd_latin_diacritics_roundtrip",
+      "category": "unicode-normalization",
+      "description": "Pure-Rust UAX #15 NFC/NFD normalization handles Latin, Vietnamese multi-combining-mark CCC reordering, Greek, and Cyrillic filenames accurately",
+      "fixture": "fixtures/137_unicode_nfc_nfd_latin_diacritics_roundtrip.json"
+    },
+    {
+      "id": "138_unicode_nfc_nfd_hangul_and_japanese_kana",
+      "category": "unicode-normalization",
+      "description": "Algorithmic UAX #15 Hangul syllable Jamo composition/decomposition and Japanese Hiragana/Katakana dakuten/handakuten NFC <-> NFD round-trip",
+      "fixture": "fixtures/138_unicode_nfc_nfd_hangul_and_japanese_kana.json"
+    },
+    {
+      "id": "139_unicode_policy_detects_nfc_nfd_file_and_dir_collisions",
+      "category": "unicode-normalization",
+      "description": "Path validator detects both sibling file and ancestor directory NFC/NFD collisions while preserving pure ASCII case-collision classification",
+      "fixture": "fixtures/139_unicode_policy_detects_nfc_nfd_file_and_dir_collisions.json"
+    },
+    {
+      "id": "140_unicode_macos_nfd_vs_windows_nfc_zero_pingpong",
+      "category": "unicode-normalization",
+      "description": "Three-way sync planner emits zero actions across repeated cycles when macOS (NFD) and Windows/OneDrive (NFC) hold canonically equivalent paths with equal content",
+      "fixture": "fixtures/140_unicode_macos_nfd_vs_windows_nfc_zero_pingpong.json"
+    },
+    {
+      "id": "141_unicode_macos_nfd_edit_propagates_to_nfc_without_rename",
+      "category": "unicode-normalization",
+      "description": "Edits on macOS NFD propagate as single canonical NFC Upload (and remote NFC edits as single Download) with zero spurious rename or delete churn",
+      "fixture": "fixtures/141_unicode_macos_nfd_edit_propagates_to_nfc_without_rename.json"
+    },
+    {
+      "id": "142_unicode_macos_nfd_vs_windows_nfc_divergent_edit_conflict",
+      "category": "unicode-normalization",
+      "description": "Simultaneous divergent edits on macOS NFD vs Windows NFC resolve safely via ResolveEditEditConflict preserving both versions under NFC conflict copy",
+      "fixture": "fixtures/142_unicode_macos_nfd_vs_windows_nfc_divergent_edit_conflict.json"
+    },
+    {
+      "id": "143_unicode_two_distinct_local_nfc_nfd_files_preserved_safely",
+      "category": "unicode-normalization",
+      "description": "Coexisting distinct local NFC and NFD files in the same directory preserve BOTH files via deterministic OneDrive-safe NFC ResolveUnicodeCollision copy",
+      "fixture": "fixtures/143_unicode_two_distinct_local_nfc_nfd_files_preserved_safely.json"
+    },
+    {
+      "id": "144_unicode_live_two_client_macos_nfd_windows_nfc_no_pingpong",
+      "category": "unicode-normalization",
+      "description": "Live HTTP two-client real-disk sync between macOS NFD client and Windows NFC client converges cleanly across 5+ alternating cycles with zero rename ping-pong",
+      "fixture": "fixtures/144_unicode_live_two_client_macos_nfd_windows_nfc_no_pingpong.json"
+    },
+    {
+      "id": "145_unicode_live_two_colliding_files_disk_sync_preservation",
+      "category": "unicode-normalization",
+      "description": "Live HTTP real-disk sync preserves both distinct colliding NFC and NFD files written in one directory and replicates both cleanly to a second client",
+      "fixture": "fixtures/145_unicode_live_two_colliding_files_disk_sync_preservation.json"
+    },
+    {
+      "id": "146_unicode_directory_collision_and_case_folding_combined",
+      "category": "unicode-normalization",
+      "description": "Combined case-folding and NFC/NFD ancestor directory collision (Café/report.txt vs cafe\\u0301/notes.txt) preserves both files safely without silent loss",
+      "fixture": "fixtures/146_unicode_directory_collision_and_case_folding_combined.json"
+    },
+    {
+      "id": "147_accounts_toml_parsing_and_validation",
+      "category": "multi-account",
+      "description": "Pure-Rust accounts.toml parser round-trips Personal + Business + SharePoint configs and rejects duplicate names, overlapping roots, shared DBs, and shared token stores",
+      "fixture": "fixtures/147_accounts_toml_parsing_and_validation.json"
+    },
+    {
+      "id": "148_multi_account_isolated_dbs_tokens_roots_live",
+      "category": "multi-account",
+      "description": "Concurrent sync-all across Personal, Business, and SharePoint accounts with isolated SQLite WAL DBs, isolated 0600 OAuth2 tokens, and isolated local roots",
+      "fixture": "fixtures/148_multi_account_isolated_dbs_tokens_roots_live.json"
+    },
+    {
+      "id": "149_multi_account_fault_isolation_bad_creds_0644",
+      "category": "multi-account",
+      "description": "Insecure 0644 credential file fails only the offending account while sibling accounts sync cleanly with strict zero-token-leak redaction",
+      "fixture": "fixtures/149_multi_account_fault_isolation_bad_creds_0644.json"
+    },
+    {
+      "id": "150_multi_account_selective_conflict_policies",
+      "category": "multi-account",
+      "description": "Per-account selective conflict policies (keep-local vs keep-remote vs keep-both) apply independently in a single concurrent sync-all run",
+      "fixture": "fixtures/150_multi_account_selective_conflict_policies.json"
+    },
+    {
+      "id": "151_multi_account_selective_bandwidth_policies",
+      "category": "multi-account",
+      "description": "Per-account selective bandwidth throttling shapes one account independently while sibling business account uploads unthrottled",
+      "fixture": "fixtures/151_multi_account_selective_bandwidth_policies.json"
+    },
+    {
+      "id": "152_multi_account_unified_status_all_json",
+      "category": "multi-account",
+      "description": "Unified status --all --json aggregates hydrated/CloudOnly bytes, 0600 credential checks, active conflicts, and per-account health across all isolated accounts",
+      "fixture": "fixtures/152_multi_account_unified_status_all_json.json"
+    },
+    {
+      "id": "153_multi_account_shared_cas_and_fastcdc_dedup",
+      "category": "multi-account",
+      "description": "Multiple accounts with isolated SQLite sync DBs safely share one CAS + FastCDC block dedup store without cross-account sync metadata bleed",
+      "fixture": "fixtures/153_multi_account_shared_cas_and_fastcdc_dedup.json"
+    },
+    {
+      "id": "154_cli_sync_all_status_all_and_cdc_e2e",
+      "category": "cli",
+      "description": "End-to-end CLI binary workflow exercising sync-all --config accounts.toml --json, status --all --json, validate-tree NFC/NFD collision detection, and cdc-store/cdc-reconstruct",
+      "fixture": "fixtures/154_cli_sync_all_status_all_and_cdc_e2e.json"
+    },
+    {
+      "id": "155_scale_100000_files_three_way_plan_and_mass_delete",
+      "category": "scale",
+      "description": "100,000-file three-way sync planning (modifies, renames, conflicts, path validation) plus 100k-file mass-delete circuit breaker evaluation",
+      "fixture": "fixtures/155_scale_100000_files_three_way_plan_and_mass_delete.json"
+    },
+    {
+      "id": "156_pass8_randomized_cdc_unicode_multi_account_invariants",
+      "category": "governance",
+      "description": "Combined Pass 8 invariant stress test verifying FastCDC shift-invariance, NFC/NFD collision preservation & zero ping-pong, and concurrent multi-account idempotence",
+      "fixture": "fixtures/156_pass8_randomized_cdc_unicode_multi_account_invariants.json"
     }
   ]
 }

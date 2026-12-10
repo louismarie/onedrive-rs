@@ -31,6 +31,7 @@ use crate::sync_engine::{
     SyncPlan,
 };
 use crate::transfer::{EffectiveBandwidthLimit, RateLimiter, TransferPool, Weekday};
+use crate::unicode_norm::{to_nfc_cow, unicode_canonical_eq};
 use crate::vault::{VaultKey, VaultKeyRing};
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
@@ -2366,7 +2367,7 @@ impl DiskSyncClient {
             else {
                 break;
             };
-            let local_path = resolve_confined_path(&self.config.root_dir, path)?;
+            let local_path = resolve_local_path_nfc_aware(&self.config.root_dir, path)?;
             let pending_dl = self.db.get_pending_download(path)?;
             let resume_etag = pending_dl
                 .as_ref()
@@ -2522,7 +2523,7 @@ impl DiskSyncClient {
         let mut cursor = start_idx;
 
         while let Some(SyncAction::Upload { path, .. }) = actions.get(cursor) {
-            let local_path = resolve_confined_path(&self.config.root_dir, path)?;
+            let local_path = resolve_local_path_nfc_aware(&self.config.root_dir, path)?;
             let Ok(meta) = fs::symlink_metadata(&local_path) else {
                 break;
             };
@@ -3169,11 +3170,16 @@ impl DiskSyncClient {
                 }
             }
             SyncAction::CreateRemoteDir { path } => {
-                let remote_path = self.to_remote_path(path)?;
+                let remote_path = if self.is_vault_path(path) {
+                    self.to_remote_path(path)?
+                } else {
+                    to_nfc_cow(path).into_owned()
+                };
                 let di = self.graph.create_folder(&remote_path)?;
+                let nfc_tracked_path = to_nfc_cow(path);
                 let tracked = self.drive_item_to_tracked(
                     &di,
-                    path,
+                    &nfc_tracked_path,
                     PlaceholderState::Hydrated,
                     false,
                     Some(current_time_ns()),
@@ -3224,17 +3230,25 @@ impl DiskSyncClient {
                                 }
                             })
                             .unwrap_or(PlaceholderState::Hydrated);
+                        let canonical_tracked_path = if self.is_vault_path(path) {
+                            path.as_str()
+                        } else {
+                            di.relative_path()
+                                .map(|_| path.as_str())
+                                .unwrap_or(path.as_str())
+                        };
+                        let nfc_tracked_path = to_nfc_cow(canonical_tracked_path);
                         let tracked = self.drive_item_to_tracked_with_plain(
                             &di,
-                            path,
+                            &nfc_tracked_path,
                             state,
                             false,
                             Some(current_time_ns()),
                             plain_override,
                         );
                         self.db.upsert_item(&tracked)?;
-                        if let Ok(lp) = resolve_confined_path(&self.config.root_dir, path) {
-                            self.record_cas_file(path, &lp)?;
+                        if let Ok(lp) = resolve_local_path_nfc_aware(&self.config.root_dir, path) {
+                            self.record_cas_file(&nfc_tracked_path, &lp)?;
                         }
                         if self.clear_locked_item_if_present(path)? {
                             *locked_items_recovered += 1;
@@ -3354,7 +3368,7 @@ impl DiskSyncClient {
                         *cloud_only_placeholders_created += 1;
                     }
                 } else {
-                    let local_path = resolve_confined_path(&self.config.root_dir, path)?;
+                    let local_path = resolve_local_path_nfc_aware(&self.config.root_dir, path)?;
                     let pending_dl = self.db.get_pending_download(path)?;
                     let resume_etag = pending_dl
                         .as_ref()
@@ -3849,8 +3863,15 @@ impl DiskSyncClient {
                 if let Some(existing) = self.db.get_item_by_path(path)? {
                     let _ = self.db.delete_vault_item_meta(&existing.item_id);
                 }
-                remove_entry(&resolve_confined_path(&self.config.root_dir, path)?, *kind)?;
+                remove_entry(
+                    &resolve_local_path_nfc_aware(&self.config.root_dir, path)?,
+                    *kind,
+                )?;
                 let _ = self.db.delete_item_by_path(path)?;
+                let nfc_p = to_nfc_cow(path);
+                if nfc_p.as_ref() != path.as_str() {
+                    let _ = self.db.delete_item_by_path(&nfc_p)?;
+                }
                 self.detach_cas_path(path)?;
                 self.db
                     .append_audit("delete_local", Some(path), None, "deleted local item")?;
@@ -4124,6 +4145,60 @@ impl DiskSyncClient {
                     )?;
                 }
             },
+            SyncAction::ResolveUnicodeCollision {
+                source_path,
+                canonical_path,
+                preserved_copy_path,
+                ..
+            } => {
+                let src_disk = resolve_confined_path(&self.config.root_dir, source_path)?;
+                let dst_disk = resolve_confined_path(&self.config.root_dir, preserved_copy_path)?;
+                if src_disk.is_file() {
+                    rename_path_safe(&src_disk, &dst_disk, false)?;
+                }
+                // If `source_path` lived inside a colliding non-NFC folder that is now empty, clean it up.
+                if let Some(parent) = src_disk.parent() {
+                    if parent != self.config.root_dir
+                        && parent.is_dir()
+                        && fs::read_dir(parent).is_ok_and(|mut it| it.next().is_none())
+                    {
+                        let _ = fs::remove_dir(parent);
+                    }
+                }
+                match self.upload_file_with_resume(
+                    preserved_copy_path,
+                    None,
+                    crash_after_chunks,
+                    chunks_uploaded,
+                    uploads_resumed,
+                )? {
+                    UploadOutcome::Completed {
+                        item: uploaded,
+                        plain_override,
+                    } => {
+                        let now_ns = current_time_ns();
+                        let tracked = self.drive_item_to_tracked_with_plain(
+                            &uploaded,
+                            preserved_copy_path,
+                            PlaceholderState::Hydrated,
+                            false,
+                            Some(now_ns),
+                            plain_override,
+                        );
+                        self.db.upsert_item(&tracked)?;
+                        self.record_cas_file(preserved_copy_path, &dst_disk)?;
+                        self.db.append_audit(
+                            "unicode_collision_preserved",
+                            Some(preserved_copy_path),
+                            Some(&tracked.item_id),
+                            &format!(
+                                "preserved colliding Unicode NFC/NFD file '{source_path}' (canonical '{canonical_path}') at '{preserved_copy_path}'"
+                            ),
+                        )?;
+                    }
+                    UploadOutcome::CrashedMidUpload => return Ok(ActionOutcome::Crashed),
+                }
+            }
             SyncAction::RejectInvalidPath { path, reason } => {
                 self.db
                     .append_audit("reject_invalid_path", Some(path), None, reason)?;
@@ -4372,7 +4447,7 @@ impl DiskSyncClient {
         chunks_uploaded: &mut usize,
         uploads_resumed: &mut usize,
     ) -> Result<UploadOutcome, CoreError> {
-        let local_path = resolve_confined_path(&self.config.root_dir, rel_path)?;
+        let local_path = resolve_local_path_nfc_aware(&self.config.root_dir, rel_path)?;
         let meta = fs::symlink_metadata(&local_path)?;
         if !meta.is_file() {
             return Err(CoreError::SecurityViolation {
@@ -4499,9 +4574,10 @@ impl DiskSyncClient {
 
         if !use_chunked {
             let bytes = fs::read(&local_path)?;
-            let item = self
-                .graph
-                .simple_upload_bytes(rel_path, &bytes, if_match_etag)?;
+            let remote_upload_path = to_nfc_cow(rel_path);
+            let item =
+                self.graph
+                    .simple_upload_bytes(&remote_upload_path, &bytes, if_match_etag)?;
             if let Some(remote_hash) = item.quick_xor_hash() {
                 if remote_hash != local_hash {
                     return Err(CoreError::HashMismatch {
@@ -4697,7 +4773,7 @@ impl DiskSyncClient {
         plain_override: Option<(String, u64)>,
     ) -> TrackedItem {
         let (mtime_ns, local_inode, disk_exec) =
-            match resolve_confined_path(&self.config.root_dir, rel_path) {
+            match resolve_local_path_nfc_aware(&self.config.root_dir, rel_path) {
                 Ok(local_path) => read_disk_meta(&local_path),
                 Err(_) => (None, None, false),
             };
@@ -5003,4 +5079,63 @@ fn remove_entry(path: &Path, kind: EntryKind) -> Result<(), CoreError> {
         }
     }
     Ok(())
+}
+
+/// Resolves `rel_path` confined within `root`, falling back to a unique canonically Unicode
+/// NFC-equivalent existing entry on disk (e.g., matching macOS NFD `cafe\u{0301}.txt` when
+/// OneDrive/SQLite tracks canonical NFC `caf\u{00e9}.txt`) while preserving strict confinement.
+fn resolve_local_path_nfc_aware(root: &Path, rel_path: &str) -> Result<PathBuf, CoreError> {
+    let direct = resolve_confined_path(root, rel_path)?;
+    if direct.exists() || rel_path.is_ascii() {
+        return Ok(direct);
+    }
+    let normalized = normalize_rel_path(rel_path);
+    if normalized.is_empty() {
+        return Ok(direct);
+    }
+
+    let mut current = root.to_path_buf();
+    let mut matched_alt = false;
+    for seg in normalized.split('/') {
+        let candidate = current.join(seg);
+        if candidate.exists() {
+            current = candidate;
+            continue;
+        }
+        let mut found_alt: Option<PathBuf> = None;
+        if current.is_dir() {
+            if let Ok(rd) = fs::read_dir(&current) {
+                let mut names: Vec<(String, PathBuf)> = rd
+                    .flatten()
+                    .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+                    .collect();
+                names.sort_by(|a, b| a.0.cmp(&b.0));
+                for (entry_name, entry_path) in names {
+                    if unicode_canonical_eq(&entry_name, seg) {
+                        found_alt = Some(entry_path);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(alt) = found_alt {
+            current = alt;
+            matched_alt = true;
+        } else {
+            current = candidate;
+        }
+    }
+
+    if matched_alt {
+        // Re-verify confinement of the resolved relative path under `root`.
+        if let Ok(rel_resolved) = current.strip_prefix(root) {
+            let mut parts = Vec::new();
+            for c in rel_resolved.components() {
+                parts.push(c.as_os_str().to_string_lossy().into_owned());
+            }
+            let rejoined = parts.join("/");
+            return resolve_confined_path(root, &rejoined);
+        }
+    }
+    Ok(direct)
 }

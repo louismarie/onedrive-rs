@@ -1,8 +1,13 @@
+use crate::unicode_norm::{canonical_unicode_key, is_nfc, to_nfc_cow};
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+
+pub use crate::unicode_norm::{
+    canonical_combining_class, to_nfc, to_nfd, unicode_canonical_eq, unicode_case_insensitive_eq,
+};
 
 /// Maximum decoded relative path length in UTF-16 code units enforced by Microsoft OneDrive/SharePoint.
 pub const ONEDRIVE_MAX_PATH_UTF16: usize = 400;
@@ -84,25 +89,40 @@ pub struct CaseCollision {
     pub colliding_paths: Vec<String>,
 }
 
+/// Cross-platform Unicode normalization collision (e.g., macOS NFD `cafe\u{0301}.txt` vs
+/// Windows/Linux/OneDrive NFC `caf\u{00e9}.txt`) within a directory or ancestor path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnicodeNormalizationCollision {
+    /// Canonical NFC + case-folded path key where the collision occurs.
+    pub canonical_nfc_path: String,
+    /// Distinct raw paths colliding under canonical Unicode equivalence.
+    pub colliding_paths: Vec<String>,
+}
+
 /// Complete deterministic validation report for a set of paths or a directory tree.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct ValidationReport {
     pub scanned_paths: usize,
     pub violations: Vec<PathViolation>,
     pub case_collisions: Vec<CaseCollision>,
+    #[serde(default)]
+    pub unicode_collisions: Vec<UnicodeNormalizationCollision>,
 }
 
 impl ValidationReport {
-    /// Returns `true` when zero violations and zero case-insensitive collisions were found.
+    /// Returns `true` when zero violations, zero case-insensitive collisions, and zero
+    /// Unicode NFC/NFD normalization collisions were found.
     #[must_use]
     pub fn is_clean(&self) -> bool {
-        self.violations.is_empty() && self.case_collisions.is_empty()
+        self.violations.is_empty()
+            && self.case_collisions.is_empty()
+            && self.unicode_collisions.is_empty()
     }
 
-    /// Total count of all issues (violations + case collisions).
+    /// Total count of all issues (violations + case collisions + Unicode normalization collisions).
     #[must_use]
     pub fn total_issues(&self) -> usize {
-        self.violations.len() + self.case_collisions.len()
+        self.violations.len() + self.case_collisions.len() + self.unicode_collisions.len()
     }
 }
 
@@ -264,7 +284,7 @@ where
                 acc.push('/');
             }
             acc.push_str(seg);
-            let folded = acc.to_lowercase();
+            let folded = canonical_unicode_key(&acc);
             prefix_groups.entry(folded).or_default().insert(acc.clone());
         }
     }
@@ -273,12 +293,27 @@ where
     violations.dedup();
 
     let mut case_collisions = Vec::new();
+    let mut unicode_collisions = Vec::new();
     for (folded_path, group) in prefix_groups {
         if group.len() > 1 {
-            case_collisions.push(CaseCollision {
-                folded_path,
-                colliding_paths: group.into_iter().collect(),
-            });
+            let paths_vec: Vec<String> = group.into_iter().collect();
+            let has_non_nfc = paths_vec.iter().any(|p| !is_nfc(p));
+            let unique_nfc_count = paths_vec
+                .iter()
+                .map(|p| to_nfc_cow(p).into_owned())
+                .collect::<BTreeSet<_>>()
+                .len();
+            if has_non_nfc || unique_nfc_count < paths_vec.len() {
+                unicode_collisions.push(UnicodeNormalizationCollision {
+                    canonical_nfc_path: folded_path,
+                    colliding_paths: paths_vec,
+                });
+            } else {
+                case_collisions.push(CaseCollision {
+                    folded_path,
+                    colliding_paths: paths_vec,
+                });
+            }
         }
     }
 
@@ -286,6 +321,7 @@ where
         scanned_paths: unique_paths.len(),
         violations,
         case_collisions,
+        unicode_collisions,
     }
 }
 

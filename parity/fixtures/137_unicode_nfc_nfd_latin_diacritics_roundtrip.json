@@ -1,0 +1,37 @@
+{
+  "kind": "unicode_nfc_nfd_latin_diacritics",
+  "pairs": [
+    [
+      "café.txt",
+      "café.txt"
+    ],
+    [
+      "Résumé.pdf",
+      "Résumé.pdf"
+    ],
+    [
+      "Ångström.csv",
+      "Ångström.csv"
+    ],
+    [
+      "Việt.docx",
+      "Việt.docx"
+    ],
+    [
+      "Việt.docx",
+      "Việt.docx"
+    ],
+    [
+      "český.md",
+      "český.md"
+    ],
+    [
+      "Αθήνα.txt",
+      "Αθήνα.txt"
+    ],
+    [
+      "йогурт.txt",
+      "йогурт.txt"
+    ]
+  ]
+}

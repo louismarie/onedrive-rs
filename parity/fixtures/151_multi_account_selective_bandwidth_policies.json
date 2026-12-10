@@ -1,0 +1,6 @@
+{
+  "kind": "multi_account_bandwidth_policies",
+  "payload_bytes": 65536,
+  "throttled_bps": 262144,
+  "min_throttled_ms": 150
+}

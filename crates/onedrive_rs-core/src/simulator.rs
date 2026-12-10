@@ -888,6 +888,23 @@ impl MockClient {
                     self.journal.commit_step(seq, vec![(path.clone(), entry)]);
                 }
             },
+            SyncAction::ResolveUnicodeCollision {
+                source_path,
+                preserved_copy_path,
+                ..
+            } => {
+                let content = self
+                    .entries
+                    .remove(source_path)
+                    .map(|e| e.content)
+                    .unwrap_or_default();
+                self.write_file(preserved_copy_path, content.clone());
+                let item = server.put_file(preserved_copy_path, content);
+                self.delta_cache.items_by_id.insert(item.id.clone(), item);
+                let entry = self.make_baseline_entry(preserved_copy_path);
+                self.journal
+                    .commit_step(seq, vec![(preserved_copy_path.clone(), entry)]);
+            }
             SyncAction::RejectInvalidPath { .. } => {
                 // Intentionally never uploads or deletes invalid local paths.
                 self.journal.commit_step(seq, Vec::new());

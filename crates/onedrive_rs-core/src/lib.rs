@@ -4,8 +4,10 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
 )]
 
+pub mod accounts;
 pub mod auth;
 pub mod cas;
+pub mod cdc;
 pub mod db;
 pub mod disk_sync;
 pub mod error;
@@ -21,9 +23,17 @@ pub mod security;
 pub mod simulator;
 pub mod sync_engine;
 pub mod transfer;
+pub mod unicode_norm;
 pub mod vault;
 pub mod vfs;
 pub mod watch;
+
+pub use accounts::{
+    collect_all_accounts_status, AccountConfig, AccountConflictPolicy, AccountStatusEntry,
+    AccountSyncOutcome, AccountType, AccountsConfig, MultiAccountOrchestrator,
+    MultiAccountStatusReport, SyncAllOptions, SyncAllReport, DEFAULT_MAX_CONCURRENT_ACCOUNTS,
+    MAX_CONCURRENT_ACCOUNTS_LIMIT,
+};
 
 pub use auth::{
     redact_secrets, redact_with_known, CredentialStore, OAuth2RefreshConfig, OAuth2Token,
@@ -32,6 +42,14 @@ pub use auth::{
 pub use cas::{
     CasBlobInfo, CasGcReport, CasKey, CasStats, CasVerifyReport, ContentAddressedStore,
     CAS_INDEX_DB_FILENAME,
+};
+pub use cdc::{
+    chunk_boundaries, detach_chunked_file, diff_manifests, find_next_cut_point,
+    load_chunked_manifest, reconstruct_bytes, reconstruct_to_file, store_chunked_bytes,
+    store_chunked_file, CdcChunkRange, CdcDeltaPlan, CdcFileManifest, CdcManifestChunk,
+    CdcStoreReport, FastCdcConfig, FastCdcStream, CDC_CHUNK_REF_PREFIX, CDC_MANIFEST_REF_PREFIX,
+    CDC_MANIFEST_VERSION, DEFAULT_CDC_AVG_SIZE, DEFAULT_CDC_MAX_SIZE, DEFAULT_CDC_MIN_SIZE,
+    DEFAULT_CDC_NORMALIZATION_LEVEL, MIN_ALLOWED_CDC_CHUNK_SIZE,
 };
 pub use db::{
     current_time_ns, AuditLogEntry, CasBlobRow, CasRefRow, ConflictRecord, DriveRecord,
@@ -70,10 +88,12 @@ pub use observability::{
     MetricsHttpServer, SyncStatusReport,
 };
 pub use policy::{
-    glob_match, normalize_rel_path, validate_directory_tree, validate_path, validate_paths,
-    validate_segment, CaseCollision, IgnorePattern, IgnoreRules, PathViolation, PathViolationKind,
-    SyncList, SyncListRule, ValidationReport, FORBIDDEN_CHARS, ONEDRIVE_MAX_PATH_UTF16,
-    ONEDRIVE_MAX_SEGMENT_UTF16, RESERVED_EXACT_NAMES, RESERVED_WINDOWS_NAMES, SYNC_LIST_FILENAME,
+    canonical_combining_class, glob_match, normalize_rel_path, to_nfc, to_nfd,
+    unicode_canonical_eq, unicode_case_insensitive_eq, validate_directory_tree, validate_path,
+    validate_paths, validate_segment, CaseCollision, IgnorePattern, IgnoreRules, PathViolation,
+    PathViolationKind, SyncList, SyncListRule, UnicodeNormalizationCollision, ValidationReport,
+    FORBIDDEN_CHARS, ONEDRIVE_MAX_PATH_UTF16, ONEDRIVE_MAX_SEGMENT_UTF16, RESERVED_EXACT_NAMES,
+    RESERVED_WINDOWS_NAMES, SYNC_LIST_FILENAME,
 };
 pub use quickxorhash::{
     base64_encode, hex_encode, quickxorhash_base64, quickxorhash_bytes, quickxorhash_file,
@@ -94,14 +114,15 @@ pub use security::{
 };
 pub use simulator::{MockClient, MockGraphServer, MockLocalEntry, SyncRunOutcome};
 pub use sync_engine::{
-    make_conflict_copy_path, plan_sync, plan_three_way_sync, ConflictSide, EntryKind, SyncAction,
-    SyncConfig, SyncEntry, SyncPlan, SyncState, TreeSnapshot,
+    make_conflict_copy_path, make_unicode_collision_copy_path, plan_sync, plan_three_way_sync,
+    ConflictSide, EntryKind, SyncAction, SyncConfig, SyncEntry, SyncPlan, SyncState, TreeSnapshot,
 };
 pub use transfer::{
     BandwidthSchedule, BandwidthWindow, EffectiveBandwidthLimit, RateLimiter, RateLimiterStats,
     TokenBucket, TransferPool, Weekday, DEFAULT_MAX_CONCURRENT_TRANSFERS,
     MAX_CONCURRENT_TRANSFERS_LIMIT, MINUTES_PER_DAY,
 };
+pub use unicode_norm::{canonical_unicode_key, is_nfc, to_nfc_cow, to_nfd_cow};
 pub use vault::{
     aes256_gcm_decrypt, aes256_gcm_encrypt, base32_decode, base32_encode_lower, hkdf_sha256_32,
     hmac_sha256, pbkdf2_hmac_sha256_32, sha256, Sha256, VaultKey, VaultKeyRing, AES_GCM_NONCE_LEN,

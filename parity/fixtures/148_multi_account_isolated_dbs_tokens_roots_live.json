@@ -1,0 +1,7 @@
+{
+  "kind": "multi_account_isolated_live",
+  "personal_file": "photos/trip.txt",
+  "business_file": "reports/q4.txt",
+  "sharepoint_file": "specs/arch.txt",
+  "max_concurrent": 3
+}

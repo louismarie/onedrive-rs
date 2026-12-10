@@ -1,0 +1,7 @@
+{
+  "kind": "unicode_macos_windows_zero_pingpong",
+  "nfc_path": "Docs/café.txt",
+  "nfd_path": "Docs/café.txt",
+  "hash": "qxh-same-v1",
+  "cycles": 10
+}

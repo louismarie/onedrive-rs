@@ -347,3 +347,86 @@ fn cli_exposes_mass_delete_trash_versions_scrub_and_bandwidth_schedule() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_exposes_sync_all_status_all_cdc_and_unicode_validation() {
+    let sa_help = Command::new(bin())
+        .args(["sync-all", "--help"])
+        .output()
+        .expect("sync-all help");
+    assert!(sa_help.status.success());
+    let sa_txt = String::from_utf8(sa_help.stdout).expect("utf8");
+    for flag in [
+        "--config",
+        "--account",
+        "--max-concurrent-accounts",
+        "--dry-run",
+        "--allow-mass-delete",
+        "--json",
+    ] {
+        assert!(sa_txt.contains(flag), "missing sync-all flag {flag}");
+    }
+
+    let st_help = Command::new(bin())
+        .args(["status", "--help"])
+        .output()
+        .expect("status help");
+    assert!(st_help.status.success());
+    let st_txt = String::from_utf8(st_help.stdout).expect("utf8");
+    assert!(st_txt.contains("--all"));
+    assert!(st_txt.contains("--config"));
+
+    // Test cdc-store + cdc-reconstruct end-to-end via CLI binary.
+    let dir = temp_dir("pass8-cli");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let src = dir.join("sample.bin");
+    let out = dir.join("restored.bin");
+    let cas_dir = dir.join("cas");
+    let data: Vec<u8> = (0usize..(128 * 1024))
+        .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+        .collect();
+    fs::write(&src, &data).expect("write src");
+
+    let store = Command::new(bin())
+        .arg("cdc-store")
+        .arg(&src)
+        .args(["--logical-path", "archive/sample.bin", "--cas-dir"])
+        .arg(&cas_dir)
+        .arg("--json")
+        .output()
+        .expect("cdc-store");
+    assert!(store.status.success());
+
+    let rec = Command::new(bin())
+        .args(["cdc-reconstruct", "archive/sample.bin", "--output"])
+        .arg(&out)
+        .arg("--cas-dir")
+        .arg(&cas_dir)
+        .arg("--json")
+        .output()
+        .expect("cdc-reconstruct");
+    assert!(rec.status.success());
+    assert_eq!(fs::read(&out).expect("read restored"), data);
+
+    // Test validate-tree detecting NFC vs NFD Unicode normalization collision.
+    let uni_dir = dir.join("unicode");
+    fs::create_dir_all(&uni_dir).expect("mkdir unicode");
+    fs::write(uni_dir.join("caf\u{00e9}.txt"), b"nfc").expect("write nfc");
+    fs::write(uni_dir.join("cafe\u{0301}.txt"), b"nfd").expect("write nfd");
+    let val = Command::new(bin())
+        .arg("validate-tree")
+        .arg(&uni_dir)
+        .arg("--json")
+        .output()
+        .expect("validate-tree");
+    assert!(!val.status.success());
+    let val_json: serde_json::Value = serde_json::from_slice(&val.stdout).expect("val json");
+    assert_eq!(
+        val_json["unicode_collisions"]
+            .as_array()
+            .map(std::vec::Vec::len),
+        Some(1)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

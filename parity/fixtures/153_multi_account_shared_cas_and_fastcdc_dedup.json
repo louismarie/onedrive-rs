@@ -1,0 +1,5 @@
+{
+  "kind": "multi_account_shared_cas_dedup",
+  "shared_payload_bytes": 524288,
+  "seed": 153011
+}

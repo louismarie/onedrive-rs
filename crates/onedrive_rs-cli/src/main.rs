@@ -2,12 +2,15 @@
 
 use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
-    collect_status_report, load_ignore_rules, quickxorhash_file, redact_secrets,
-    render_prometheus_metrics, run_doctor, run_watch_loop, sync_local_with_mock_remote,
-    validate_directory_tree, BandwidthSchedule, ConflictResolutionStrategy, ContentAddressedStore,
-    CredentialStore, DiskSyncClient, DiskSyncConfig, DriveTarget, HttpGraphClient, HttpGraphConfig,
-    IgnoreRules, MassDeletePolicy, MetricsHttpServer, ScrubOptions, SyncAction, SyncConfig, SyncDb,
-    SyncList, SyncRunOptions, VaultKey, VaultKeyRing, WatchConfig, WatchShutdownToken,
+    collect_all_accounts_status, collect_status_report, load_chunked_manifest, load_ignore_rules,
+    quickxorhash_file, reconstruct_to_file, redact_secrets, render_prometheus_metrics, run_doctor,
+    run_watch_loop, store_chunked_file, sync_local_with_mock_remote, validate_directory_tree,
+    AccountsConfig, BandwidthSchedule, ConflictResolutionStrategy, ContentAddressedStore,
+    CredentialStore, DiskSyncClient, DiskSyncConfig, DriveTarget, FastCdcConfig, HttpGraphClient,
+    HttpGraphConfig, IgnoreRules, MassDeletePolicy, MetricsHttpServer, MultiAccountOrchestrator,
+    ScrubOptions, SyncAction, SyncAllOptions, SyncConfig, SyncDb, SyncList, SyncRunOptions,
+    VaultKey, VaultKeyRing, WatchConfig, WatchShutdownToken, DEFAULT_CDC_AVG_SIZE,
+    DEFAULT_CDC_MAX_SIZE, DEFAULT_CDC_MIN_SIZE, DEFAULT_CDC_NORMALIZATION_LEVEL, DEFAULT_DRIVE_ID,
     DEFAULT_GRAPH_BASE_URL, DEFAULT_MASS_DELETE_MIN_FILES, DEFAULT_MAX_CONCURRENT_TRANSFERS,
     STATE_DB_FILENAME,
 };
@@ -457,17 +460,116 @@ enum Command {
         json: bool,
     },
 
-    /// Show per-drive sync status, hydrated vs CloudOnly bytes, pending queues, conflicts, and last delta timestamp
+    /// Show per-drive sync status (or unified multi-account status with `--all --config accounts.toml`)
     Status {
-        /// Local sync root directory
+        /// Local sync root directory (required unless `--all` is passed)
         #[arg(long)]
-        local: PathBuf,
+        local: Option<PathBuf>,
 
         /// Optional custom path for the persistent SQLite WAL sync database
         #[arg(long)]
         db: Option<PathBuf>,
 
+        /// Report unified status across all isolated accounts in `--config <accounts.toml>`
+        #[arg(long)]
+        all: bool,
+
+        /// Path to multi-account TOML configuration file (`accounts.toml`, used with `--all`)
+        #[arg(long)]
+        config: Option<PathBuf>,
+
         /// Output structured JSON status report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Concurrently sync multiple isolated Personal + Business/SharePoint accounts from `accounts.toml`
+    SyncAll {
+        /// Path to multi-account TOML configuration file (`accounts.toml`)
+        #[arg(long)]
+        config: PathBuf,
+
+        /// Optional account name filter (repeatable: `--account personal --account work`)
+        #[arg(long = "account")]
+        accounts: Vec<String>,
+
+        /// Optional override for maximum concurrent accounts synced in parallel
+        #[arg(long)]
+        max_concurrent_accounts: Option<usize>,
+
+        /// Compute and display sync plans for every account without mutating disk or remote
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Explicitly override any tripped mass-delete circuit breakers across accounts
+        #[arg(long)]
+        allow_mass_delete: bool,
+
+        /// Output structured JSON multi-account sync report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Chunk and deduplicate a file into the local Content-Addressed Store using FastCDC rolling-hash CDC
+    CdcStore {
+        /// Source file on disk to chunk and deduplicate
+        file: PathBuf,
+
+        /// Logical path key recorded inside the CAS manifest index
+        #[arg(long)]
+        logical_path: Option<String>,
+
+        /// Path to the CAS store root directory
+        #[arg(long)]
+        cas_dir: PathBuf,
+
+        /// Optional shared SQLite WAL database path (defaults to `<cas_dir>/.cas-index.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Drive namespace identifier inside the CAS index
+        #[arg(long, default_value = DEFAULT_DRIVE_ID)]
+        drive_id: String,
+
+        /// Minimum FastCDC chunk size in bytes
+        #[arg(long, default_value_t = DEFAULT_CDC_MIN_SIZE)]
+        min_size: usize,
+
+        /// Target average FastCDC chunk size in bytes
+        #[arg(long, default_value_t = DEFAULT_CDC_AVG_SIZE)]
+        avg_size: usize,
+
+        /// Maximum FastCDC chunk size in bytes
+        #[arg(long, default_value_t = DEFAULT_CDC_MAX_SIZE)]
+        max_size: usize,
+
+        /// Output structured JSON deduplication report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Losslessly reconstruct a FastCDC-deduplicated file from the CAS store with QuickXorHash + SHA-256 verification
+    CdcReconstruct {
+        /// Logical path key stored in the CAS manifest index
+        logical_path: String,
+
+        /// Output destination path on disk
+        #[arg(long)]
+        output: PathBuf,
+
+        /// Path to the CAS store root directory
+        #[arg(long)]
+        cas_dir: PathBuf,
+
+        /// Optional shared SQLite WAL database path (defaults to `<cas_dir>/.cas-index.db`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Drive namespace identifier inside the CAS index
+        #[arg(long, default_value = DEFAULT_DRIVE_ID)]
+        drive_id: String,
+
+        /// Output structured JSON reconstruction summary
         #[arg(long)]
         json: bool,
     },
@@ -1437,8 +1539,53 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Some(Command::Status { local, db, json }) => {
-            let db_path = resolve_db_path(&local, db);
+        Some(Command::Status {
+            local,
+            db,
+            all,
+            config,
+            json,
+        }) => {
+            if all {
+                let cfg_path = config.ok_or("--all requires --config <accounts.toml>")?;
+                let accounts_cfg = AccountsConfig::from_file(&cfg_path)?;
+                let report = collect_all_accounts_status(&accounts_cfg)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "onedrive-rs v{} | accounts={} (enabled={}, healthy={}, unhealthy={}) | files={} | conflicts={} | all_healthy={}",
+                        report.version,
+                        report.total_accounts,
+                        report.enabled_accounts,
+                        report.healthy_accounts,
+                        report.unhealthy_accounts,
+                        report.total_tracked_files,
+                        report.total_active_conflicts,
+                        report.all_healthy
+                    );
+                    for a in &report.accounts {
+                        println!(
+                            "  account='{}' type={} enabled={} healthy={} db_exists={} policy={} creds_0600={:?}",
+                            a.name,
+                            a.account_type.as_str(),
+                            a.enabled,
+                            a.healthy,
+                            a.db_exists,
+                            a.conflict_policy.as_str(),
+                            a.credentials_0600_ok
+                        );
+                    }
+                }
+                if report.all_healthy {
+                    return Ok(ExitCode::SUCCESS);
+                } else {
+                    return Ok(ExitCode::from(1));
+                }
+            }
+
+            let local_dir = local.ok_or("--local <dir> is required unless --all is specified")?;
+            let db_path = resolve_db_path(&local_dir, db);
             let sync_db = SyncDb::open(&db_path)?;
             let report = collect_status_report(&sync_db)?;
             if json {
@@ -1470,6 +1617,158 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         d.total_sync_cycles
                     );
                 }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::SyncAll {
+            config,
+            accounts,
+            max_concurrent_accounts,
+            dry_run,
+            allow_mass_delete,
+            json,
+        }) => {
+            let orchestrator = MultiAccountOrchestrator::from_file(&config)?;
+            let filter = if accounts.is_empty() {
+                None
+            } else {
+                Some(accounts.into_iter().collect())
+            };
+            let report = orchestrator.sync_all(SyncAllOptions {
+                dry_run,
+                allow_mass_delete,
+                account_filter: filter,
+                max_concurrent_override: max_concurrent_accounts,
+                strict_credential_permissions: true,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "[SYNC-ALL] accounts={} attempted={} succeeded={} failed={} skipped={} concurrency={} elapsed={}ms",
+                    report.total_accounts,
+                    report.attempted_accounts,
+                    report.succeeded_accounts,
+                    report.failed_accounts,
+                    report.skipped_accounts,
+                    report.max_concurrent_accounts,
+                    report.total_elapsed_ms
+                );
+                for o in &report.outcomes {
+                    if o.skipped_disabled {
+                        println!("  [SKIP] {} (disabled)", o.name);
+                    } else if o.ok {
+                        let applied = o.report.as_ref().map_or(0, |r| r.applied_actions);
+                        println!(
+                            "  [OK] {} ({}) applied={} auto_resolved={} elapsed={}ms",
+                            o.name,
+                            o.account_type.as_str(),
+                            applied,
+                            o.auto_resolved_conflicts,
+                            o.elapsed_ms
+                        );
+                    } else {
+                        println!(
+                            "  [FAIL] {} ({}): {}",
+                            o.name,
+                            o.account_type.as_str(),
+                            o.error.as_deref().unwrap_or("unknown error")
+                        );
+                    }
+                }
+            }
+            if report.all_succeeded {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
+        Some(Command::CdcStore {
+            file,
+            logical_path,
+            cas_dir,
+            db,
+            drive_id,
+            min_size,
+            avg_size,
+            max_size,
+            json,
+        }) => {
+            let store = match db {
+                Some(db_path) => ContentAddressedStore::open(&cas_dir, &db_path)?,
+                None => ContentAddressedStore::open_standalone(&cas_dir)?,
+            };
+            let cfg = FastCdcConfig::new(
+                min_size,
+                avg_size,
+                max_size,
+                DEFAULT_CDC_NORMALIZATION_LEVEL,
+            )?;
+            let lpath = logical_path.unwrap_or_else(|| {
+                file.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| file.display().to_string())
+            });
+            let report = store_chunked_file(&store, &drive_id, &lpath, &file, &cfg)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "[CDC-STORE] path='{}' size={} chunks={} dedup_chunks={} ({:.1}%) dedup_bytes={} ({:.1}%) qxh={}",
+                    lpath,
+                    report.manifest.total_size,
+                    report.total_chunks,
+                    report.deduplicated_chunks,
+                    report.chunk_reuse_pct,
+                    report.deduplicated_bytes,
+                    report.byte_reuse_pct,
+                    report.manifest.file_quickxorhash
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::CdcReconstruct {
+            logical_path,
+            output,
+            cas_dir,
+            db,
+            drive_id,
+            json,
+        }) => {
+            let store = match db {
+                Some(db_path) => ContentAddressedStore::open(&cas_dir, &db_path)?,
+                None => ContentAddressedStore::open_standalone(&cas_dir)?,
+            };
+            let manifest = load_chunked_manifest(&store, &drive_id, &logical_path)?
+                .ok_or_else(|| format!("no FastCDC manifest found for '{logical_path}'"))?;
+            let bytes_written = reconstruct_to_file(&store, &manifest, &output)?;
+            if json {
+                #[derive(Serialize)]
+                struct ReconstructOut {
+                    logical_path: String,
+                    output: String,
+                    bytes_written: u64,
+                    chunks: usize,
+                    quickxorhash: String,
+                    sha256_hex: String,
+                }
+                let out = ReconstructOut {
+                    logical_path,
+                    output: output.display().to_string(),
+                    bytes_written,
+                    chunks: manifest.chunks.len(),
+                    quickxorhash: manifest.file_quickxorhash,
+                    sha256_hex: manifest.file_sha256_hex,
+                };
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "[CDC-RECONSTRUCT] '{}' -> '{}' ({bytes_written} bytes, {} chunks, qxh={})",
+                    logical_path,
+                    output.display(),
+                    manifest.chunks.len(),
+                    manifest.file_quickxorhash
+                );
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1941,6 +2240,11 @@ fn format_action(action: &SyncAction) -> String {
             surviving_side,
             ..
         } => format!("conflict-edit-delete {path} (preserved {surviving_side:?} edit)"),
+        SyncAction::ResolveUnicodeCollision {
+            source_path,
+            preserved_copy_path,
+            ..
+        } => format!("preserve-unicode-collision {source_path} -> {preserved_copy_path}"),
         SyncAction::RejectInvalidPath { path, reason } => {
             format!("reject-invalid-path {path}: {reason}")
         }
