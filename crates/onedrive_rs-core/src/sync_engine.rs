@@ -1,6 +1,7 @@
 use crate::policy::{validate_paths, IgnoreRules, SyncList, ValidationReport};
-use crate::unicode_norm::{canonical_unicode_key, is_nfc, to_nfc_cow};
+use crate::unicode_norm::{canonical_unicode_key_cow, is_nfc, to_nfc_cow};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Minimal v0.1 map-based sync state (retained for backwards compatibility).
@@ -286,10 +287,19 @@ fn make_suffixed_copy_path(
     label: &str,
     existing_paths: &BTreeSet<String>,
 ) -> String {
-    let existing_keys: BTreeSet<String> = existing_paths
+    let existing_keys: BTreeSet<Cow<'_, str>> = existing_paths
         .iter()
-        .map(|p| canonical_unicode_key(p))
+        .map(|p| canonical_unicode_key_cow(p))
         .collect();
+    make_suffixed_copy_path_with_keys(original_path, host_name, label, &existing_keys)
+}
+
+fn make_suffixed_copy_path_with_keys<'a>(
+    original_path: &str,
+    host_name: &str,
+    label: &str,
+    existing_keys: &BTreeSet<Cow<'a, str>>,
+) -> String {
     let safe_host: String = host_name
         .chars()
         .map(|c| {
@@ -325,7 +335,7 @@ fn make_suffixed_copy_path(
             Some(p) => format!("{p}/{candidate_name}"),
             None => candidate_name,
         };
-        if !existing_keys.contains(&canonical_unicode_key(&candidate_path)) {
+        if !existing_keys.contains(canonical_unicode_key_cow(&candidate_path).as_ref()) {
             return candidate_path;
         }
         suffix_idx = suffix_idx.saturating_add(1);
@@ -366,32 +376,32 @@ pub fn plan_three_way_sync(
 ) -> SyncPlan {
     let mut ignored_set = BTreeSet::new();
 
-    // Step 1: Ignore & selective-sync (`sync_list`) filtering
-    let mut local_filtered = TreeSnapshot::new();
+    // Step 1: Ignore & selective-sync (`sync_list`) filtering (zero-clone borrowed views)
+    let mut local_filtered: BTreeMap<&str, &SyncEntry> = BTreeMap::new();
     for (p, e) in local {
         let is_dir = e.kind == EntryKind::Folder;
         if config.ignore_rules.is_ignored(p, is_dir) || !config.sync_list.is_included(p, is_dir) {
             ignored_set.insert(p.clone());
         } else {
-            local_filtered.insert(p.clone(), e.clone());
+            local_filtered.insert(p.as_str(), e);
         }
     }
 
-    let mut remote_filtered = TreeSnapshot::new();
+    let mut remote_filtered: BTreeMap<&str, &SyncEntry> = BTreeMap::new();
     for (p, e) in remote {
         let is_dir = e.kind == EntryKind::Folder;
         if config.ignore_rules.is_ignored(p, is_dir) || !config.sync_list.is_included(p, is_dir) {
             ignored_set.insert(p.clone());
         } else {
-            remote_filtered.insert(p.clone(), e.clone());
+            remote_filtered.insert(p.as_str(), e);
         }
     }
 
-    let mut base_filtered = TreeSnapshot::new();
+    let mut base_filtered: BTreeMap<&str, &SyncEntry> = BTreeMap::new();
     for (p, e) in baseline {
         let is_dir = e.kind == EntryKind::Folder;
         if !config.ignore_rules.is_ignored(p, is_dir) && config.sync_list.is_included(p, is_dir) {
-            base_filtered.insert(p.clone(), e.clone());
+            base_filtered.insert(p.as_str(), e);
         }
     }
 
@@ -400,20 +410,17 @@ pub fn plan_three_way_sync(
     let mut transfers_conflicts = Vec::new();
     let mut deletes = Vec::new();
 
-    // Track all known paths for conflict copy deduplication.
-    let mut known_paths: BTreeSet<String> = BTreeSet::new();
-    known_paths.extend(base_filtered.keys().cloned());
-    known_paths.extend(local_filtered.keys().cloned());
-    known_paths.extend(remote_filtered.keys().cloned());
+    // Lazily populate canonical keys for O(log N) conflict-copy deduplication instead of
+    // rebuilding the full key set on every conflict (avoids O(conflicts * N log N) blowup).
+    let mut known_keys: Option<BTreeSet<Cow<'_, str>>> = None;
 
     // Step 2: Validate local paths against OneDrive filename/path policy, sibling case collisions,
     // and cross-platform Unicode NFC/NFD collisions (preserving colliding NFC/NFD files safely!).
     let mut reject_actions = Vec::new();
-    let mut invalid_local = BTreeSet::new();
+    let mut invalid_local: BTreeSet<String> = BTreeSet::new();
     let mut unicode_preserved_sources: BTreeSet<String> = BTreeSet::new();
     let validation = if config.validate_paths {
-        let local_keys: Vec<&str> = local_filtered.keys().map(String::as_str).collect();
-        let report = validate_paths(local_keys);
+        let report = validate_paths(local_filtered.keys().copied());
 
         let mut reasons_by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for v in &report.violations {
@@ -425,14 +432,18 @@ pub fn plan_three_way_sync(
         }
         for c in &report.case_collisions {
             for colliding in &c.colliding_paths {
+                let colliding_slash = format!("{colliding}/");
                 // Reject any local path equal to or nested under a colliding prefix.
-                for lp in local_filtered.keys() {
-                    if lp == colliding || lp.starts_with(&format!("{colliding}/")) {
-                        invalid_local.insert(lp.clone());
-                        reasons_by_path.entry(lp.clone()).or_default().push(format!(
-                            "case-insensitive collision with {:?}",
-                            c.colliding_paths
-                        ));
+                for &lp in local_filtered.keys() {
+                    if lp == colliding.as_str() || lp.starts_with(&colliding_slash) {
+                        invalid_local.insert(lp.to_string());
+                        reasons_by_path
+                            .entry(lp.to_string())
+                            .or_default()
+                            .push(format!(
+                                "case-insensitive collision with {:?}",
+                                c.colliding_paths
+                            ));
                     }
                 }
             }
@@ -453,8 +464,8 @@ pub fn plan_three_way_sync(
                     .colliding_paths
                     .iter()
                     .min_by_key(|p| {
-                        let in_synced =
-                            !(base_filtered.contains_key(*p) || remote_filtered.contains_key(*p));
+                        let in_synced = !(base_filtered.contains_key(p.as_str())
+                            || remote_filtered.contains_key(p.as_str()));
                         let non_nfc = !is_nfc(p);
                         (in_synced, non_nfc, (*p).as_str())
                     })
@@ -470,11 +481,11 @@ pub fn plan_three_way_sync(
                         continue;
                     }
                     let colliding_slash = format!("{colliding}/");
-                    for (lp, entry) in &local_filtered {
+                    for (&lp, &entry) in &local_filtered {
                         if invalid_local.contains(lp) || unicode_preserved_sources.contains(lp) {
                             continue;
                         }
-                        let canonical_target = if lp == colliding {
+                        let canonical_target = if lp == colliding.as_str() {
                             Some(winner_nfc.clone())
                         } else {
                             lp.strip_prefix(&colliding_slash)
@@ -482,16 +493,37 @@ pub fn plan_three_way_sync(
                         };
 
                         if let Some(canon_target) = canonical_target {
-                            unicode_preserved_sources.insert(lp.clone());
+                            unicode_preserved_sources.insert(lp.to_string());
                             if entry.kind == EntryKind::File {
-                                let preserved_copy = make_unicode_collision_copy_path(
-                                    &canon_target,
+                                let keys = known_keys.get_or_insert_with(|| {
+                                    let mut set = BTreeSet::new();
+                                    set.extend(
+                                        base_filtered.keys().map(|&p| canonical_unicode_key_cow(p)),
+                                    );
+                                    set.extend(
+                                        local_filtered
+                                            .keys()
+                                            .map(|&p| canonical_unicode_key_cow(p)),
+                                    );
+                                    set.extend(
+                                        remote_filtered
+                                            .keys()
+                                            .map(|&p| canonical_unicode_key_cow(p)),
+                                    );
+                                    set
+                                });
+                                let nfc_base = to_nfc_cow(&canon_target);
+                                let preserved_copy = make_suffixed_copy_path_with_keys(
+                                    &nfc_base,
                                     &config.host_name,
-                                    &known_paths,
+                                    "unicode-conflict",
+                                    keys,
                                 );
-                                known_paths.insert(preserved_copy.clone());
+                                keys.insert(Cow::Owned(
+                                    canonical_unicode_key_cow(&preserved_copy).into_owned(),
+                                ));
                                 transfers_conflicts.push(SyncAction::ResolveUnicodeCollision {
-                                    source_path: lp.clone(),
+                                    source_path: lp.to_string(),
                                     canonical_path: canon_target,
                                     preserved_copy_path: preserved_copy,
                                     hash: entry.hash.clone().unwrap_or_default(),
@@ -517,15 +549,46 @@ pub fn plan_three_way_sync(
         ValidationReport::default()
     };
 
-    let mut local_active = TreeSnapshot::new();
-    for (p, e) in local_filtered {
-        if !invalid_local.contains(&p) && !unicode_preserved_sources.contains(&p) {
-            local_active.insert(p, e);
-        }
-    }
+    let local_active: BTreeMap<&str, &SyncEntry> = if invalid_local.is_empty()
+        && unicode_preserved_sources.is_empty()
+    {
+        local_filtered
+    } else {
+        local_filtered
+            .into_iter()
+            .filter(|(p, _)| !invalid_local.contains(*p) && !unicode_preserved_sources.contains(*p))
+            .collect()
+    };
+
+    let mut alloc_conflict_copy = |orig: &str| -> String {
+        let keys = known_keys.get_or_insert_with(|| {
+            let mut set = BTreeSet::new();
+            set.extend(base_filtered.keys().map(|&p| canonical_unicode_key_cow(p)));
+            set.extend(local_active.keys().map(|&p| canonical_unicode_key_cow(p)));
+            set.extend(
+                invalid_local
+                    .iter()
+                    .map(|p| Cow::Owned(canonical_unicode_key_cow(p).into_owned())),
+            );
+            set.extend(
+                unicode_preserved_sources
+                    .iter()
+                    .map(|p| Cow::Owned(canonical_unicode_key_cow(p).into_owned())),
+            );
+            set.extend(
+                remote_filtered
+                    .keys()
+                    .map(|&p| canonical_unicode_key_cow(p)),
+            );
+            set
+        });
+        let copy = make_suffixed_copy_path_with_keys(orig, &config.host_name, "conflict", keys);
+        keys.insert(Cow::Owned(canonical_unicode_key_cow(&copy).into_owned()));
+        copy
+    };
 
     // Paths already consumed by Unicode canonical reconciliation, rename/move, or case collision rules.
-    let mut consumed_paths: BTreeSet<String> = BTreeSet::new();
+    let mut consumed_paths: BTreeSet<&str> = BTreeSet::new();
 
     // Step 2.5: Cross-side canonical Unicode NFC/NFD reconciliation.
     // Prevents infinite macOS (NFD `e\u{0301}`) <-> Windows/Linux/OneDrive (NFC `\u{00e9}`)
@@ -535,23 +598,17 @@ pub fn plan_three_way_sync(
         || remote_filtered.keys().any(|p| !p.is_ascii());
 
     if has_non_ascii {
-        let mut base_by_nfc: BTreeMap<String, String> = BTreeMap::new();
-        for p in base_filtered.keys() {
-            base_by_nfc
-                .entry(to_nfc_cow(p).into_owned())
-                .or_insert_with(|| p.clone());
+        let mut base_by_nfc: BTreeMap<String, &str> = BTreeMap::new();
+        for &p in base_filtered.keys() {
+            base_by_nfc.entry(to_nfc_cow(p).into_owned()).or_insert(p);
         }
-        let mut local_by_nfc: BTreeMap<String, String> = BTreeMap::new();
-        for p in local_active.keys() {
-            local_by_nfc
-                .entry(to_nfc_cow(p).into_owned())
-                .or_insert_with(|| p.clone());
+        let mut local_by_nfc: BTreeMap<String, &str> = BTreeMap::new();
+        for &p in local_active.keys() {
+            local_by_nfc.entry(to_nfc_cow(p).into_owned()).or_insert(p);
         }
-        let mut remote_by_nfc: BTreeMap<String, String> = BTreeMap::new();
-        for p in remote_filtered.keys() {
-            remote_by_nfc
-                .entry(to_nfc_cow(p).into_owned())
-                .or_insert_with(|| p.clone());
+        let mut remote_by_nfc: BTreeMap<String, &str> = BTreeMap::new();
+        for &p in remote_filtered.keys() {
+            remote_by_nfc.entry(to_nfc_cow(p).into_owned()).or_insert(p);
         }
 
         let mut all_nfc: BTreeSet<String> = BTreeSet::new();
@@ -560,19 +617,19 @@ pub fn plan_three_way_sync(
         all_nfc.extend(remote_by_nfc.keys().cloned());
 
         for nfc_path in all_nfc {
-            let b_raw = base_by_nfc.get(&nfc_path);
-            let l_raw = local_by_nfc.get(&nfc_path);
-            let r_raw = remote_by_nfc.get(&nfc_path);
+            let b_raw = base_by_nfc.get(&nfc_path).copied();
+            let l_raw = local_by_nfc.get(&nfc_path).copied();
+            let r_raw = remote_by_nfc.get(&nfc_path).copied();
 
             let mut distinct_raw: BTreeSet<&str> = BTreeSet::new();
             if let Some(p) = b_raw {
-                distinct_raw.insert(p.as_str());
+                distinct_raw.insert(p);
             }
             if let Some(p) = l_raw {
-                distinct_raw.insert(p.as_str());
+                distinct_raw.insert(p);
             }
             if let Some(p) = r_raw {
-                distinct_raw.insert(p.as_str());
+                distinct_raw.insert(p);
             }
 
             // Only handle paths where two or more sides disagree on NFC vs NFD byte encoding.
@@ -581,18 +638,18 @@ pub fn plan_three_way_sync(
             }
 
             if let Some(p) = b_raw {
-                consumed_paths.insert(p.clone());
+                consumed_paths.insert(p);
             }
             if let Some(p) = l_raw {
-                consumed_paths.insert(p.clone());
+                consumed_paths.insert(p);
             }
             if let Some(p) = r_raw {
-                consumed_paths.insert(p.clone());
+                consumed_paths.insert(p);
             }
 
-            let b_entry = b_raw.and_then(|p| base_filtered.get(p));
-            let l_entry = l_raw.and_then(|p| local_active.get(p));
-            let r_entry = r_raw.and_then(|p| remote_filtered.get(p));
+            let b_entry = b_raw.and_then(|p| base_filtered.get(p).copied());
+            let l_entry = l_raw.and_then(|p| local_active.get(p).copied());
+            let r_entry = r_raw.and_then(|p| remote_filtered.get(p).copied());
 
             match (b_entry, l_entry, r_entry) {
                 (Some(be), Some(le), Some(re)) => {
@@ -616,14 +673,12 @@ pub fn plan_three_way_sync(
                             });
                         }
                     } else {
-                        let conflict_copy =
-                            make_conflict_copy_path(&nfc_path, &config.host_name, &known_paths);
-                        known_paths.insert(conflict_copy.clone());
+                        let conflict_copy = alloc_conflict_copy(&nfc_path);
                         transfers_conflicts.push(SyncAction::ResolveEditEditConflict {
                             path: nfc_path.clone(),
                             local_source_path: l_raw
-                                .filter(|lp| lp.as_str() != nfc_path.as_str())
-                                .cloned(),
+                                .filter(|&lp| lp != nfc_path.as_str())
+                                .map(str::to_string),
                             conflict_copy_path: conflict_copy,
                             local_hash: le.hash.clone().unwrap_or_default(),
                             remote_hash: re.hash.clone().unwrap_or_default(),
@@ -634,14 +689,12 @@ pub fn plan_three_way_sync(
                     if entries_same_content(le, re) {
                         // Created independently on macOS (NFD) and Windows (NFC) with identical bytes.
                     } else {
-                        let conflict_copy =
-                            make_conflict_copy_path(&nfc_path, &config.host_name, &known_paths);
-                        known_paths.insert(conflict_copy.clone());
+                        let conflict_copy = alloc_conflict_copy(&nfc_path);
                         transfers_conflicts.push(SyncAction::ResolveEditEditConflict {
                             path: nfc_path.clone(),
                             local_source_path: l_raw
-                                .filter(|lp| lp.as_str() != nfc_path.as_str())
-                                .cloned(),
+                                .filter(|&lp| lp != nfc_path.as_str())
+                                .map(str::to_string),
                             conflict_copy_path: conflict_copy,
                             local_hash: le.hash.clone().unwrap_or_default(),
                             remote_hash: re.hash.clone().unwrap_or_default(),
@@ -651,7 +704,7 @@ pub fn plan_three_way_sync(
                 (Some(be), None, Some(re)) => {
                     if entries_same_content(re, be) {
                         deletes.push(SyncAction::DeleteRemote {
-                            path: r_raw.cloned().unwrap_or(nfc_path),
+                            path: r_raw.map_or(nfc_path, str::to_string),
                             kind: re.kind,
                             item_id: re.item_id.clone(),
                         });
@@ -666,7 +719,7 @@ pub fn plan_three_way_sync(
                 (Some(be), Some(le), None) => {
                     if entries_same_content(le, be) {
                         deletes.push(SyncAction::DeleteLocal {
-                            path: l_raw.cloned().unwrap_or(nfc_path),
+                            path: l_raw.map_or(nfc_path, str::to_string),
                             kind: le.kind,
                         });
                     } else {
@@ -684,39 +737,53 @@ pub fn plan_three_way_sync(
 
     // Step 3A: Detect LOCAL renames & moves (propagated to REMOTE).
     // Candidate disappeared baseline entries: absent locally, present & unchanged remotely.
-    let local_disappeared: Vec<String> = base_filtered
+    let local_disappeared: Vec<&str> = base_filtered
         .iter()
-        .filter(|(p, b)| {
-            !consumed_paths.contains(*p)
-                && !local_active.contains_key(*p)
+        .filter(|(&p, &b)| {
+            !consumed_paths.contains(p)
+                && !local_active.contains_key(p)
                 && remote_filtered
-                    .get(*p)
-                    .is_some_and(|r| entries_same_content(b, r))
+                    .get(p)
+                    .is_some_and(|&r| entries_same_content(b, r))
         })
-        .map(|(p, _)| p.clone())
+        .map(|(&p, _)| p)
         .collect();
 
     // Candidate newly added local entries: absent in baseline & absent remotely,
     // and not case-colliding with a DIFFERENT active remote path.
-    let local_disappeared_lower: BTreeSet<String> = local_disappeared
-        .iter()
-        .map(|p| canonical_unicode_key(p))
-        .collect();
-    let remote_lower_set: BTreeSet<String> = remote_filtered
-        .keys()
-        .map(|p| canonical_unicode_key(p))
-        .collect();
-    let local_added: Vec<String> = local_active
-        .keys()
-        .filter(|p| {
-            !consumed_paths.contains(*p)
-                && !base_filtered.contains_key(*p)
-                && !remote_filtered.contains_key(*p)
-                && (!remote_lower_set.contains(&canonical_unicode_key(p))
-                    || local_disappeared_lower.contains(&canonical_unicode_key(p)))
-        })
-        .cloned()
-        .collect();
+    let local_added: Vec<&str> = if local_disappeared.is_empty() {
+        Vec::new()
+    } else {
+        let local_added_raw: Vec<&str> = local_active
+            .keys()
+            .copied()
+            .filter(|&p| {
+                !consumed_paths.contains(p)
+                    && !base_filtered.contains_key(p)
+                    && !remote_filtered.contains_key(p)
+            })
+            .collect();
+        if local_added_raw.is_empty() {
+            Vec::new()
+        } else {
+            let local_disappeared_lower: BTreeSet<Cow<'_, str>> = local_disappeared
+                .iter()
+                .map(|&p| canonical_unicode_key_cow(p))
+                .collect();
+            let remote_lower_set: BTreeSet<Cow<'_, str>> = remote_filtered
+                .keys()
+                .map(|&p| canonical_unicode_key_cow(p))
+                .collect();
+            local_added_raw
+                .into_iter()
+                .filter(|&p| {
+                    let key = canonical_unicode_key_cow(p);
+                    !remote_lower_set.contains(key.as_ref())
+                        || local_disappeared_lower.contains(key.as_ref())
+                })
+                .collect()
+        }
+    };
 
     let local_pairs = match_renames_and_moves(
         &local_disappeared,
@@ -727,31 +794,31 @@ pub fn plan_three_way_sync(
     );
 
     for (from_path, to_path) in local_pairs {
-        consumed_paths.insert(from_path.clone());
-        consumed_paths.insert(to_path.clone());
+        consumed_paths.insert(from_path);
+        consumed_paths.insert(to_path);
 
-        if let (Some(b_entry), Some(l_entry)) =
-            (base_filtered.get(&from_path), local_active.get(&to_path))
+        if let (Some(&b_entry), Some(&l_entry)) =
+            (base_filtered.get(from_path), local_active.get(to_path))
         {
             let case_only = from_path.to_lowercase() == to_path.to_lowercase();
-            if parent_dir(&from_path) == parent_dir(&to_path) {
+            if parent_dir(from_path) == parent_dir(to_path) {
                 renames_moves.push(SyncAction::RenameRemote {
-                    from: from_path.clone(),
-                    to: to_path.clone(),
+                    from: from_path.to_string(),
+                    to: to_path.to_string(),
                     item_id: b_entry.item_id.clone(),
                     case_only,
                 });
             } else {
                 renames_moves.push(SyncAction::MoveRemote {
-                    from: from_path.clone(),
-                    to: to_path.clone(),
+                    from: from_path.to_string(),
+                    to: to_path.to_string(),
                     item_id: b_entry.item_id.clone(),
                 });
             }
             // If the file was BOTH renamed/moved and edited locally, also upload new content!
             if l_entry.kind == EntryKind::File && l_entry.hash != b_entry.hash {
                 transfers_conflicts.push(SyncAction::Upload {
-                    path: to_path,
+                    path: to_path.to_string(),
                     hash: l_entry.hash.clone().unwrap_or_default(),
                     size: l_entry.size,
                 });
@@ -760,37 +827,51 @@ pub fn plan_three_way_sync(
     }
 
     // Step 3B: Detect REMOTE renames & moves (propagated to LOCAL).
-    let remote_disappeared: Vec<String> = base_filtered
+    let remote_disappeared: Vec<&str> = base_filtered
         .iter()
-        .filter(|(p, b)| {
-            !consumed_paths.contains(*p)
-                && !remote_filtered.contains_key(*p)
+        .filter(|(&p, &b)| {
+            !consumed_paths.contains(p)
+                && !remote_filtered.contains_key(p)
                 && local_active
-                    .get(*p)
-                    .is_some_and(|l| entries_same_content(b, l))
+                    .get(p)
+                    .is_some_and(|&l| entries_same_content(b, l))
         })
-        .map(|(p, _)| p.clone())
+        .map(|(&p, _)| p)
         .collect();
 
-    let remote_disappeared_lower: BTreeSet<String> = remote_disappeared
-        .iter()
-        .map(|p| canonical_unicode_key(p))
-        .collect();
-    let local_lower_set: BTreeSet<String> = local_active
-        .keys()
-        .map(|p| canonical_unicode_key(p))
-        .collect();
-    let remote_added: Vec<String> = remote_filtered
-        .keys()
-        .filter(|p| {
-            !consumed_paths.contains(*p)
-                && !base_filtered.contains_key(*p)
-                && !local_active.contains_key(*p)
-                && (!local_lower_set.contains(&canonical_unicode_key(p))
-                    || remote_disappeared_lower.contains(&canonical_unicode_key(p)))
-        })
-        .cloned()
-        .collect();
+    let remote_added: Vec<&str> = if remote_disappeared.is_empty() {
+        Vec::new()
+    } else {
+        let remote_added_raw: Vec<&str> = remote_filtered
+            .keys()
+            .copied()
+            .filter(|&p| {
+                !consumed_paths.contains(p)
+                    && !base_filtered.contains_key(p)
+                    && !local_active.contains_key(p)
+            })
+            .collect();
+        if remote_added_raw.is_empty() {
+            Vec::new()
+        } else {
+            let remote_disappeared_lower: BTreeSet<Cow<'_, str>> = remote_disappeared
+                .iter()
+                .map(|&p| canonical_unicode_key_cow(p))
+                .collect();
+            let local_lower_set: BTreeSet<Cow<'_, str>> = local_active
+                .keys()
+                .map(|&p| canonical_unicode_key_cow(p))
+                .collect();
+            remote_added_raw
+                .into_iter()
+                .filter(|&p| {
+                    let key = canonical_unicode_key_cow(p);
+                    !local_lower_set.contains(key.as_ref())
+                        || remote_disappeared_lower.contains(key.as_ref())
+                })
+                .collect()
+        }
+    };
 
     let remote_pairs = match_renames_and_moves(
         &remote_disappeared,
@@ -801,29 +882,29 @@ pub fn plan_three_way_sync(
     );
 
     for (from_path, to_path) in remote_pairs {
-        consumed_paths.insert(from_path.clone());
-        consumed_paths.insert(to_path.clone());
+        consumed_paths.insert(from_path);
+        consumed_paths.insert(to_path);
 
-        if let (Some(b_entry), Some(r_entry)) =
-            (base_filtered.get(&from_path), remote_filtered.get(&to_path))
+        if let (Some(&b_entry), Some(&r_entry)) =
+            (base_filtered.get(from_path), remote_filtered.get(to_path))
         {
             let case_only = from_path.to_lowercase() == to_path.to_lowercase();
-            if parent_dir(&from_path) == parent_dir(&to_path) {
+            if parent_dir(from_path) == parent_dir(to_path) {
                 renames_moves.push(SyncAction::RenameLocal {
-                    from: from_path.clone(),
-                    to: to_path.clone(),
+                    from: from_path.to_string(),
+                    to: to_path.to_string(),
                     case_only,
                 });
             } else {
                 renames_moves.push(SyncAction::MoveLocal {
-                    from: from_path.clone(),
-                    to: to_path.clone(),
+                    from: from_path.to_string(),
+                    to: to_path.to_string(),
                 });
             }
             // If remotely renamed/moved AND modified, also download new content!
             if r_entry.kind == EntryKind::File && r_entry.hash != b_entry.hash {
                 transfers_conflicts.push(SyncAction::Download {
-                    path: to_path,
+                    path: to_path.to_string(),
                     item_id: r_entry.item_id.clone(),
                     hash: r_entry.hash.clone().unwrap_or_default(),
                     size: r_entry.size,
@@ -836,134 +917,139 @@ pub fn plan_three_way_sync(
     // unmatched local/remote pair sharing the same canonical NFC+case-folded path (e.g. concurrent
     // case-only rename + remote/local edit, or independent creation of `Notes.txt` vs `notes.txt`,
     // or `Café.txt` NFC vs `cafe\u{0301}.txt` NFD).
-    let mut remote_remaining_by_lower: BTreeMap<String, String> = BTreeMap::new();
-    for p in remote_filtered.keys() {
-        if !consumed_paths.contains(p) && !local_active.contains_key(p) {
-            remote_remaining_by_lower.insert(canonical_unicode_key(p), p.clone());
-        }
-    }
-    let local_remaining_candidates: Vec<String> = local_active
+    let local_remaining_candidates: Vec<&str> = local_active
         .keys()
-        .filter(|p| !consumed_paths.contains(*p) && !remote_filtered.contains_key(*p))
-        .cloned()
+        .copied()
+        .filter(|&p| !consumed_paths.contains(p) && !remote_filtered.contains_key(p))
         .collect();
+    if !local_remaining_candidates.is_empty() {
+        let mut remote_remaining_by_lower: BTreeMap<Cow<'_, str>, &str> = BTreeMap::new();
+        for &p in remote_filtered.keys() {
+            if !consumed_paths.contains(p) && !local_active.contains_key(p) {
+                remote_remaining_by_lower.insert(canonical_unicode_key_cow(p), p);
+            }
+        }
 
-    for l_path in local_remaining_candidates {
-        let lowered = canonical_unicode_key(&l_path);
-        if let Some(r_path) = remote_remaining_by_lower.get(&lowered).cloned() {
-            if l_path != r_path && !consumed_paths.contains(&r_path) {
-                if let (Some(l_entry), Some(r_entry)) =
-                    (local_active.get(&l_path), remote_filtered.get(&r_path))
-                {
-                    if l_entry.kind == EntryKind::File && r_entry.kind == EntryKind::File {
-                        consumed_paths.insert(l_path.clone());
-                        consumed_paths.insert(r_path.clone());
+        if !remote_remaining_by_lower.is_empty() {
+            for l_path in local_remaining_candidates {
+                let lowered = canonical_unicode_key_cow(l_path);
+                if let Some(&r_path) = remote_remaining_by_lower.get(lowered.as_ref()) {
+                    if l_path != r_path && !consumed_paths.contains(r_path) {
+                        if let (Some(&l_entry), Some(&r_entry)) =
+                            (local_active.get(l_path), remote_filtered.get(r_path))
+                        {
+                            if l_entry.kind == EntryKind::File && r_entry.kind == EntryKind::File {
+                                consumed_paths.insert(l_path);
+                                consumed_paths.insert(r_path);
 
-                        let b_at_r = base_filtered.get(&r_path);
-                        let b_at_l = base_filtered.get(&l_path);
-                        let base_entry = b_at_r.or(b_at_l);
+                                let b_at_r = base_filtered.get(r_path).copied();
+                                let b_at_l = base_filtered.get(l_path).copied();
+                                let base_entry = b_at_r.or(b_at_l);
 
-                        if entries_same_content(l_entry, r_entry) {
-                            if b_at_r.is_some() {
-                                renames_moves.push(SyncAction::RenameRemote {
-                                    from: r_path,
-                                    to: l_path,
-                                    item_id: r_entry.item_id.clone(),
-                                    case_only: true,
-                                });
-                            } else {
-                                renames_moves.push(SyncAction::RenameLocal {
-                                    from: l_path,
-                                    to: r_path,
-                                    case_only: true,
-                                });
-                            }
-                        } else if let Some(be) = base_entry {
-                            if entries_same_content(l_entry, be)
-                                && !entries_same_content(r_entry, be)
-                            {
-                                // Remote edited content; local only changed casing (or stayed same).
-                                if b_at_r.is_some() {
-                                    renames_moves.push(SyncAction::RenameRemote {
-                                        from: r_path,
-                                        to: l_path.clone(),
-                                        item_id: r_entry.item_id.clone(),
-                                        case_only: true,
-                                    });
-                                    transfers_conflicts.push(SyncAction::Download {
-                                        path: l_path,
-                                        item_id: r_entry.item_id.clone(),
-                                        hash: r_entry.hash.clone().unwrap_or_default(),
-                                        size: r_entry.size,
-                                    });
+                                if entries_same_content(l_entry, r_entry) {
+                                    if b_at_r.is_some() {
+                                        renames_moves.push(SyncAction::RenameRemote {
+                                            from: r_path.to_string(),
+                                            to: l_path.to_string(),
+                                            item_id: r_entry.item_id.clone(),
+                                            case_only: true,
+                                        });
+                                    } else {
+                                        renames_moves.push(SyncAction::RenameLocal {
+                                            from: l_path.to_string(),
+                                            to: r_path.to_string(),
+                                            case_only: true,
+                                        });
+                                    }
+                                } else if let Some(be) = base_entry {
+                                    if entries_same_content(l_entry, be)
+                                        && !entries_same_content(r_entry, be)
+                                    {
+                                        // Remote edited content; local only changed casing (or stayed same).
+                                        if b_at_r.is_some() {
+                                            renames_moves.push(SyncAction::RenameRemote {
+                                                from: r_path.to_string(),
+                                                to: l_path.to_string(),
+                                                item_id: r_entry.item_id.clone(),
+                                                case_only: true,
+                                            });
+                                            transfers_conflicts.push(SyncAction::Download {
+                                                path: l_path.to_string(),
+                                                item_id: r_entry.item_id.clone(),
+                                                hash: r_entry.hash.clone().unwrap_or_default(),
+                                                size: r_entry.size,
+                                            });
+                                        } else {
+                                            renames_moves.push(SyncAction::RenameLocal {
+                                                from: l_path.to_string(),
+                                                to: r_path.to_string(),
+                                                case_only: true,
+                                            });
+                                            transfers_conflicts.push(SyncAction::Download {
+                                                path: r_path.to_string(),
+                                                item_id: r_entry.item_id.clone(),
+                                                hash: r_entry.hash.clone().unwrap_or_default(),
+                                                size: r_entry.size,
+                                            });
+                                        }
+                                    } else if entries_same_content(r_entry, be)
+                                        && !entries_same_content(l_entry, be)
+                                    {
+                                        // Local edited content; remote only changed casing (or stayed same).
+                                        if b_at_l.is_some() {
+                                            renames_moves.push(SyncAction::RenameLocal {
+                                                from: l_path.to_string(),
+                                                to: r_path.to_string(),
+                                                case_only: true,
+                                            });
+                                            transfers_conflicts.push(SyncAction::Upload {
+                                                path: r_path.to_string(),
+                                                hash: l_entry.hash.clone().unwrap_or_default(),
+                                                size: l_entry.size,
+                                            });
+                                        } else {
+                                            renames_moves.push(SyncAction::RenameRemote {
+                                                from: r_path.to_string(),
+                                                to: l_path.to_string(),
+                                                item_id: r_entry.item_id.clone(),
+                                                case_only: true,
+                                            });
+                                            transfers_conflicts.push(SyncAction::Upload {
+                                                path: l_path.to_string(),
+                                                hash: l_entry.hash.clone().unwrap_or_default(),
+                                                size: l_entry.size,
+                                            });
+                                        }
+                                    } else {
+                                        // Divergent edits + case divergence: preserve both versions.
+                                        let conflict_copy = alloc_conflict_copy(r_path);
+                                        transfers_conflicts.push(
+                                            SyncAction::ResolveEditEditConflict {
+                                                path: r_path.to_string(),
+                                                local_source_path: Some(l_path.to_string()),
+                                                conflict_copy_path: conflict_copy,
+                                                local_hash: l_entry
+                                                    .hash
+                                                    .clone()
+                                                    .unwrap_or_default(),
+                                                remote_hash: r_entry
+                                                    .hash
+                                                    .clone()
+                                                    .unwrap_or_default(),
+                                            },
+                                        );
+                                    }
                                 } else {
-                                    renames_moves.push(SyncAction::RenameLocal {
-                                        from: l_path,
-                                        to: r_path.clone(),
-                                        case_only: true,
-                                    });
-                                    transfers_conflicts.push(SyncAction::Download {
-                                        path: r_path,
-                                        item_id: r_entry.item_id.clone(),
-                                        hash: r_entry.hash.clone().unwrap_or_default(),
-                                        size: r_entry.size,
+                                    let conflict_copy = alloc_conflict_copy(r_path);
+                                    transfers_conflicts.push(SyncAction::ResolveEditEditConflict {
+                                        path: r_path.to_string(),
+                                        local_source_path: Some(l_path.to_string()),
+                                        conflict_copy_path: conflict_copy,
+                                        local_hash: l_entry.hash.clone().unwrap_or_default(),
+                                        remote_hash: r_entry.hash.clone().unwrap_or_default(),
                                     });
                                 }
-                            } else if entries_same_content(r_entry, be)
-                                && !entries_same_content(l_entry, be)
-                            {
-                                // Local edited content; remote only changed casing (or stayed same).
-                                if b_at_l.is_some() {
-                                    renames_moves.push(SyncAction::RenameLocal {
-                                        from: l_path,
-                                        to: r_path.clone(),
-                                        case_only: true,
-                                    });
-                                    transfers_conflicts.push(SyncAction::Upload {
-                                        path: r_path,
-                                        hash: l_entry.hash.clone().unwrap_or_default(),
-                                        size: l_entry.size,
-                                    });
-                                } else {
-                                    renames_moves.push(SyncAction::RenameRemote {
-                                        from: r_path,
-                                        to: l_path.clone(),
-                                        item_id: r_entry.item_id.clone(),
-                                        case_only: true,
-                                    });
-                                    transfers_conflicts.push(SyncAction::Upload {
-                                        path: l_path,
-                                        hash: l_entry.hash.clone().unwrap_or_default(),
-                                        size: l_entry.size,
-                                    });
-                                }
-                            } else {
-                                // Divergent edits + case divergence: preserve both versions.
-                                let conflict_copy = make_conflict_copy_path(
-                                    &r_path,
-                                    &config.host_name,
-                                    &known_paths,
-                                );
-                                known_paths.insert(conflict_copy.clone());
-                                transfers_conflicts.push(SyncAction::ResolveEditEditConflict {
-                                    path: r_path,
-                                    local_source_path: Some(l_path),
-                                    conflict_copy_path: conflict_copy,
-                                    local_hash: l_entry.hash.clone().unwrap_or_default(),
-                                    remote_hash: r_entry.hash.clone().unwrap_or_default(),
-                                });
                             }
-                        } else {
-                            let conflict_copy =
-                                make_conflict_copy_path(&r_path, &config.host_name, &known_paths);
-                            known_paths.insert(conflict_copy.clone());
-                            transfers_conflicts.push(SyncAction::ResolveEditEditConflict {
-                                path: r_path,
-                                local_source_path: Some(l_path),
-                                conflict_copy_path: conflict_copy,
-                                local_hash: l_entry.hash.clone().unwrap_or_default(),
-                                remote_hash: r_entry.hash.clone().unwrap_or_default(),
-                            });
                         }
                     }
                 }
@@ -972,34 +1058,38 @@ pub fn plan_three_way_sync(
     }
 
     // Step 4: Three-way path-by-path reconciliation for all remaining paths.
-    let mut remaining_paths: BTreeSet<String> = BTreeSet::new();
-    remaining_paths.extend(base_filtered.keys().cloned());
-    remaining_paths.extend(local_active.keys().cloned());
-    remaining_paths.extend(remote_filtered.keys().cloned());
+    let mut remaining_paths: BTreeSet<&str> = BTreeSet::new();
+    remaining_paths.extend(base_filtered.keys().copied());
+    remaining_paths.extend(local_active.keys().copied());
+    remaining_paths.extend(remote_filtered.keys().copied());
 
     for path in remaining_paths {
-        if consumed_paths.contains(&path) {
+        if consumed_paths.contains(path) {
             continue;
         }
-        let b = base_filtered.get(&path);
-        let l = local_active.get(&path);
-        let r = remote_filtered.get(&path);
+        let b = base_filtered.get(path).copied();
+        let l = local_active.get(path).copied();
+        let r = remote_filtered.get(path).copied();
 
         match (b, l, r) {
             // New local item
             (None, Some(le), None) => match le.kind {
-                EntryKind::Folder => dir_creates.push(SyncAction::CreateRemoteDir { path }),
+                EntryKind::Folder => dir_creates.push(SyncAction::CreateRemoteDir {
+                    path: path.to_string(),
+                }),
                 EntryKind::File => transfers_conflicts.push(SyncAction::Upload {
-                    path,
+                    path: path.to_string(),
                     hash: le.hash.clone().unwrap_or_default(),
                     size: le.size,
                 }),
             },
             // New remote item
             (None, None, Some(re)) => match re.kind {
-                EntryKind::Folder => dir_creates.push(SyncAction::CreateLocalDir { path }),
+                EntryKind::Folder => dir_creates.push(SyncAction::CreateLocalDir {
+                    path: path.to_string(),
+                }),
                 EntryKind::File => transfers_conflicts.push(SyncAction::Download {
-                    path,
+                    path: path.to_string(),
                     item_id: re.item_id.clone(),
                     hash: re.hash.clone().unwrap_or_default(),
                     size: re.size,
@@ -1010,11 +1100,9 @@ pub fn plan_three_way_sync(
                 if entries_same_content(le, re) {
                     // Already converged — no transfer needed!
                 } else if le.kind == EntryKind::File && re.kind == EntryKind::File {
-                    let conflict_copy =
-                        make_conflict_copy_path(&path, &config.host_name, &known_paths);
-                    known_paths.insert(conflict_copy.clone());
+                    let conflict_copy = alloc_conflict_copy(path);
                     transfers_conflicts.push(SyncAction::ResolveEditEditConflict {
-                        path,
+                        path: path.to_string(),
                         local_source_path: None,
                         conflict_copy_path: conflict_copy,
                         local_hash: le.hash.clone().unwrap_or_default(),
@@ -1023,11 +1111,9 @@ pub fn plan_three_way_sync(
                 } else {
                     // File vs folder type conflict: preserve local file as conflict copy if file,
                     // or create directory cleanly without deleting data.
-                    let conflict_copy =
-                        make_conflict_copy_path(&path, &config.host_name, &known_paths);
-                    known_paths.insert(conflict_copy.clone());
+                    let conflict_copy = alloc_conflict_copy(path);
                     transfers_conflicts.push(SyncAction::ResolveEditEditConflict {
-                        path,
+                        path: path.to_string(),
                         local_source_path: None,
                         conflict_copy_path: conflict_copy,
                         local_hash: le.hash.clone().unwrap_or_default(),
@@ -1043,7 +1129,7 @@ pub fn plan_three_way_sync(
                     // Remote modified
                     if re.kind == EntryKind::File {
                         transfers_conflicts.push(SyncAction::Download {
-                            path,
+                            path: path.to_string(),
                             item_id: re.item_id.clone(),
                             hash: re.hash.clone().unwrap_or_default(),
                             size: re.size,
@@ -1053,18 +1139,16 @@ pub fn plan_three_way_sync(
                     // Local modified
                     if le.kind == EntryKind::File {
                         transfers_conflicts.push(SyncAction::Upload {
-                            path,
+                            path: path.to_string(),
                             hash: le.hash.clone().unwrap_or_default(),
                             size: le.size,
                         });
                     }
                 } else {
                     // Divergent edit-edit conflict: preserve BOTH versions!
-                    let conflict_copy =
-                        make_conflict_copy_path(&path, &config.host_name, &known_paths);
-                    known_paths.insert(conflict_copy.clone());
+                    let conflict_copy = alloc_conflict_copy(path);
                     transfers_conflicts.push(SyncAction::ResolveEditEditConflict {
-                        path,
+                        path: path.to_string(),
                         local_source_path: None,
                         conflict_copy_path: conflict_copy,
                         local_hash: le.hash.clone().unwrap_or_default(),
@@ -1076,14 +1160,14 @@ pub fn plan_three_way_sync(
             (Some(be), None, Some(re)) => {
                 if entries_same_content(re, be) {
                     deletes.push(SyncAction::DeleteRemote {
-                        path,
+                        path: path.to_string(),
                         kind: re.kind,
                         item_id: re.item_id.clone(),
                     });
                 } else {
                     // Edit-delete conflict: remote was modified! Never lose remote edit.
                     transfers_conflicts.push(SyncAction::ResolveEditDeleteConflict {
-                        path,
+                        path: path.to_string(),
                         surviving_side: ConflictSide::Remote,
                         hash: re.hash.clone().unwrap_or_default(),
                     });
@@ -1093,13 +1177,13 @@ pub fn plan_three_way_sync(
             (Some(be), Some(le), None) => {
                 if entries_same_content(le, be) {
                     deletes.push(SyncAction::DeleteLocal {
-                        path,
+                        path: path.to_string(),
                         kind: le.kind,
                     });
                 } else {
                     // Edit-delete conflict: local was modified! Never silently delete local edit.
                     transfers_conflicts.push(SyncAction::ResolveEditDeleteConflict {
-                        path,
+                        path: path.to_string(),
                         surviving_side: ConflictSide::Local,
                         hash: le.hash.clone().unwrap_or_default(),
                     });
@@ -1190,36 +1274,39 @@ fn delete_sort_key(action: &SyncAction) -> (u8, &str) {
 /// 2. Unique Graph `item_id` match
 /// 3. Unique local filesystem `inode` match (when `use_inode == true`)
 /// 4. Unique content `hash` match (non-empty file hash)
-fn match_renames_and_moves(
-    disappeared: &[String],
-    added: &[String],
-    baseline: &TreeSnapshot,
-    target: &TreeSnapshot,
+fn match_renames_and_moves<'a>(
+    disappeared: &[&'a str],
+    added: &[&'a str],
+    baseline: &BTreeMap<&'a str, &'a SyncEntry>,
+    target: &BTreeMap<&'a str, &'a SyncEntry>,
     use_inode: bool,
-) -> Vec<(String, String)> {
+) -> Vec<(&'a str, &'a str)> {
+    if disappeared.is_empty() || added.is_empty() {
+        return Vec::new();
+    }
     let mut pairs = Vec::new();
-    let mut used_from: BTreeSet<String> = BTreeSet::new();
-    let mut used_to: BTreeSet<String> = BTreeSet::new();
+    let mut used_from: BTreeSet<&'a str> = BTreeSet::new();
+    let mut used_to: BTreeSet<&'a str> = BTreeSet::new();
 
     // Pass 1: Case-only renames
-    let mut added_by_lower: BTreeMap<String, Vec<&String>> = BTreeMap::new();
-    for to in added {
+    let mut added_by_lower: BTreeMap<Cow<'a, str>, Vec<&'a str>> = BTreeMap::new();
+    for &to in added {
         added_by_lower
-            .entry(canonical_unicode_key(to))
+            .entry(canonical_unicode_key_cow(to))
             .or_default()
             .push(to);
     }
-    for from in disappeared {
-        let lower = canonical_unicode_key(from);
-        if let Some(cands) = added_by_lower.get(&lower) {
+    for &from in disappeared {
+        let lower = canonical_unicode_key_cow(from);
+        if let Some(cands) = added_by_lower.get(lower.as_ref()) {
             if cands.len() == 1 {
                 if let Some(&to) = cands.first() {
                     if !used_to.contains(to) {
-                        if let (Some(be), Some(te)) = (baseline.get(from), target.get(to)) {
+                        if let (Some(&be), Some(&te)) = (baseline.get(from), target.get(to)) {
                             if be.kind == te.kind {
-                                used_from.insert(from.clone());
-                                used_to.insert(to.clone());
-                                pairs.push((from.clone(), to.clone()));
+                                used_from.insert(from);
+                                used_to.insert(to);
+                                pairs.push((from, to));
                             }
                         }
                     }
@@ -1229,8 +1316,8 @@ fn match_renames_and_moves(
     }
 
     // Pass 2: Graph item_id match
-    let mut added_by_item_id: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
-    for to in added {
+    let mut added_by_item_id: BTreeMap<&str, Vec<&'a str>> = BTreeMap::new();
+    for &to in added {
         if used_to.contains(to) {
             continue;
         }
@@ -1238,11 +1325,11 @@ fn match_renames_and_moves(
             added_by_item_id.entry(id).or_default().push(to);
         }
     }
-    for from in disappeared {
+    for &from in disappeared {
         if used_from.contains(from) {
             continue;
         }
-        if let Some(be) = baseline.get(from) {
+        if let Some(&be) = baseline.get(from) {
             if let Some(id) = be.item_id.as_deref() {
                 if let Some(cands) = added_by_item_id.get(id) {
                     if cands.len() == 1 {
@@ -1250,9 +1337,9 @@ fn match_renames_and_moves(
                             if !used_to.contains(to)
                                 && target.get(to).is_some_and(|te| te.kind == be.kind)
                             {
-                                used_from.insert(from.clone());
-                                used_to.insert(to.clone());
-                                pairs.push((from.clone(), to.clone()));
+                                used_from.insert(from);
+                                used_to.insert(to);
+                                pairs.push((from, to));
                             }
                         }
                     }
@@ -1263,8 +1350,8 @@ fn match_renames_and_moves(
 
     // Pass 3: Local inode match
     if use_inode {
-        let mut added_by_inode: BTreeMap<u64, Vec<&String>> = BTreeMap::new();
-        for to in added {
+        let mut added_by_inode: BTreeMap<u64, Vec<&'a str>> = BTreeMap::new();
+        for &to in added {
             if used_to.contains(to) {
                 continue;
             }
@@ -1272,11 +1359,11 @@ fn match_renames_and_moves(
                 added_by_inode.entry(ino).or_default().push(to);
             }
         }
-        for from in disappeared {
+        for &from in disappeared {
             if used_from.contains(from) {
                 continue;
             }
-            if let Some(be) = baseline.get(from) {
+            if let Some(&be) = baseline.get(from) {
                 if let Some(ino) = be.inode {
                     if let Some(cands) = added_by_inode.get(&ino) {
                         if cands.len() == 1 {
@@ -1284,9 +1371,9 @@ fn match_renames_and_moves(
                                 if !used_to.contains(to)
                                     && target.get(to).is_some_and(|te| te.kind == be.kind)
                                 {
-                                    used_from.insert(from.clone());
-                                    used_to.insert(to.clone());
-                                    pairs.push((from.clone(), to.clone()));
+                                    used_from.insert(from);
+                                    used_to.insert(to);
+                                    pairs.push((from, to));
                                 }
                             }
                         }
@@ -1297,12 +1384,12 @@ fn match_renames_and_moves(
     }
 
     // Pass 4: Unique content hash match (files only, non-empty hash)
-    let mut from_by_hash: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
-    for from in disappeared {
+    let mut from_by_hash: BTreeMap<&str, Vec<&'a str>> = BTreeMap::new();
+    for &from in disappeared {
         if used_from.contains(from) {
             continue;
         }
-        if let Some(be) = baseline.get(from) {
+        if let Some(&be) = baseline.get(from) {
             if be.kind == EntryKind::File {
                 if let Some(h) = be.hash.as_deref() {
                     if !h.is_empty() {
@@ -1313,12 +1400,12 @@ fn match_renames_and_moves(
         }
     }
 
-    let mut to_by_hash: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
-    for to in added {
+    let mut to_by_hash: BTreeMap<&str, Vec<&'a str>> = BTreeMap::new();
+    for &to in added {
         if used_to.contains(to) {
             continue;
         }
-        if let Some(te) = target.get(to) {
+        if let Some(&te) = target.get(to) {
             if te.kind == EntryKind::File {
                 if let Some(h) = te.hash.as_deref() {
                     if !h.is_empty() {
@@ -1335,9 +1422,9 @@ fn match_renames_and_moves(
                 if to_list.len() == 1 {
                     if let (Some(&from), Some(&to)) = (from_list.first(), to_list.first()) {
                         if !used_from.contains(from) && !used_to.contains(to) {
-                            used_from.insert(from.clone());
-                            used_to.insert(to.clone());
-                            pairs.push((from.clone(), to.clone()));
+                            used_from.insert(from);
+                            used_to.insert(to);
+                            pairs.push((from, to));
                         }
                     }
                 }
@@ -1345,6 +1432,6 @@ fn match_renames_and_moves(
         }
     }
 
-    pairs.sort();
+    pairs.sort_unstable();
     pairs
 }

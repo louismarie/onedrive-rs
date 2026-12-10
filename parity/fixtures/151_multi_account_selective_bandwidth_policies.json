@@ -1,6 +1,6 @@
 {
   "kind": "multi_account_bandwidth_policies",
-  "payload_bytes": 65536,
-  "throttled_bps": 262144,
+  "payload_bytes": 98304,
+  "throttled_bps": 65536,
   "min_throttled_ms": 150
 }

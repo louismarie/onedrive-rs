@@ -2341,6 +2341,12 @@ fn run_verify(strict: bool, live_oracle: bool) -> Result<(), Box<dyn std::error:
         report.passed, report.total, report.pass_rate_pct
     );
 
+    if passed < total {
+        for c in report.cases.iter().filter(|c| !c.passed) {
+            eprintln!("FAIL [{}] ({}us): {}", c.id, c.elapsed_us, c.detail);
+        }
+    }
+
     if strict && passed != total {
         return Err(format!("parity gate failed: {}/{}", passed, total).into());
     }

@@ -637,15 +637,25 @@ pub fn is_nfc(s: &str) -> bool {
     matches!(to_nfc_cow(s), Cow::Borrowed(_))
 }
 
+/// Computes the canonical OneDrive namespace key: NFC-normalized and case-folded,
+/// borrowing directly with zero heap allocations for already-lowercase ASCII paths.
+#[must_use]
+pub fn canonical_unicode_key_cow(path: &str) -> Cow<'_, str> {
+    if path.is_ascii() {
+        if !path.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Cow::Borrowed(path);
+        }
+        return Cow::Owned(path.to_ascii_lowercase());
+    }
+    Cow::Owned(to_nfc_cow(path).to_lowercase())
+}
+
 /// Computes the canonical OneDrive namespace key: NFC-normalized and case-folded.
 ///
 /// Uses a zero-extra-pass fast path for ASCII paths (99.9% of workloads).
 #[must_use]
 pub fn canonical_unicode_key(path: &str) -> String {
-    if path.is_ascii() {
-        return path.to_ascii_lowercase();
-    }
-    to_nfc_cow(path).to_lowercase()
+    canonical_unicode_key_cow(path).into_owned()
 }
 
 /// Returns `true` iff `a` and `b` are canonically Unicode-equivalent (identical NFC form,

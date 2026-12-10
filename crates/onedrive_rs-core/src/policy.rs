@@ -1,6 +1,8 @@
-use crate::unicode_norm::{canonical_unicode_key, is_nfc, to_nfc_cow};
+use crate::unicode_norm::{canonical_unicode_key_cow, is_nfc, to_nfc_cow};
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -126,11 +128,42 @@ impl ValidationReport {
     }
 }
 
+fn normalize_rel_path_cow(path: &str) -> Cow<'_, str> {
+    let trimmed = path.trim_start_matches("./").trim_start_matches('/');
+    if !trimmed.contains('\\') {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(trimmed.replace('\\', "/"))
+    }
+}
+
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    let s_bytes = s.as_bytes();
+    let suf_bytes = suffix.as_bytes();
+    if s_bytes.len() < suf_bytes.len() {
+        return false;
+    }
+    s_bytes
+        .get(s_bytes.len() - suf_bytes.len()..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suf_bytes))
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if h.len() < needle.len() {
+        return false;
+    }
+    h.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Normalizes a relative path to use `/` separators without leading `./` or `/`.
 #[must_use]
 pub fn normalize_rel_path(path: &str) -> String {
-    let trimmed = path.trim_start_matches("./").trim_start_matches('/');
-    trimmed.replace('\\', "/")
+    normalize_rel_path_cow(path).into_owned()
 }
 
 /// Validates a single path segment (file or folder name) against Microsoft OneDrive rules.
@@ -150,7 +183,11 @@ pub fn validate_segment(segment: &str) -> Vec<PathViolationKind> {
         return issues;
     }
 
-    let seg_utf16 = segment.encode_utf16().count();
+    let seg_utf16 = if segment.is_ascii() {
+        segment.len()
+    } else {
+        segment.encode_utf16().count()
+    };
     if seg_utf16 > ONEDRIVE_MAX_SEGMENT_UTF16 {
         issues.push(PathViolationKind::SegmentTooLong {
             segment: segment.to_string(),
@@ -177,17 +214,20 @@ pub fn validate_segment(segment: &str) -> Vec<PathViolationKind> {
         });
     }
 
-    let mut seen_forbidden = BTreeSet::new();
-    let mut seen_ctrl = BTreeSet::new();
+    let mut seen_forbidden: Option<BTreeSet<char>> = None;
+    let mut seen_ctrl: Option<BTreeSet<u32>> = None;
     for ch in segment.chars() {
-        if (ch as u32) < 0x20 {
-            if seen_ctrl.insert(ch as u32) {
+        let cp = ch as u32;
+        if cp < 0x20 {
+            if seen_ctrl.get_or_insert_with(BTreeSet::new).insert(cp) {
                 issues.push(PathViolationKind::ControlChar {
                     segment: segment.to_string(),
-                    code_point: ch as u32,
+                    code_point: cp,
                 });
             }
-        } else if FORBIDDEN_CHARS.contains(&ch) && seen_forbidden.insert(ch) {
+        } else if matches!(ch, '"' | '*' | ':' | '<' | '>' | '?' | '/' | '\\' | '|')
+            && seen_forbidden.get_or_insert_with(BTreeSet::new).insert(ch)
+        {
             issues.push(PathViolationKind::ForbiddenChar {
                 segment: segment.to_string(),
                 ch: ch.to_string(),
@@ -195,14 +235,16 @@ pub fn validate_segment(segment: &str) -> Vec<PathViolationKind> {
         }
     }
 
-    let lower = segment.to_ascii_lowercase();
-    if RESERVED_EXACT_NAMES.iter().any(|&r| r == lower) {
+    if RESERVED_EXACT_NAMES
+        .iter()
+        .any(|&r| r.eq_ignore_ascii_case(segment))
+    {
         issues.push(PathViolationKind::ReservedExactName {
             segment: segment.to_string(),
         });
     }
 
-    if lower.contains("_vti_") {
+    if contains_ignore_ascii_case(segment, b"_vti_") {
         issues.push(PathViolationKind::ReservedVtiSegment {
             segment: segment.to_string(),
         });
@@ -210,12 +252,16 @@ pub fn validate_segment(segment: &str) -> Vec<PathViolationKind> {
 
     // Windows reserved device names are forbidden both bare ("CON") and with any extension ("CON.txt", "aux.tar.gz").
     let stem = segment.split('.').next().unwrap_or(segment);
-    let stem_upper = stem.to_ascii_uppercase();
-    if let Some(&reserved) = RESERVED_WINDOWS_NAMES.iter().find(|&&r| r == stem_upper) {
-        issues.push(PathViolationKind::ReservedWindowsName {
-            segment: segment.to_string(),
-            reserved: reserved.to_string(),
-        });
+    if stem.len() <= 4 {
+        if let Some(&reserved) = RESERVED_WINDOWS_NAMES
+            .iter()
+            .find(|&&r| r.eq_ignore_ascii_case(stem))
+        {
+            issues.push(PathViolationKind::ReservedWindowsName {
+                segment: segment.to_string(),
+                reserved: reserved.to_string(),
+            });
+        }
     }
 
     issues
@@ -237,7 +283,11 @@ pub fn validate_path(rel_path: &str) -> Vec<PathViolation> {
         return out;
     }
 
-    let utf16_len = rel_path.encode_utf16().count();
+    let utf16_len = if rel_path.is_ascii() {
+        rel_path.len()
+    } else {
+        rel_path.encode_utf16().count()
+    };
     if utf16_len > ONEDRIVE_MAX_PATH_UTF16 {
         out.push(PathViolation {
             path: rel_path.to_string(),
@@ -267,25 +317,44 @@ pub fn validate_paths<'a, I>(paths: I) -> ValidationReport
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let unique_paths: BTreeSet<&str> = paths.into_iter().collect();
+    let unique_paths: BTreeSet<&'a str> = paths.into_iter().collect();
     let mut violations = Vec::new();
 
-    // Map folded prefix -> set of distinct actual prefixes at that depth.
+    // Map folded prefix -> distinct actual prefixes at that depth.
     // This catches both file sibling collisions (`a/Readme.md` vs `a/README.md`)
     // AND directory collisions (`Docs/a.txt` vs `docs/b.txt` colliding on `Docs` vs `docs`).
-    let mut prefix_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut prefix_groups: BTreeMap<Cow<'a, str>, Vec<&'a str>> = BTreeMap::new();
 
     for &path in &unique_paths {
         violations.extend(validate_path(path));
 
-        let mut acc = String::new();
-        for (idx, seg) in path.split('/').enumerate() {
-            if idx > 0 {
-                acc.push('/');
+        for (idx, _) in path.match_indices('/') {
+            if let Some(prefix) = path.get(..idx) {
+                let folded = canonical_unicode_key_cow(prefix);
+                match prefix_groups.entry(folded) {
+                    Entry::Vacant(v) => {
+                        v.insert(vec![prefix]);
+                    }
+                    Entry::Occupied(mut o) => {
+                        let group = o.get_mut();
+                        if !group.contains(&prefix) {
+                            group.push(prefix);
+                        }
+                    }
+                }
             }
-            acc.push_str(seg);
-            let folded = canonical_unicode_key(&acc);
-            prefix_groups.entry(folded).or_default().insert(acc.clone());
+        }
+        let folded = canonical_unicode_key_cow(path);
+        match prefix_groups.entry(folded) {
+            Entry::Vacant(v) => {
+                v.insert(vec![path]);
+            }
+            Entry::Occupied(mut o) => {
+                let group = o.get_mut();
+                if !group.contains(&path) {
+                    group.push(path);
+                }
+            }
         }
     }
 
@@ -294,9 +363,10 @@ where
 
     let mut case_collisions = Vec::new();
     let mut unicode_collisions = Vec::new();
-    for (folded_path, group) in prefix_groups {
+    for (folded_path, mut group) in prefix_groups {
         if group.len() > 1 {
-            let paths_vec: Vec<String> = group.into_iter().collect();
+            group.sort_unstable();
+            let paths_vec: Vec<String> = group.into_iter().map(str::to_string).collect();
             let has_non_nfc = paths_vec.iter().any(|p| !is_nfc(p));
             let unique_nfc_count = paths_vec
                 .iter()
@@ -305,12 +375,12 @@ where
                 .len();
             if has_non_nfc || unique_nfc_count < paths_vec.len() {
                 unicode_collisions.push(UnicodeNormalizationCollision {
-                    canonical_nfc_path: folded_path,
+                    canonical_nfc_path: folded_path.into_owned(),
                     colliding_paths: paths_vec,
                 });
             } else {
                 case_collisions.push(CaseCollision {
-                    folded_path,
+                    folded_path: folded_path.into_owned(),
                     colliding_paths: paths_vec,
                 });
             }
@@ -474,14 +544,13 @@ impl IgnoreRules {
     /// Returns `true` if `rel_path` (slash-separated) should be excluded from sync.
     #[must_use]
     pub fn is_ignored(&self, rel_path: &str, is_dir: bool) -> bool {
-        let normalized = normalize_rel_path(rel_path);
+        let normalized = normalize_rel_path_cow(rel_path);
         if normalized.is_empty() {
             return false;
         }
 
         // Check built-in OneDrive system/temp exclusions on every segment.
         for seg in normalized.split('/') {
-            let lower = seg.to_ascii_lowercase();
             if self.ignore_internal_state
                 && (seg == ".onedrive-rs-state.json"
                     || seg == ".onedrive-rs-state.db"
@@ -501,13 +570,13 @@ impl IgnoreRules {
             if self.ignore_office_locks && seg.starts_with("~$") {
                 return true;
             }
-            if self.ignore_desktop_ini && lower == "desktop.ini" {
+            if self.ignore_desktop_ini && seg.eq_ignore_ascii_case("desktop.ini") {
                 return true;
             }
             if self.ignore_partial_downloads
-                && (lower.ends_with(".part")
-                    || lower.ends_with(".crdownload")
-                    || lower.ends_with(".partial"))
+                && (ends_with_ignore_ascii_case(seg, ".part")
+                    || ends_with_ignore_ascii_case(seg, ".crdownload")
+                    || ends_with_ignore_ascii_case(seg, ".partial"))
             {
                 return true;
             }

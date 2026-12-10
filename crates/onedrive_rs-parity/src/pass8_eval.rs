@@ -1500,7 +1500,7 @@ fn eval_multi_account_bandwidth_policies(
     );
     a_slow.max_upload_bps = Some(f.throttled_bps);
     a_slow.bandwidth_schedule = Some(format!(
-        "daily@00:00-23:59={}/unlimited;default=unlimited",
+        "daily@00:00-24:00={}/unlimited;default=unlimited",
         f.throttled_bps
     ));
 
