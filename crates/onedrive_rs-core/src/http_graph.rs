@@ -466,6 +466,27 @@ impl HttpGraphClient {
         Some(eff)
     }
 
+    /// Dynamically applies upload/download rate caps (`None` or `Some(0)` = unlimited),
+    /// creating or updating the underlying `RateLimiter` buckets cleanly.
+    pub fn set_live_bandwidth_limits(
+        &mut self,
+        upload_bps: Option<u64>,
+        download_bps: Option<u64>,
+    ) {
+        let up = upload_bps.unwrap_or(0);
+        let down = download_bps.unwrap_or(0);
+        if let Some(ref limiter) = self.upload_limiter {
+            limiter.set_rate_bytes_per_sec(up);
+        } else if up > 0 {
+            self.upload_limiter = Some(Arc::new(RateLimiter::new(up, None)));
+        }
+        if let Some(ref limiter) = self.download_limiter {
+            limiter.set_rate_bytes_per_sec(down);
+        } else if down > 0 {
+            self.download_limiter = Some(Arc::new(RateLimiter::new(down, None)));
+        }
+    }
+
     fn drive_base_url(&self) -> String {
         format!(
             "{}{}",

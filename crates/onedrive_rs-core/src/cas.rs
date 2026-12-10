@@ -527,6 +527,15 @@ impl ContentAddressedStore {
         })
     }
 
+    /// Lists all logical CAS references across all drives in deterministic order.
+    pub fn list_refs(&self) -> Result<Vec<CasRefRow>, CoreError> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| CoreError::Cas("CAS SQLite mutex poisoned".into()))?;
+        db.list_cas_refs()
+    }
+
     /// Computes deduplication & space-savings statistics across all logical references and physical blobs.
     pub fn stats(&self) -> Result<CasStats, CoreError> {
         let (blobs, refs): (Vec<CasBlobRow>, Vec<CasRefRow>) = {

@@ -1,0 +1,16 @@
+{
+  "kind": "throttle_invalid_config_rejection",
+  "bad_schedules": [
+    "",
+    "mon-fri@09:00-09:00=512K/1M",
+    "funday@09:00-18:00=512K/1M",
+    "daily@25:00-18:00=512K/1M",
+    "daily@09:00-18:00=notarate",
+    "missing_equals_sign"
+  ],
+  "bad_burst_values": [
+    0,
+    60001,
+    1000000
+  ]
+}

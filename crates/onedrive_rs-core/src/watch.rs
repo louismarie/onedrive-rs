@@ -458,6 +458,7 @@ pub fn is_editor_temp_path(rel_path: &str) -> bool {
         if seg.starts_with(".onedrive-rs-tmp-")
             || seg.starts_with(".onedrive-rs-state.db")
             || seg == ".onedrive-rs-state.json"
+            || seg == ".onedrive-rs-vault.session"
             || seg.starts_with("~$")
             || seg.starts_with(".#")
             || seg.starts_with(".goutputstream-")

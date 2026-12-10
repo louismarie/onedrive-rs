@@ -1,8 +1,13 @@
 use crate::auth::TokenManager;
 use crate::cas::ContentAddressedStore;
+use crate::cdc::store_chunked_bytes;
 use crate::conflict_merge::{
     is_office_lock_or_temp_file, three_way_semantic_merge, SemanticMergeOptions,
     SemanticMergeOutcome,
+};
+use crate::crypt::{
+    build_crypt_fastcdc_config, PersonalVaultOverlay, VaultInitOptions, VaultStatusSnapshot,
+    VaultVerifyReport,
 };
 use crate::db::{
     current_time_ns, ConflictRecord, DriveRecord, LockedItemRecord, PendingDownload, PendingUpload,
@@ -18,6 +23,11 @@ use crate::http_graph::{
     ResumableDownloadResult,
 };
 use crate::local_sync::{load_ignore_rules, load_sync_list, scan_directory_tree_with_report};
+use crate::metrics::{
+    collect_metrics_snapshot, render_combined_prometheus, MetricsSnapshot, METRIC_BYTES_DOWNLOADED,
+    METRIC_BYTES_UPLOADED, METRIC_CONFLICTS_AUTO_MERGED, METRIC_SHAREPOINT_RETENTION_BLOCKED,
+    METRIC_SYNC_ERRORS,
+};
 use crate::migrate::{run_mode_migration, MigrationOptions, MigrationReport, SyncStorageMode};
 use crate::observability::{collect_status_report, run_doctor, DoctorReport, SyncStatusReport};
 use crate::policy::{normalize_rel_path, SyncList};
@@ -37,6 +47,7 @@ use crate::sync_engine::{
     make_conflict_copy_path, plan_three_way_sync, ConflictSide, EntryKind, SyncAction, SyncConfig,
     SyncEntry, SyncPlan,
 };
+use crate::throttle::{PauseStatus, ScheduledBandwidthThrottler, ThrottleConfig};
 use crate::transfer::{EffectiveBandwidthLimit, RateLimiter, TransferPool, Weekday};
 use crate::unicode_norm::{to_nfc_cow, unicode_canonical_eq};
 use crate::vault::{VaultKey, VaultKeyRing};
@@ -369,6 +380,7 @@ pub struct DiskSyncClient {
     db: SyncDb,
     graph: HttpGraphClient,
     cas_store: Option<Arc<ContentAddressedStore>>,
+    personal_vault: Option<PersonalVaultOverlay>,
 }
 
 impl DiskSyncClient {
@@ -390,11 +402,13 @@ impl DiskSyncClient {
             )?)),
             None => None,
         };
+        let personal_vault = load_personal_vault_best_effort(&mut db, current_time_ns());
         Ok(Self {
             config,
             db,
             graph,
             cas_store,
+            personal_vault,
         })
     }
 
@@ -450,11 +464,13 @@ impl DiskSyncClient {
             upload_limiter,
             download_limiter,
         )?;
+        let personal_vault = load_personal_vault_best_effort(&mut db, current_time_ns());
         Ok(Self {
             config,
             db,
             graph,
             cas_store,
+            personal_vault,
         })
     }
 
@@ -1911,18 +1927,164 @@ impl DiskSyncClient {
         })
     }
 
+    /// Attaches or replaces an in-memory `PersonalVaultOverlay` controller on this client.
+    pub fn attach_personal_vault(&mut self, overlay: Option<PersonalVaultOverlay>) {
+        self.personal_vault = overlay;
+    }
+
+    /// Returns a reference to the configured `PersonalVaultOverlay`, if any.
+    #[must_use]
+    pub fn personal_vault(&self) -> Option<&PersonalVaultOverlay> {
+        self.personal_vault.as_ref()
+    }
+
+    /// Returns a mutable reference to the configured `PersonalVaultOverlay`, if any.
+    pub fn personal_vault_mut(&mut self) -> Option<&mut PersonalVaultOverlay> {
+        self.personal_vault.as_mut()
+    }
+
+    /// Initializes a zero-knowledge encrypted folder overlay & Personal Vault backed by this client's SQLite WAL DB.
+    pub fn init_personal_vault(
+        &mut self,
+        opts: VaultInitOptions,
+        passphrase: &str,
+        now_ns: i64,
+    ) -> Result<VaultStatusSnapshot, CoreError> {
+        let overlay = PersonalVaultOverlay::init(&mut self.db, opts, passphrase, now_ns)?;
+        let snap = overlay.status_at(now_ns);
+        self.personal_vault = Some(overlay);
+        Ok(snap)
+    }
+
+    /// Explicitly locks the active Personal Vault, wiping in-memory & ephemeral session keys.
+    pub fn lock_personal_vault(
+        &mut self,
+        reason: &str,
+        now_ns: i64,
+    ) -> Result<VaultStatusSnapshot, CoreError> {
+        if self.personal_vault.is_none() {
+            self.personal_vault = load_personal_vault_best_effort(&mut self.db, now_ns);
+        }
+        let Some(ref mut pv) = self.personal_vault else {
+            return Err(CoreError::VaultNotInitialized {
+                reason: "no encrypted vault overlay initialized on this drive".into(),
+            });
+        };
+        pv.lock(&mut self.db, reason, now_ns)
+    }
+
+    /// Unlocks the active Personal Vault with `passphrase`, rejecting wrong passphrases cleanly.
+    pub fn unlock_personal_vault(
+        &mut self,
+        passphrase: &str,
+        now_ns: i64,
+    ) -> Result<VaultStatusSnapshot, CoreError> {
+        if self.personal_vault.is_none() {
+            self.personal_vault = load_personal_vault_best_effort(&mut self.db, now_ns);
+        }
+        let Some(ref mut pv) = self.personal_vault else {
+            return Err(CoreError::VaultNotInitialized {
+                reason: "no encrypted vault overlay initialized on this drive".into(),
+            });
+        };
+        pv.unlock(&mut self.db, passphrase, now_ns)
+    }
+
+    /// Audits the active Personal Vault (`vault-verify`), refusing if locked.
+    pub fn verify_personal_vault(&mut self, now_ns: i64) -> Result<VaultVerifyReport, CoreError> {
+        if self.personal_vault.is_none() {
+            self.personal_vault = load_personal_vault_best_effort(&mut self.db, now_ns);
+        }
+        let Some(ref mut pv) = self.personal_vault else {
+            return Err(CoreError::VaultNotInitialized {
+                reason: "no encrypted vault overlay initialized on this drive".into(),
+            });
+        };
+        let cas_ref = self.cas_store.as_deref();
+        pv.verify_vault(&mut self.db, &self.config.root_dir, cas_ref, now_ns)
+    }
+
+    /// Persistently pauses sync for this drive across daemon restarts (indefinitely or for `duration_secs`).
+    pub fn pause_sync(
+        &mut self,
+        reason: Option<String>,
+        duration_secs: Option<u64>,
+        now_ns: i64,
+    ) -> Result<PauseStatus, CoreError> {
+        let mut th = ScheduledBandwidthThrottler::load_persistent(&self.db, None)?;
+        th.pause(Some(&mut self.db), reason, duration_secs, now_ns)
+    }
+
+    /// Persistently resumes sync for this drive across daemon restarts.
+    pub fn resume_sync(&mut self, now_ns: i64) -> Result<PauseStatus, CoreError> {
+        let mut th = ScheduledBandwidthThrottler::load_persistent(&self.db, None)?;
+        th.resume(Some(&mut self.db), now_ns)
+    }
+
+    /// Persistently updates the scheduled bandwidth throttler configuration in SQLite WAL v8.
+    pub fn configure_throttle(
+        &mut self,
+        config: ThrottleConfig,
+        now_ns: i64,
+    ) -> Result<(), CoreError> {
+        let mut th = ScheduledBandwidthThrottler::load_persistent(&self.db, None)?;
+        th.update_config(Some(&mut self.db), config, now_ns)?;
+        let unix_secs = u64::try_from(now_ns.max(0)).unwrap_or(0) / 1_000_000_000;
+        let dec = th.evaluate_at(Some(&mut self.db), now_ns, unix_secs)?;
+        self.graph
+            .set_live_bandwidth_limits(dec.upload_bps, dec.download_bps);
+        Ok(())
+    }
+
+    /// Collects a deterministic Pass 10 Prometheus telemetry snapshot for this sync DB & optional CAS.
+    pub fn metrics_snapshot(
+        &self,
+        now_ns: i64,
+        unix_secs: u64,
+    ) -> Result<MetricsSnapshot, CoreError> {
+        collect_metrics_snapshot(&self.db, self.config.cas_dir.as_deref(), now_ns, unix_secs)
+    }
+
+    /// Renders full Prometheus 0.0.4 text exposition combining `onedrive_rs_*` and Pass 10 metrics.
+    pub fn render_prometheus_metrics(&self) -> Result<String, CoreError> {
+        render_combined_prometheus(&self.db, self.config.cas_dir.as_deref())
+    }
+
+    fn is_personal_vault_path(&self, rel_path: &str) -> bool {
+        self.personal_vault
+            .as_ref()
+            .is_some_and(|pv| pv.is_encrypted_path(rel_path))
+    }
+
     fn is_vault_path(&self, rel_path: &str) -> bool {
         self.config
             .vault_keyring
             .as_ref()
             .is_some_and(|ring| ring.is_path_in_vault(rel_path))
+            || self.is_personal_vault_path(rel_path)
     }
 
     fn to_remote_path(&self, rel_path: &str) -> Result<String, CoreError> {
+        if let Some(ref pv) = self.personal_vault {
+            if pv.is_encrypted_path(rel_path) {
+                return pv.encrypt_rel_path_unlocked(rel_path);
+            }
+        }
         match &self.config.vault_keyring {
             Some(ring) if ring.is_path_in_vault(rel_path) => ring.encrypt_rel_path(rel_path),
             _ => Ok(rel_path.to_string()),
         }
+    }
+
+    fn active_vault_key_id_hex(&self) -> String {
+        if let Some(ref pv) = self.personal_vault {
+            return pv.key_id_hex().to_string();
+        }
+        self.config
+            .vault_keyring
+            .as_ref()
+            .map(|r| r.active_key().key_id_hex())
+            .unwrap_or_default()
     }
 
     /// Records a deterministic access timestamp (`last_accessed_ns`) for LRU dehydration ordering.
@@ -1944,6 +2106,64 @@ impl DiskSyncClient {
         &mut self,
         opts: SyncRunOptions,
     ) -> Result<DiskSyncReport, CoreError> {
+        self.sync_once_at(opts, current_time_ns())
+    }
+
+    /// Deterministic clock-injected variant of `sync_once_with_options` enforcing Personal Vault
+    /// inactivity auto-lock and persistent bandwidth throttler pause/resume & schedules.
+    pub fn sync_once_at(
+        &mut self,
+        opts: SyncRunOptions,
+        now_ns: i64,
+    ) -> Result<DiskSyncReport, CoreError> {
+        // 1. Check persisted pause/resume & scheduled bandwidth throttler state across restarts.
+        if let Some(ts) = self.db.get_throttle_state()? {
+            let mut throttler = ScheduledBandwidthThrottler::load_persistent(&self.db, None)?;
+            throttler.ensure_not_paused_at(Some(&mut self.db), now_ns)?;
+            if ts.schedule_spec.is_some()
+                || ts.default_upload_bps.is_some()
+                || ts.default_download_bps.is_some()
+            {
+                let unix_secs = u64::try_from(now_ns.max(0)).unwrap_or(0) / 1_000_000_000;
+                let dec = throttler.evaluate_at(Some(&mut self.db), now_ns, unix_secs)?;
+                self.graph
+                    .set_live_bandwidth_limits(dec.upload_bps, dec.download_bps);
+            }
+        }
+
+        // 2. Enforce Personal Vault lock & inactivity auto-lock BEFORE touching remote/local files.
+        if self.personal_vault.is_none() && self.db.get_default_vault_overlay()?.is_some() {
+            self.personal_vault = load_personal_vault_best_effort(&mut self.db, now_ns);
+        }
+        if let Some(ref mut pv) = self.personal_vault {
+            if let Err(e) = pv.ensure_unlocked(&mut self.db, "", now_ns) {
+                if !opts.dry_run {
+                    let _ = self.db.increment_metric_counter(METRIC_SYNC_ERRORS, 1);
+                }
+                return Err(e);
+            }
+        } else if let Some(ov_rec) = self.db.get_default_vault_overlay()? {
+            if !opts.dry_run {
+                let _ = self.db.increment_metric_counter(METRIC_SYNC_ERRORS, 1);
+            }
+            return Err(CoreError::VaultLocked {
+                folder: ov_rec.vault_id,
+                reason: ov_rec
+                    .lock_reason
+                    .unwrap_or_else(|| "vault_locked".to_string()),
+            });
+        }
+
+        let res = self.sync_once_inner(opts);
+        if let Err(ref e) = res {
+            if !opts.dry_run && !matches!(e, CoreError::SyncPaused { .. }) {
+                let _ = self.db.increment_metric_counter(METRIC_SYNC_ERRORS, 1);
+            }
+        }
+        res
+    }
+
+    fn sync_once_inner(&mut self, opts: SyncRunOptions) -> Result<DiskSyncReport, CoreError> {
         let drive_id = self.db.active_drive_id().to_string();
         let effective_ignore =
             load_ignore_rules(&self.config.root_dir, &self.config.sync_config.ignore_rules)?;
@@ -2057,6 +2277,13 @@ impl DiskSyncClient {
                         )
                     })
                     .or_else(|| {
+                        self.personal_vault
+                            .as_ref()
+                            .filter(|pv| pv.is_encrypted_path(&item.path))
+                            .and_then(|pv| pv.encrypt_rel_path_unlocked(&item.path).ok())
+                            .map(|rp| (rp, None))
+                    })
+                    .or_else(|| {
                         self.config
                             .vault_keyring
                             .as_ref()
@@ -2133,53 +2360,83 @@ impl DiskSyncClient {
             }
         }
         let mut remote_item_by_plain: BTreeMap<String, String> = BTreeMap::new();
-        let mut remote_snap = if let Some(ring) = &self.config.vault_keyring {
-            let mut decoded_snap = BTreeMap::new();
-            for (raw_path, mut entry) in raw_remote_snap {
-                if ring.is_path_in_vault(&raw_path) {
-                    let plain_path = ring.decrypt_rel_path(&raw_path)?;
-                    entry.path = plain_path.clone();
-                    if entry.kind == EntryKind::File {
-                        let matched_unchanged = entry
-                            .item_id
-                            .as_deref()
-                            .and_then(|id| {
-                                let t = tracked_by_id.get(id)?;
-                                let vm = vault_meta_by_id.get(id)?;
-                                Some((t, vm))
-                            })
-                            .filter(|(t, vm)| {
-                                t.etag == entry.etag
-                                    && Some(vm.remote_ciphertext_qxh.as_str())
-                                        == entry.hash.as_deref()
-                            });
-                        if let Some((t, _)) = matched_unchanged {
-                            entry.hash = t.quickxorhash.clone();
-                            entry.size = t.size;
-                        } else if let Some(ct_qxh) = entry.hash.take() {
-                            entry.hash = Some(format!("vault-ct:{ct_qxh}"));
+        let mut remote_snap =
+            if self.personal_vault.is_some() || self.config.vault_keyring.is_some() {
+                let mut decoded_snap = BTreeMap::new();
+                for (raw_path, mut entry) in raw_remote_snap {
+                    let maybe_plain = if let Some(ref pv) = self.personal_vault {
+                        if pv.is_encrypted_path(&raw_path) {
+                            Some(pv.decrypt_rel_path_unlocked(&raw_path)?)
+                        } else {
+                            None
                         }
+                    } else {
+                        None
                     }
-                    if let Some(id) = entry.item_id.clone() {
-                        remote_item_by_plain.insert(plain_path.clone(), id);
+                    .or_else(|| {
+                        self.config
+                            .vault_keyring
+                            .as_ref()
+                            .filter(|ring| ring.is_path_in_vault(&raw_path))
+                            .and_then(|ring| ring.decrypt_rel_path(&raw_path).ok())
+                    });
+                    let decoded_plain = match maybe_plain {
+                        Some(p) => Some(p),
+                        None => {
+                            if let Some(ref ring) = self.config.vault_keyring {
+                                if ring.is_path_in_vault(&raw_path) {
+                                    Some(ring.decrypt_rel_path(&raw_path)?)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(plain_path) = decoded_plain {
+                        entry.path = plain_path.clone();
+                        if entry.kind == EntryKind::File {
+                            let matched_unchanged = entry
+                                .item_id
+                                .as_deref()
+                                .and_then(|id| {
+                                    let t = tracked_by_id.get(id)?;
+                                    let vm = vault_meta_by_id.get(id)?;
+                                    Some((t, vm))
+                                })
+                                .filter(|(t, vm)| {
+                                    t.etag == entry.etag
+                                        && Some(vm.remote_ciphertext_qxh.as_str())
+                                            == entry.hash.as_deref()
+                                });
+                            if let Some((t, _)) = matched_unchanged {
+                                entry.hash = t.quickxorhash.clone();
+                                entry.size = t.size;
+                            } else if let Some(ct_qxh) = entry.hash.take() {
+                                entry.hash = Some(format!("vault-ct:{ct_qxh}"));
+                            }
+                        }
+                        if let Some(id) = entry.item_id.clone() {
+                            remote_item_by_plain.insert(plain_path.clone(), id);
+                        }
+                        decoded_snap.insert(plain_path, entry);
+                    } else {
+                        if let Some(id) = entry.item_id.clone() {
+                            remote_item_by_plain.insert(raw_path.clone(), id);
+                        }
+                        decoded_snap.insert(raw_path, entry);
                     }
-                    decoded_snap.insert(plain_path, entry);
-                } else {
-                    if let Some(id) = entry.item_id.clone() {
-                        remote_item_by_plain.insert(raw_path.clone(), id);
-                    }
-                    decoded_snap.insert(raw_path, entry);
                 }
-            }
-            decoded_snap
-        } else {
-            for (p, e) in &raw_remote_snap {
-                if let Some(id) = &e.item_id {
-                    remote_item_by_plain.insert(p.clone(), id.clone());
+                decoded_snap
+            } else {
+                for (p, e) in &raw_remote_snap {
+                    if let Some(id) = &e.item_id {
+                        remote_item_by_plain.insert(p.clone(), id.clone());
+                    }
                 }
-            }
-            raw_remote_snap
-        };
+                raw_remote_snap
+            };
         if !self.config.enforce_checkout_locks || !self.config.enforce_retention_labels {
             for entry in remote_snap.values_mut() {
                 if !self.config.enforce_checkout_locks {
@@ -2341,6 +2598,7 @@ impl DiskSyncClient {
             && opts.crash_after_download_bytes.is_none()
             && !self.config.files_on_demand
             && self.config.vault_keyring.is_none()
+            && self.personal_vault.is_none()
             && !self.config.semantic_merge
             && self.config.current_user_id.is_none();
 
@@ -2467,12 +2725,7 @@ impl DiskSyncClient {
                                     self.db.upsert_item(&tracked)?;
                                     if self.is_vault_path(path) {
                                         if let Some(remote_p) = di.relative_path() {
-                                            let kid = self
-                                                .config
-                                                .vault_keyring
-                                                .as_ref()
-                                                .map(|r| r.active_key().key_id_hex())
-                                                .unwrap_or_default();
+                                            let kid = self.active_vault_key_id_hex();
                                             let existing_qxh =
                                                 di.quick_xor_hash().unwrap_or_default().to_string();
                                             self.db.upsert_vault_item_meta(&VaultItemMeta {
@@ -2636,9 +2889,11 @@ impl DiskSyncClient {
         let now_ns = current_time_ns();
         let mut upserts = Vec::with_capacity(batch_len);
         let mut audit_details: Vec<(String, String, String)> = Vec::with_capacity(batch_len);
+        let mut total_downloaded_bytes = 0u64;
 
         for (job, res) in outcomes {
             let dl = res?;
+            total_downloaded_bytes = total_downloaded_bytes.saturating_add(dl.bytes_written);
             if job.prev_exec {
                 apply_executable_bit(&job.local_path, true)?;
             }
@@ -2713,6 +2968,10 @@ impl DiskSyncClient {
             .collect();
         self.db
             .commit_sync_batch(&upserts, &[], None, &audit_refs)?;
+        if total_downloaded_bytes > 0 {
+            self.db
+                .increment_metric_counter(METRIC_BYTES_DOWNLOADED, total_downloaded_bytes)?;
+        }
 
         *concurrent_transfers += batch_len;
         Ok(Some(batch_len))
@@ -2808,10 +3067,12 @@ impl DiskSyncClient {
         let mut conflict_paths: Vec<String> = Vec::new();
         let mut locked_paths: Vec<(String, Option<u64>, String)> = Vec::new();
         let mut uploaded_cas_paths: Vec<(String, PathBuf)> = Vec::new();
+        let mut total_uploaded_bytes = 0u64;
 
         for (job, res) in outcomes {
             match res {
                 Ok((di, size)) => {
+                    total_uploaded_bytes = total_uploaded_bytes.saturating_add(size);
                     let tracked = self.drive_item_to_tracked(
                         &di,
                         &job.path,
@@ -2855,6 +3116,10 @@ impl DiskSyncClient {
                 .collect();
             self.db
                 .commit_sync_batch(&upserts, &[], None, &audit_refs)?;
+            if total_uploaded_bytes > 0 {
+                self.db
+                    .increment_metric_counter(METRIC_BYTES_UPLOADED, total_uploaded_bytes)?;
+            }
             for (p, lp) in &uploaded_cas_paths {
                 self.record_cas_file(p, lp)?;
                 if self.clear_locked_item_if_present(p)? {
@@ -3247,7 +3512,13 @@ impl DiskSyncClient {
         if item.is_executable {
             apply_executable_bit(&local_path, true)?;
         }
-        self.record_cas_file(rel_path, &local_path)?;
+        if !self.is_personal_vault_path(rel_path) {
+            self.record_cas_file(rel_path, &local_path)?;
+        }
+        if !self.is_vault_path(rel_path) && dl.bytes_written > 0 {
+            self.db
+                .increment_metric_counter(METRIC_BYTES_DOWNLOADED, dl.bytes_written)?;
+        }
 
         if item.placeholder_state.is_cloud_only() {
             item.placeholder_state = PlaceholderState::Hydrated;
@@ -3373,12 +3644,7 @@ impl DiskSyncClient {
                     self.db.upsert_item(&tracked)?;
                     if self.is_vault_path(path) {
                         if let Some(remote_p) = di.relative_path() {
-                            let kid = self
-                                .config
-                                .vault_keyring
-                                .as_ref()
-                                .map(|r| r.active_key().key_id_hex())
-                                .unwrap_or_default();
+                            let kid = self.active_vault_key_id_hex();
                             self.db.upsert_vault_item_meta(&VaultItemMeta {
                                 item_id: tracked.item_id.clone(),
                                 remote_path: remote_p,
@@ -3412,12 +3678,7 @@ impl DiskSyncClient {
                 );
                 self.db.upsert_item(&tracked)?;
                 if self.is_vault_path(path) {
-                    let kid = self
-                        .config
-                        .vault_keyring
-                        .as_ref()
-                        .map(|r| r.active_key().key_id_hex())
-                        .unwrap_or_default();
+                    let kid = self.active_vault_key_id_hex();
                     self.db.upsert_vault_item_meta(&VaultItemMeta {
                         item_id: tracked.item_id.clone(),
                         remote_path,
@@ -3473,8 +3734,12 @@ impl DiskSyncClient {
                             plain_override,
                         );
                         self.db.upsert_item(&tracked)?;
-                        if let Ok(lp) = resolve_local_path_nfc_aware(&self.config.root_dir, path) {
-                            self.record_cas_file(&nfc_tracked_path, &lp)?;
+                        if !self.is_personal_vault_path(path) {
+                            if let Ok(lp) =
+                                resolve_local_path_nfc_aware(&self.config.root_dir, path)
+                            {
+                                self.record_cas_file(&nfc_tracked_path, &lp)?;
+                            }
                         }
                         if self.clear_locked_item_if_present(path)? {
                             *locked_items_recovered += 1;
@@ -3527,6 +3792,9 @@ impl DiskSyncClient {
                         label_name, reason, ..
                     }) => {
                         retention_locked_paths.push(path.clone());
+                        let _ = self
+                            .db
+                            .increment_metric_counter(METRIC_SHAREPOINT_RETENTION_BLOCKED, 1);
                         self.db.append_audit(
                             "sharepoint_retention_locked",
                             Some(path),
@@ -3610,12 +3878,7 @@ impl DiskSyncClient {
                         self.db.upsert_item(&tracked)?;
                         if self.is_vault_path(path) {
                             if let Some(remote_p) = di.relative_path() {
-                                let kid = self
-                                    .config
-                                    .vault_keyring
-                                    .as_ref()
-                                    .map(|r| r.active_key().key_id_hex())
-                                    .unwrap_or_default();
+                                let kid = self.active_vault_key_id_hex();
                                 self.db.upsert_vault_item_meta(&VaultItemMeta {
                                     item_id: resolved_id.clone(),
                                     remote_path: remote_p,
@@ -3707,7 +3970,13 @@ impl DiskSyncClient {
                     if prev_exec {
                         apply_executable_bit(&local_path, true)?;
                     }
-                    self.record_cas_file(path, &local_path)?;
+                    if !self.is_personal_vault_path(path) {
+                        self.record_cas_file(path, &local_path)?;
+                    }
+                    if !is_vault && dl.bytes_written > 0 {
+                        self.db
+                            .increment_metric_counter(METRIC_BYTES_DOWNLOADED, dl.bytes_written)?;
+                    }
                     let placeholder = existing
                         .as_ref()
                         .map(|t| t.placeholder_state)
@@ -3957,6 +4226,9 @@ impl DiskSyncClient {
                             label_name, reason, ..
                         }) => {
                             retention_locked_paths.push(from.clone());
+                            let _ = self
+                                .db
+                                .increment_metric_counter(METRIC_SHAREPOINT_RETENTION_BLOCKED, 1);
                             self.db.append_audit(
                                 "sharepoint_retention_locked",
                                 Some(from),
@@ -4119,6 +4391,9 @@ impl DiskSyncClient {
                             label_name, reason, ..
                         }) => {
                             retention_locked_paths.push(from.clone());
+                            let _ = self
+                                .db
+                                .increment_metric_counter(METRIC_SHAREPOINT_RETENTION_BLOCKED, 1);
                             self.db.append_audit(
                                 "sharepoint_retention_locked",
                                 Some(from),
@@ -4230,6 +4505,9 @@ impl DiskSyncClient {
                             label_name, reason, ..
                         }) => {
                             retention_locked_paths.push(path.clone());
+                            let _ = self
+                                .db
+                                .increment_metric_counter(METRIC_SHAREPOINT_RETENTION_BLOCKED, 1);
                             self.db.append_audit(
                                 "sharepoint_retention_locked",
                                 Some(path),
@@ -4597,6 +4875,9 @@ impl DiskSyncClient {
                 reason,
             } => {
                 retention_locked_paths.push(path.clone());
+                let _ = self
+                    .db
+                    .increment_metric_counter(METRIC_SHAREPOINT_RETENTION_BLOCKED, 1);
                 self.db.append_audit(
                     "sharepoint_retention_locked",
                     Some(path),
@@ -4691,6 +4972,9 @@ impl DiskSyncClient {
                 );
                 self.db.upsert_item(&tracked)?;
                 self.record_cas_file(target_path, &dst_disk)?;
+                let _ = self
+                    .db
+                    .increment_metric_counter(METRIC_CONFLICTS_AUTO_MERGED, 1);
                 self.db.append_audit(
                     "semantic_merge_resolved",
                     Some(target_path),
@@ -4890,7 +5174,7 @@ impl DiskSyncClient {
     #[allow(clippy::too_many_arguments)]
     fn download_and_decrypt_vault_file(
         &mut self,
-        _rel_path: &str,
+        rel_path: &str,
         item_id: &str,
         remote_enc_path: &str,
         local_path: &Path,
@@ -4898,13 +5182,6 @@ impl DiskSyncClient {
         resume_etag: Option<&str>,
         crash_after_download_bytes: Option<u64>,
     ) -> Result<ResumableDownloadResult, CoreError> {
-        let ring = self
-            .config
-            .vault_keyring
-            .as_ref()
-            .ok_or_else(|| CoreError::VaultCrypto("vault keyring missing".into()))?
-            .clone();
-
         if let Some(parent) = local_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -4923,14 +5200,57 @@ impl DiskSyncClient {
         )?;
         let ciphertext = fs::read(&ct_tmp)?;
         let _ = fs::remove_file(&ct_tmp);
+        if !ciphertext.is_empty() {
+            let _ = self
+                .db
+                .increment_metric_counter(METRIC_BYTES_DOWNLOADED, ciphertext.len() as u64);
+        }
 
-        let plaintext = ring.decrypt_bytes(&ciphertext, remote_enc_path)?;
+        let (plaintext, key_id_hex, used_personal_vault) =
+            if let Some(ref pv) = self.personal_vault {
+                if pv.is_encrypted_path(rel_path) {
+                    let pt =
+                        pv.decrypt_bytes_unlocked(remote_enc_path, &ciphertext, expected_ct_qxh)?;
+                    (pt, pv.key_id_hex().to_string(), true)
+                } else {
+                    let ring =
+                        self.config.vault_keyring.as_ref().ok_or_else(|| {
+                            CoreError::VaultCrypto("vault keyring missing".into())
+                        })?;
+                    let pt = ring.decrypt_bytes(&ciphertext, remote_enc_path)?;
+                    let key_id_bytes = VaultKeyRing::inspect_key_id(&ciphertext)?;
+                    let mut kid = String::with_capacity(16);
+                    for b in key_id_bytes {
+                        kid.push_str(&format!("{b:02x}"));
+                    }
+                    (pt, kid, false)
+                }
+            } else {
+                let ring = self
+                    .config
+                    .vault_keyring
+                    .as_ref()
+                    .ok_or_else(|| CoreError::VaultCrypto("vault keyring missing".into()))?;
+                let pt = ring.decrypt_bytes(&ciphertext, remote_enc_path)?;
+                let key_id_bytes = VaultKeyRing::inspect_key_id(&ciphertext)?;
+                let mut kid = String::with_capacity(16);
+                for b in key_id_bytes {
+                    kid.push_str(&format!("{b:02x}"));
+                }
+                (pt, kid, false)
+            };
+
         let plain_qxh = quickxorhash_base64(&plaintext);
         let cipher_qxh = quickxorhash_base64(&ciphertext);
-        let key_id_bytes = VaultKeyRing::inspect_key_id(&ciphertext)?;
-        let mut key_id_hex = String::with_capacity(16);
-        for b in key_id_bytes {
-            key_id_hex.push_str(&format!("{b:02x}"));
+
+        // Cache ONLY authenticated ciphertext in FastCDC CAS when Personal Vault + CAS are enabled.
+        if used_personal_vault {
+            if let (Some(ref cas), Some(ref pv)) = (&self.cas_store, &self.personal_vault) {
+                let drive_id = self.db.active_drive_id().to_string();
+                let cdc_cfg = build_crypt_fastcdc_config(pv.record().chunk_size)?;
+                let _ =
+                    store_chunked_bytes(cas, &drive_id, remote_enc_path, &ciphertext, &cdc_cfg)?;
+            }
         }
 
         // Atomically swap decrypted plaintext onto disk without touching target on tamper!
@@ -4974,6 +5294,130 @@ impl DiskSyncClient {
                 path: rel_path.to_string(),
                 reason: "refusing to upload non-regular file or symlink".into(),
             });
+        }
+
+        if let Some(pv) = self.personal_vault.clone() {
+            if pv.is_encrypted_path(rel_path) {
+                let plaintext = fs::read(&local_path)?;
+                let plain_size = plaintext.len() as u64;
+                let plain_hash = quickxorhash_base64(&plaintext);
+                let (remote_enc_path, ciphertext, cipher_hash) =
+                    pv.encrypt_bytes_unlocked(rel_path, &plaintext)?;
+                let cipher_size = ciphertext.len() as u64;
+
+                let item = if cipher_size <= self.graph.config().simple_upload_max_bytes {
+                    let it = self.graph.simple_upload_bytes(
+                        &remote_enc_path,
+                        &ciphertext,
+                        if_match_etag,
+                    )?;
+                    if let Some(remote_hash) = it.quick_xor_hash() {
+                        if remote_hash != cipher_hash {
+                            return Err(CoreError::HashMismatch {
+                                path: rel_path.to_string(),
+                                expected: cipher_hash,
+                                actual: remote_hash.to_string(),
+                            });
+                        }
+                    }
+                    self.db.append_audit(
+                        "upload_simple",
+                        Some(rel_path),
+                        Some(&it.id),
+                        &format!(
+                            "uploaded ODC1 vault file ({plain_size} plaintext bytes -> {cipher_size} encrypted bytes)"
+                        ),
+                    )?;
+                    it
+                } else {
+                    let chunk_size = self.graph.config().upload_chunk_size;
+                    let session = self
+                        .graph
+                        .create_upload_session(&remote_enc_path, if_match_etag)?;
+                    let mut session_state = UploadSessionState::start(
+                        remote_enc_path.clone(),
+                        &session,
+                        cipher_size,
+                        chunk_size,
+                        cipher_hash.clone(),
+                    )?;
+                    let mut final_item = None;
+                    while let Some(range) = session_state.next_chunk() {
+                        let start = usize::try_from(range.start).map_err(|_| {
+                            CoreError::InvalidRange("vault chunk offset exceeds usize".into())
+                        })?;
+                        let end = usize::try_from(range.end_inclusive).map_err(|_| {
+                            CoreError::InvalidRange("vault chunk end exceeds usize".into())
+                        })?;
+                        let slice = ciphertext.get(start..=end).ok_or_else(|| {
+                            CoreError::InvalidRange("vault chunk range out of bounds".into())
+                        })?;
+                        let resp = self.graph.upload_chunk(
+                            &session_state.upload_url,
+                            range,
+                            cipher_size,
+                            slice,
+                        )?;
+                        match resp {
+                            UploadChunkResponse::Accepted {
+                                next_expected_ranges,
+                            } => {
+                                session_state.apply_response(UploadChunkResponse::Accepted {
+                                    next_expected_ranges,
+                                })?;
+                            }
+                            UploadChunkResponse::Completed { item } => {
+                                let cloned = (*item).clone();
+                                session_state
+                                    .apply_response(UploadChunkResponse::Completed { item })?;
+                                final_item = Some(cloned);
+                            }
+                        }
+                        *chunks_uploaded += 1;
+                    }
+                    let it = match final_item {
+                        Some(it) => it,
+                        None => self.graph.get_item_by_path(&remote_enc_path)?,
+                    };
+                    self.db.append_audit(
+                        "upload_chunked_complete",
+                        Some(rel_path),
+                        Some(&it.id),
+                        &format!(
+                            "completed chunked ODC1 vault upload ({plain_size} plaintext -> {cipher_size} encrypted bytes)"
+                        ),
+                    )?;
+                    it
+                };
+
+                if cipher_size > 0 {
+                    let _ = self
+                        .db
+                        .increment_metric_counter(METRIC_BYTES_UPLOADED, cipher_size);
+                }
+                if let Some(ref cas) = self.cas_store {
+                    let drive_id = self.db.active_drive_id().to_string();
+                    let cdc_cfg = build_crypt_fastcdc_config(pv.record().chunk_size)?;
+                    let _ = store_chunked_bytes(
+                        cas,
+                        &drive_id,
+                        &remote_enc_path,
+                        &ciphertext,
+                        &cdc_cfg,
+                    )?;
+                }
+                self.db.upsert_vault_item_meta(&VaultItemMeta {
+                    item_id: item.id.clone(),
+                    remote_path: remote_enc_path,
+                    remote_ciphertext_qxh: cipher_hash,
+                    key_id_hex: pv.key_id_hex().to_string(),
+                })?;
+
+                return Ok(UploadOutcome::Completed {
+                    item: Box::new(item),
+                    plain_override: Some((plain_hash, plain_size)),
+                });
+            }
         }
 
         if let Some(ring) = self.config.vault_keyring.clone() {
@@ -5071,6 +5515,11 @@ impl DiskSyncClient {
                     it
                 };
 
+                if cipher_size > 0 {
+                    let _ = self
+                        .db
+                        .increment_metric_counter(METRIC_BYTES_UPLOADED, cipher_size);
+                }
                 self.db.upsert_vault_item_meta(&VaultItemMeta {
                     item_id: item.id.clone(),
                     remote_path: remote_enc_path,
@@ -5106,6 +5555,11 @@ impl DiskSyncClient {
                         actual: remote_hash.to_string(),
                     });
                 }
+            }
+            if total_size > 0 {
+                let _ = self
+                    .db
+                    .increment_metric_counter(METRIC_BYTES_UPLOADED, total_size);
             }
             self.db.append_audit(
                 "upload_simple",
@@ -5253,6 +5707,11 @@ impl DiskSyncClient {
         };
 
         let _ = self.db.remove_pending_upload(rel_path)?;
+        if total_size > 0 {
+            let _ = self
+                .db
+                .increment_metric_counter(METRIC_BYTES_UPLOADED, total_size);
+        }
         self.db.append_audit(
             "upload_chunked_complete",
             Some(rel_path),
@@ -5697,4 +6156,18 @@ fn resolve_local_path_nfc_aware(root: &Path, rel_path: &str) -> Result<PathBuf, 
         }
     }
     Ok(direct)
+}
+
+fn load_personal_vault_best_effort(db: &mut SyncDb, now_ns: i64) -> Option<PersonalVaultOverlay> {
+    match PersonalVaultOverlay::open_if_configured(db, now_ns) {
+        Ok(Some(pv)) => Some(pv),
+        Ok(None) => None,
+        Err(_) => {
+            // Session key missing/insecure: re-open the now-locked record cleanly so callers
+            // receive `VaultLocked` and can call `unlock_personal_vault`.
+            PersonalVaultOverlay::open_if_configured(db, now_ns)
+                .ok()
+                .flatten()
+        }
+    }
 }

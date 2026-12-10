@@ -430,3 +430,143 @@ fn cli_exposes_sync_all_status_all_cdc_and_unicode_validation() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_exposes_vault_lifecycle_pause_resume_throttle_and_prometheus_metrics() {
+    let dir = temp_dir("pass10-cli");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let dir_str = dir.to_str().expect("utf8");
+
+    // 1. vault-init -> vault-verify -> vault-lock -> vault-verify (fails locked) -> vault-unlock (wrong fails, right succeeds) -> vault-verify (ok)
+    let init = Command::new(bin())
+        .args([
+            "vault-init",
+            "--local",
+            dir_str,
+            "--folder",
+            "Personal Vault",
+            "--passphrase",
+            "cli-pass-10",
+            "--kdf-iterations",
+            "64",
+            "--auto-lock-secs",
+            "600",
+            "--json",
+        ])
+        .output()
+        .expect("vault-init");
+    assert!(
+        init.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let init_json: serde_json::Value = serde_json::from_slice(&init.stdout).expect("init json");
+    assert_eq!(init_json["is_locked"].as_bool(), Some(false));
+
+    let v1 = Command::new(bin())
+        .args(["vault-verify", "--local", dir_str, "--json"])
+        .output()
+        .expect("vault-verify 1");
+    assert!(v1.status.success());
+
+    let lk = Command::new(bin())
+        .args(["vault-lock", "--local", dir_str, "--json"])
+        .output()
+        .expect("vault-lock");
+    assert!(lk.status.success());
+    let lk_json: serde_json::Value = serde_json::from_slice(&lk.stdout).expect("lock json");
+    assert_eq!(lk_json["is_locked"].as_bool(), Some(true));
+
+    // Locked vault-verify must refuse with non-zero exit code.
+    let v_locked = Command::new(bin())
+        .args(["vault-verify", "--local", dir_str, "--json"])
+        .output()
+        .expect("vault-verify locked");
+    assert!(!v_locked.status.success());
+
+    // Wrong passphrase rejected.
+    let bad_unlk = Command::new(bin())
+        .args([
+            "vault-unlock",
+            "--local",
+            dir_str,
+            "--passphrase",
+            "wrong-pass",
+        ])
+        .output()
+        .expect("vault-unlock bad");
+    assert!(!bad_unlk.status.success());
+
+    // Correct passphrase unlocks.
+    let ok_unlk = Command::new(bin())
+        .args([
+            "vault-unlock",
+            "--local",
+            dir_str,
+            "--passphrase",
+            "cli-pass-10",
+            "--json",
+        ])
+        .output()
+        .expect("vault-unlock ok");
+    assert!(ok_unlk.status.success());
+    let unlk_json: serde_json::Value = serde_json::from_slice(&ok_unlk.stdout).expect("unlk json");
+    assert_eq!(unlk_json["is_locked"].as_bool(), Some(false));
+
+    // 2. throttle + pause + resume persistence
+    let th = Command::new(bin())
+        .args([
+            "throttle",
+            "--local",
+            dir_str,
+            "--schedule",
+            "mon-fri@09:00-18:00=256K/1M;default=unlimited",
+            "--json",
+        ])
+        .output()
+        .expect("throttle");
+    assert!(th.status.success());
+
+    let p = Command::new(bin())
+        .args([
+            "pause",
+            "--local",
+            dir_str,
+            "--reason",
+            "video-call",
+            "--json",
+        ])
+        .output()
+        .expect("pause");
+    assert!(p.status.success());
+    let p_json: serde_json::Value = serde_json::from_slice(&p.stdout).expect("pause json");
+    assert_eq!(p_json["paused"].as_bool(), Some(true));
+
+    // 3. metrics contains all 5 Pass 10 required Prometheus metric names + paused=1
+    let met = Command::new(bin())
+        .args(["metrics", "--local", dir_str])
+        .output()
+        .expect("metrics");
+    assert!(met.status.success());
+    let m_txt = String::from_utf8(met.stdout).expect("utf8");
+    for required in [
+        "onedrive_sync_bytes_uploaded_total",
+        "onedrive_sync_conflicts_auto_merged_total",
+        "onedrive_sharepoint_retention_blocked_total",
+        "onedrive_cas_dedup_ratio",
+        "onedrive_sync_errors_total",
+        "onedrive_throttle_paused{drive_id=\"me\"} 1",
+    ] {
+        assert!(m_txt.contains(required), "missing metric '{required}'");
+    }
+
+    let r = Command::new(bin())
+        .args(["resume", "--local", dir_str, "--json"])
+        .output()
+        .expect("resume");
+    assert!(r.status.success());
+    let r_json: serde_json::Value = serde_json::from_slice(&r.stdout).expect("resume json");
+    assert_eq!(r_json["paused"].as_bool(), Some(false));
+
+    let _ = fs::remove_dir_all(&dir);
+}

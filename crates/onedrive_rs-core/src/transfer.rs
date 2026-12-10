@@ -98,17 +98,23 @@ impl TokenBucket {
     ///
     /// Preserves cumulative byte/wait/throttle accounting while clamping burst tokens safely.
     pub fn set_rate_bytes_per_sec(&mut self, rate_bytes_per_sec: u64) {
+        self.set_rate_with_burst(rate_bytes_per_sec, None);
+    }
+
+    /// Dynamically updates the steady-state rate and explicit burst capacity while preserving
+    /// cumulative byte, wait, and throttle-event accounting.
+    pub fn set_rate_with_burst(&mut self, rate_bytes_per_sec: u64, burst_bytes: Option<u64>) {
         self.rate_bytes_per_sec = rate_bytes_per_sec;
         if rate_bytes_per_sec == 0 {
             self.burst_bytes = 0;
             self.capacity_scaled = 0;
             self.tokens_scaled = 0;
         } else {
-            let burst = rate_bytes_per_sec.max(1);
+            let burst = burst_bytes.unwrap_or(rate_bytes_per_sec).max(1);
             let capacity_scaled = u128::from(burst).saturating_mul(NANOS_PER_SEC);
             self.burst_bytes = burst;
             self.capacity_scaled = capacity_scaled;
-            // Start the new rate window with a clean 1-second burst capacity (or clamped existing tokens).
+            // Start the new rate window with a clean burst capacity (or clamped existing tokens).
             self.tokens_scaled = if self.tokens_scaled == 0 {
                 capacity_scaled
             } else {

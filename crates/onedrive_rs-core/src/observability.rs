@@ -358,7 +358,10 @@ fn scan_doctor_tree(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if name.starts_with(".onedrive-rs-state.db") {
+        if name.starts_with(".onedrive-rs-state.db")
+            || name == ".onedrive-rs-vault.session"
+            || name == ".onedrive-rs-cas"
+        {
             continue;
         }
         let Ok(rel_os) = path.strip_prefix(root) else {
@@ -658,6 +661,15 @@ pub struct MetricsHttpServer {
 impl MetricsHttpServer {
     /// Starts a background HTTP `/metrics` & `/healthz` listener bound to `bind_addr` (e.g. `"127.0.0.1:0"`).
     pub fn start(bind_addr: &str, db_path: PathBuf) -> Result<Self, CoreError> {
+        Self::start_with_cas(bind_addr, db_path, None)
+    }
+
+    /// Starts a background HTTP `/metrics` & `/healthz` listener with an optional external CAS directory.
+    pub fn start_with_cas(
+        bind_addr: &str,
+        db_path: PathBuf,
+        cas_dir: Option<PathBuf>,
+    ) -> Result<Self, CoreError> {
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
@@ -668,7 +680,7 @@ impl MetricsHttpServer {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = handle_metrics_conn(stream, &db_path);
+                        let _ = handle_metrics_conn(stream, &db_path, cas_dir.as_deref());
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -721,7 +733,11 @@ impl Drop for MetricsHttpServer {
     }
 }
 
-fn handle_metrics_conn(mut stream: TcpStream, db_path: &Path) -> Result<(), CoreError> {
+fn handle_metrics_conn(
+    mut stream: TcpStream,
+    db_path: &Path,
+    cas_dir: Option<&Path>,
+) -> Result<(), CoreError> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -752,8 +768,7 @@ fn handle_metrics_conn(mut stream: TcpStream, db_path: &Path) -> Result<(), Core
     match path {
         "/metrics" => {
             let db = SyncDb::open(db_path)?;
-            let report = collect_status_report(&db)?;
-            let body = render_prometheus_metrics(&report);
+            let body = crate::metrics::render_combined_prometheus(&db, cas_dir)?;
             write_http_response(
                 &mut stream,
                 200,

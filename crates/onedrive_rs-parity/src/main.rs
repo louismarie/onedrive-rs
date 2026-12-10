@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod pass10_eval;
 mod pass4_eval;
 mod pass5_eval;
 mod pass6_eval;
@@ -139,11 +140,14 @@ fn eval_fixture(fixture: serde_json::Value) -> Result<(bool, String), Box<dyn st
                         Some(res) => res,
                         None => match pass8_eval::eval_pass8_fixture(other, fixture.clone()) {
                             Some(res) => res,
-                            None => match pass9_eval::eval_pass9_fixture(other, fixture) {
+                            None => match pass9_eval::eval_pass9_fixture(other, fixture.clone()) {
                                 Some(res) => res,
-                                None => {
-                                    Err(format!("unknown parity fixture kind '{other}'").into())
-                                }
+                                None => match pass10_eval::eval_pass10_fixture(other, fixture) {
+                                    Some(res) => res,
+                                    None => {
+                                        Err(format!("unknown parity fixture kind '{other}'").into())
+                                    }
+                                },
                             },
                         },
                     },

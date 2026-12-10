@@ -1,0 +1,11 @@
+{
+  "kind": "crypt_overlay_wrong_passphrase",
+  "good_passphrase": "correct-vault-passphrase-2026!",
+  "wrong_passphrases": [
+    "",
+    "correct-vault-passphrase-2026",
+    "Correct-vault-passphrase-2026!",
+    "completely-different-pass",
+    "correct-vault-passphrase-2026! "
+  ]
+}

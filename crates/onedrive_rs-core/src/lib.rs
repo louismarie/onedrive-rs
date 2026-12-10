@@ -9,6 +9,7 @@ pub mod auth;
 pub mod cas;
 pub mod cdc;
 pub mod conflict_merge;
+pub mod crypt;
 pub mod db;
 pub mod disk_sync;
 pub mod error;
@@ -16,6 +17,7 @@ pub mod graph;
 pub mod http_graph;
 pub mod journal;
 pub mod local_sync;
+pub mod metrics;
 pub mod migrate;
 pub mod observability;
 pub mod policy;
@@ -25,6 +27,7 @@ pub mod security;
 pub mod sharepoint;
 pub mod simulator;
 pub mod sync_engine;
+pub mod throttle;
 pub mod transfer;
 pub mod unicode_norm;
 pub mod vault;
@@ -62,12 +65,21 @@ pub use conflict_merge::{
     SemanticMergeOptions, SemanticMergeOutcome, SemanticMergeStats,
     DEFAULT_MAX_SEMANTIC_MERGE_BYTES,
 };
+pub use crypt::{
+    build_crypt_fastcdc_config, constant_time_eq, is_odc1_ciphertext,
+    is_url_safe_encrypted_segment, CryptChunkMode, CryptMasterKey, CryptStreamInfo,
+    DecryptedCasBlob, EncryptedCasBlob, PersonalVaultOverlay, VaultInitOptions,
+    VaultStatusSnapshot, VaultVerifyFailure, VaultVerifyReport, CRYPT_FILE_MAGIC,
+    CRYPT_FORMAT_VERSION, CRYPT_HEADER_LEN, CRYPT_SEGMENT_PREFIX, CRYPT_TRAILER_LEN,
+    DEFAULT_CRYPT_CHUNK_SIZE, DEFAULT_CRYPT_KDF_ITERATIONS, DEFAULT_CRYPT_VAULT_ID,
+    DEFAULT_PERSONAL_VAULT_AUTO_LOCK_SECS, MAX_CRYPT_CHUNK_SIZE, VAULT_SESSION_KEY_FILENAME,
+};
 pub use db::{
     current_time_ns, AuditLogEntry, CasBlobRow, CasRefRow, ConflictRecord, DriveRecord,
     LockedItemRecord, ModeMigrationItemRecord, ModeMigrationRecord, PendingDownload, PendingUpload,
     PlaceholderState, SharePointGovernanceRecord, SharePointLibraryRecord, SharedMountRecord,
-    SyncDb, TrackedItem, VaultItemMeta, VfsInodeRow, VfsPendingOpRow, DB_SCHEMA_VERSION,
-    DEFAULT_DRIVE_ID, STATE_DB_FILENAME,
+    SyncDb, ThrottleStateRecord, TrackedItem, VaultItemMeta, VaultOverlayRecord, VfsInodeRow,
+    VfsPendingOpRow, DB_SCHEMA_VERSION, DEFAULT_DRIVE_ID, STATE_DB_FILENAME,
 };
 pub use disk_sync::{
     ConflictResolutionReport, ConflictResolutionStrategy, DehydrationReport, DiskSyncClient,
@@ -95,6 +107,13 @@ pub use journal::{
 pub use local_sync::{
     load_ignore_rules, load_sync_list, scan_directory_tree, scan_directory_tree_with_report,
     sync_local_with_mock_remote, LocalSyncReport, STATE_JOURNAL_FILENAME,
+};
+pub use metrics::{
+    collect_metrics_snapshot, compute_dedup_ratio, parse_prometheus_text,
+    render_combined_prometheus, render_combined_prometheus_at, render_telemetry_prometheus,
+    CasTelemetry, DriveTelemetry, MetricsRegistry, MetricsSnapshot, ParsedPrometheusDoc,
+    PrometheusSample, METRIC_BYTES_DOWNLOADED, METRIC_BYTES_UPLOADED, METRIC_CONFLICTS_AUTO_MERGED,
+    METRIC_SHAREPOINT_RETENTION_BLOCKED, METRIC_SYNC_ERRORS,
 };
 pub use migrate::{
     path_matches_pin_rule, run_mode_migration, MigrationOptions, MigrationReport, SyncStorageMode,
@@ -138,6 +157,11 @@ pub use simulator::{MockClient, MockGraphServer, MockLocalEntry, SyncRunOutcome}
 pub use sync_engine::{
     make_conflict_copy_path, make_unicode_collision_copy_path, plan_sync, plan_three_way_sync,
     ConflictSide, EntryKind, SyncAction, SyncConfig, SyncEntry, SyncPlan, SyncState, TreeSnapshot,
+};
+pub use throttle::{
+    compute_burst_bytes, PauseStatus, ScheduledBandwidthThrottler, ThrottleConfig,
+    ThrottleDecision, ThrottleOutcome, ThrottlerSnapshot, DEFAULT_THROTTLE_BURST_MS,
+    MAX_THROTTLE_BURST_MS,
 };
 pub use transfer::{
     BandwidthSchedule, BandwidthWindow, EffectiveBandwidthLimit, RateLimiter, RateLimiterStats,

@@ -1,0 +1,4 @@
+{
+  "kind": "personal_vault_inactivity_autolock",
+  "auto_lock_secs": 300
+}

@@ -558,6 +558,7 @@ impl IgnoreRules {
                     || seg == ".onedrive-rs-state.db-shm"
                     || seg == ".onedrive-rs-state.db-journal"
                     || seg == ".onedrive-rs-cas"
+                    || seg == ".onedrive-rs-vault.session"
                     || seg.starts_with(".onedrive-rs-tmp-")
                     || seg == ".onedriveignore"
                     || seg == "sync_list"

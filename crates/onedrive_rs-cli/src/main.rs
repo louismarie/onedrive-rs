@@ -2,19 +2,23 @@
 
 use clap::{Parser, Subcommand};
 use onedrive_rs_core::{
-    collect_all_accounts_status, collect_status_report, load_chunked_manifest, load_ignore_rules,
-    quickxorhash_file, reconstruct_to_file, redact_secrets, render_prometheus_metrics, run_doctor,
-    run_watch_loop, store_chunked_file, sync_local_with_mock_remote, three_way_semantic_merge,
-    validate_directory_tree, AccountsConfig, BandwidthSchedule, ConflictResolutionStrategy,
-    ContentAddressedStore, CredentialStore, DiskSyncClient, DiskSyncConfig, DriveTarget,
-    FastCdcConfig, HttpGraphClient, HttpGraphConfig, IgnoreRules, MassDeletePolicy,
-    MetricsHttpServer, MigrationOptions, MultiAccountOrchestrator, ScrubOptions,
-    SemanticMergeFormat, SemanticMergeOptions, SemanticMergeOutcome, SharePointLibraryBinding,
-    SharePointOrgBinder, SyncAction, SyncAllOptions, SyncConfig, SyncDb, SyncList, SyncRunOptions,
-    SyncStorageMode, VaultKey, VaultKeyRing, WatchConfig, WatchShutdownToken, DEFAULT_CDC_AVG_SIZE,
-    DEFAULT_CDC_MAX_SIZE, DEFAULT_CDC_MIN_SIZE, DEFAULT_CDC_NORMALIZATION_LEVEL, DEFAULT_DRIVE_ID,
-    DEFAULT_GRAPH_BASE_URL, DEFAULT_MASS_DELETE_MIN_FILES, DEFAULT_MAX_CONCURRENT_TRANSFERS,
-    STATE_DB_FILENAME,
+    collect_all_accounts_status, collect_status_report, current_time_ns, load_chunked_manifest,
+    load_ignore_rules, quickxorhash_file, reconstruct_to_file, redact_secrets,
+    render_combined_prometheus, run_doctor, run_watch_loop, store_chunked_file,
+    sync_local_with_mock_remote, three_way_semantic_merge, validate_directory_tree, AccountsConfig,
+    BandwidthSchedule, ConflictResolutionStrategy, ContentAddressedStore, CredentialStore,
+    DiskSyncClient, DiskSyncConfig, DriveTarget, FastCdcConfig, HttpGraphClient, HttpGraphConfig,
+    IgnoreRules, MassDeletePolicy, MetricsHttpServer, MigrationOptions, MultiAccountOrchestrator,
+    PersonalVaultOverlay, ScheduledBandwidthThrottler, ScrubOptions, SemanticMergeFormat,
+    SemanticMergeOptions, SemanticMergeOutcome, SharePointLibraryBinding, SharePointOrgBinder,
+    SyncAction, SyncAllOptions, SyncConfig, SyncDb, SyncList, SyncRunOptions, SyncStorageMode,
+    ThrottleConfig, VaultInitOptions, VaultKey, VaultKeyRing, WatchConfig, WatchShutdownToken,
+    DEFAULT_CDC_AVG_SIZE, DEFAULT_CDC_MAX_SIZE, DEFAULT_CDC_MIN_SIZE,
+    DEFAULT_CDC_NORMALIZATION_LEVEL, DEFAULT_CRYPT_CHUNK_SIZE, DEFAULT_CRYPT_KDF_ITERATIONS,
+    DEFAULT_CRYPT_VAULT_ID, DEFAULT_DRIVE_ID, DEFAULT_GRAPH_BASE_URL,
+    DEFAULT_MASS_DELETE_MIN_FILES, DEFAULT_MAX_CONCURRENT_TRANSFERS,
+    DEFAULT_PERSONAL_VAULT_AUTO_LOCK_SECS, DEFAULT_THROTTLE_BURST_MS, STATE_DB_FILENAME,
+    VAULT_SESSION_KEY_FILENAME,
 };
 use serde::Serialize;
 use std::fs;
@@ -617,6 +621,10 @@ enum Command {
         #[arg(long)]
         db: Option<PathBuf>,
 
+        /// Optional Content-Addressed Store directory for live CAS deduplication ratio reporting
+        #[arg(long)]
+        cas_dir: Option<PathBuf>,
+
         /// Optional TCP bind address to serve live HTTP `/metrics` & `/healthz` (e.g. `127.0.0.1:9108`)
         #[arg(long)]
         listen: Option<String>,
@@ -901,6 +909,255 @@ enum Command {
         drive_id: String,
 
         /// Output structured JSON governance snapshot
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Initialize a zero-knowledge client-side encrypted folder overlay & Personal Vault
+    VaultInit {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Designated OneDrive folder(s) to encrypt transparently (repeatable; defaults to `Personal Vault`)
+        #[arg(long = "folder")]
+        folders: Vec<String>,
+
+        /// Vault passphrase (prefer `--passphrase-file` or `ONEDRIVE_VAULT_PASSPHRASE` in production)
+        #[arg(long)]
+        passphrase: Option<String>,
+
+        /// Path to a `0600` file containing the vault passphrase
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+
+        /// Personal Vault inactivity auto-lock timeout in seconds (default: 1200 = 20 min)
+        #[arg(long, default_value_t = DEFAULT_PERSONAL_VAULT_AUTO_LOCK_SECS)]
+        auto_lock_secs: u64,
+
+        /// Encrypted stream chunk size in bytes (default: 65536)
+        #[arg(long, default_value_t = DEFAULT_CRYPT_CHUNK_SIZE)]
+        chunk_size: u32,
+
+        /// Disable FastCDC keyed-convergent dedup mode and use randomized fixed chunks instead
+        #[arg(long)]
+        no_dedup: bool,
+
+        /// PBKDF2-HMAC-SHA256 derivation iterations
+        #[arg(long, default_value_t = DEFAULT_CRYPT_KDF_ITERATIONS)]
+        kdf_iterations: u32,
+
+        /// Initialize the Personal Vault in the locked state
+        #[arg(long)]
+        locked: bool,
+
+        /// Logical vault identifier (default: `personal-vault`)
+        #[arg(long, default_value = DEFAULT_CRYPT_VAULT_ID)]
+        vault_id: String,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Output structured JSON vault status
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Immediately lock the Personal Vault and wipe its ephemeral session key
+    VaultLock {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Optional audit reason recorded on lock (default: `manual_lock`)
+        #[arg(long, default_value = "manual_lock")]
+        reason: String,
+
+        /// Optional logical vault identifier
+        #[arg(long)]
+        vault_id: Option<String>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Output structured JSON vault status
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Unlock the Personal Vault using its passphrase (strictly rejects wrong passphrases)
+    VaultUnlock {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Vault passphrase (or use `--passphrase-file` / `ONEDRIVE_VAULT_PASSPHRASE`)
+        #[arg(long)]
+        passphrase: Option<String>,
+
+        /// Path to a `0600` file containing the vault passphrase
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+
+        /// Optional logical vault identifier
+        #[arg(long)]
+        vault_id: Option<String>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Output structured JSON vault status
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Verify encrypted Personal Vault manifest, deterministic filenames, QuickXorHash & ODC1 AEAD tags
+    VaultVerify {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Optional Content-Addressed Store directory holding encrypted ciphertext blobs
+        #[arg(long)]
+        cas_dir: Option<PathBuf>,
+
+        /// Optional logical vault identifier
+        #[arg(long)]
+        vault_id: Option<String>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Output structured JSON verification report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Persistently pause synchronization across daemon restarts (indefinitely or for `--duration-secs`)
+    Pause {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Optional human-readable pause reason (e.g. `metered_network`, `meeting`)
+        #[arg(long)]
+        reason: Option<String>,
+
+        /// Optional timed pause duration in seconds before automatic resume
+        #[arg(long)]
+        duration_secs: Option<u64>,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Output structured JSON pause status
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Persistently resume a paused synchronization drive
+    Resume {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Output structured JSON pause status
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Configure or inspect the persistent scheduled token-bucket bandwidth throttler
+    Throttle {
+        /// Local sync root directory
+        #[arg(long)]
+        local: PathBuf,
+
+        /// Optional daytime/off-peak schedule (e.g. `mon-fri@09:00-18:00=256K/1M;default=unlimited`)
+        #[arg(long)]
+        schedule: Option<String>,
+
+        /// Optional default upload rate limit in bytes/sec (0 = unlimited)
+        #[arg(long)]
+        max_upload_bps: Option<u64>,
+
+        /// Optional default download rate limit in bytes/sec (0 = unlimited)
+        #[arg(long)]
+        max_download_bps: Option<u64>,
+
+        /// Token-bucket burst capacity in milliseconds of steady-state rate
+        #[arg(long, default_value_t = DEFAULT_THROTTLE_BURST_MS)]
+        burst_ms: u64,
+
+        /// Optional custom path for the persistent SQLite WAL sync database
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional target drive ID
+        #[arg(long)]
+        drive_id: Option<String>,
+
+        /// Optional SharePoint site ID paired with --drive-id
+        #[arg(long)]
+        site_id: Option<String>,
+
+        /// Output structured JSON throttler snapshot
         #[arg(long)]
         json: bool,
     },
@@ -1217,6 +1474,45 @@ fn apply_vault(
 
 fn resolve_db_path(local: &std::path::Path, db: Option<PathBuf>) -> PathBuf {
     db.unwrap_or_else(|| local.join(STATE_DB_FILENAME))
+}
+
+fn resolve_vault_passphrase(
+    passphrase: Option<String>,
+    passphrase_file: Option<PathBuf>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if let Some(p) = passphrase {
+        if !p.is_empty() {
+            return Ok(p);
+        }
+    }
+    if let Some(path) = passphrase_file {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(&path)?;
+            let mode = meta.mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(format!(
+                    "refusing to read vault passphrase file '{}' with insecure permissions {:04o} (expected 0600)",
+                    path.display(),
+                    mode
+                )
+                .into());
+            }
+        }
+        let raw = fs::read_to_string(&path)?;
+        let trimmed = raw.trim_end_matches(&['\r', '\n'][..]).to_string();
+        if trimmed.is_empty() {
+            return Err("vault passphrase file is empty".into());
+        }
+        return Ok(trimmed);
+    }
+    if let Ok(env_pass) = std::env::var("ONEDRIVE_VAULT_PASSPHRASE") {
+        if !env_pass.is_empty() {
+            return Ok(env_pass);
+        }
+    }
+    Err("missing vault passphrase (provide --passphrase, --passphrase-file, or ONEDRIVE_VAULT_PASSPHRASE)".into())
 }
 
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
@@ -1971,10 +2267,15 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 Ok(ExitCode::from(1))
             }
         }
-        Some(Command::Metrics { local, db, listen }) => {
+        Some(Command::Metrics {
+            local,
+            db,
+            cas_dir,
+            listen,
+        }) => {
             let db_path = resolve_db_path(&local, db);
             if let Some(addr) = listen {
-                let server = MetricsHttpServer::start(&addr, db_path)?;
+                let server = MetricsHttpServer::start_with_cas(&addr, db_path, cas_dir)?;
                 println!(
                     "Serving Prometheus metrics at {} (healthz at {})",
                     server.metrics_url(),
@@ -1985,8 +2286,10 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             } else {
                 let sync_db = SyncDb::open(&db_path)?;
-                let report = collect_status_report(&sync_db)?;
-                print!("{}", render_prometheus_metrics(&report));
+                print!(
+                    "{}",
+                    render_combined_prometheus(&sync_db, cas_dir.as_deref())?
+                );
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -2543,9 +2846,281 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Some(Command::VaultInit {
+            local,
+            folders,
+            passphrase,
+            passphrase_file,
+            auto_lock_secs,
+            chunk_size,
+            no_dedup,
+            kdf_iterations,
+            locked,
+            vault_id,
+            db,
+            drive_id,
+            site_id,
+            json,
+        }) => {
+            fs::create_dir_all(&local)?;
+            let pass = resolve_vault_passphrase(passphrase, passphrase_file)?;
+            let target = build_drive_target(site_id, drive_id)?;
+            let db_path = resolve_db_path(&local, db);
+            let mut sync_db = SyncDb::open_for_drive(&db_path, &target.db_drive_id())?;
+            let effective_folders = if folders.is_empty() {
+                vec!["Personal Vault".to_string()]
+            } else {
+                folders
+            };
+            let opts = VaultInitOptions {
+                vault_id,
+                folders: effective_folders,
+                auto_lock_secs,
+                chunk_size,
+                dedup_mode: !no_dedup,
+                kdf_iterations,
+                start_locked: locked,
+                salt_override: None,
+                session_key_path: Some(local.join(VAULT_SESSION_KEY_FILENAME)),
+            };
+            let now_ns = current_time_ns();
+            let overlay = PersonalVaultOverlay::init(&mut sync_db, opts, &pass, now_ns)?;
+            let snap = overlay.status_at(now_ns);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "[VAULT-INIT] id='{}' key_id={} locked={} folders={:?} dedup={} auto_lock={}s",
+                    snap.vault_id,
+                    snap.key_id_hex,
+                    snap.is_locked,
+                    snap.folders,
+                    snap.dedup_mode,
+                    snap.auto_lock_secs
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::VaultLock {
+            local,
+            reason,
+            vault_id,
+            db,
+            drive_id,
+            site_id,
+            json,
+        }) => {
+            let target = build_drive_target(site_id, drive_id)?;
+            let db_path = resolve_db_path(&local, db);
+            let mut sync_db = SyncDb::open_for_drive(&db_path, &target.db_drive_id())?;
+            let now_ns = current_time_ns();
+            let mut overlay =
+                match PersonalVaultOverlay::open(&mut sync_db, vault_id.as_deref(), now_ns) {
+                    Ok(ov) => ov,
+                    Err(_) => {
+                        PersonalVaultOverlay::open(&mut sync_db, vault_id.as_deref(), now_ns)?
+                    }
+                };
+            let snap = overlay.lock(&mut sync_db, &reason, now_ns)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "[VAULT-LOCKED] id='{}' key_id={} reason={}",
+                    snap.vault_id,
+                    snap.key_id_hex,
+                    snap.lock_reason.as_deref().unwrap_or("locked")
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::VaultUnlock {
+            local,
+            passphrase,
+            passphrase_file,
+            vault_id,
+            db,
+            drive_id,
+            site_id,
+            json,
+        }) => {
+            let pass = resolve_vault_passphrase(passphrase, passphrase_file)?;
+            let target = build_drive_target(site_id, drive_id)?;
+            let db_path = resolve_db_path(&local, db);
+            let mut sync_db = SyncDb::open_for_drive(&db_path, &target.db_drive_id())?;
+            let now_ns = current_time_ns();
+            let mut overlay =
+                match PersonalVaultOverlay::open(&mut sync_db, vault_id.as_deref(), now_ns) {
+                    Ok(ov) => ov,
+                    Err(_) => {
+                        PersonalVaultOverlay::open(&mut sync_db, vault_id.as_deref(), now_ns)?
+                    }
+                };
+            let snap = overlay.unlock(&mut sync_db, &pass, now_ns)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "[VAULT-UNLOCKED] id='{}' key_id={} auto_lock={}s",
+                    snap.vault_id, snap.key_id_hex, snap.auto_lock_secs
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::VaultVerify {
+            local,
+            cas_dir,
+            vault_id,
+            db,
+            drive_id,
+            site_id,
+            json,
+        }) => {
+            let target = build_drive_target(site_id, drive_id)?;
+            let db_path = resolve_db_path(&local, db);
+            let mut sync_db = SyncDb::open_for_drive(&db_path, &target.db_drive_id())?;
+            let now_ns = current_time_ns();
+            let mut overlay =
+                PersonalVaultOverlay::open(&mut sync_db, vault_id.as_deref(), now_ns)?;
+            let cas = match cas_dir {
+                Some(dir) => Some(ContentAddressedStore::open(&dir, &db_path)?),
+                None => {
+                    let default_cas = local.join(".onedrive-rs-cas");
+                    if default_cas.is_dir() {
+                        Some(ContentAddressedStore::open(&default_cas, &db_path)?)
+                    } else {
+                        None
+                    }
+                }
+            };
+            let report = overlay.verify_vault(&mut sync_db, &local, cas.as_ref(), now_ns)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "[VAULT-VERIFY:{}] id='{}' key_id={} files={}/{} cas={}/{} failures={}",
+                    if report.ok { "OK" } else { "FAILED" },
+                    report.vault_id,
+                    report.key_id_hex,
+                    report.files_valid,
+                    report.files_checked,
+                    report.cas_blobs_valid,
+                    report.cas_blobs_checked,
+                    report.failures.len()
+                );
+            }
+            if report.ok {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
+        Some(Command::Pause {
+            local,
+            reason,
+            duration_secs,
+            db,
+            drive_id,
+            site_id,
+            json,
+        }) => {
+            fs::create_dir_all(&local)?;
+            let target = build_drive_target(site_id, drive_id)?;
+            let db_path = resolve_db_path(&local, db);
+            let mut sync_db = SyncDb::open_for_drive(&db_path, &target.db_drive_id())?;
+            let now_ns = current_time_ns();
+            let mut throttler = ScheduledBandwidthThrottler::load_persistent(&sync_db, None)?;
+            let status = throttler.pause(Some(&mut sync_db), reason, duration_secs, now_ns)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!(
+                    "[PAUSED] drive='{}' reason={} resume_at_ns={:?}",
+                    target.db_drive_id(),
+                    status.reason.as_deref().unwrap_or("paused"),
+                    status.resume_at_ns
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Resume {
+            local,
+            db,
+            drive_id,
+            site_id,
+            json,
+        }) => {
+            fs::create_dir_all(&local)?;
+            let target = build_drive_target(site_id, drive_id)?;
+            let db_path = resolve_db_path(&local, db);
+            let mut sync_db = SyncDb::open_for_drive(&db_path, &target.db_drive_id())?;
+            let now_ns = current_time_ns();
+            let mut throttler = ScheduledBandwidthThrottler::load_persistent(&sync_db, None)?;
+            let status = throttler.resume(Some(&mut sync_db), now_ns)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!(
+                    "[RESUMED] drive='{}' paused={}",
+                    target.db_drive_id(),
+                    status.paused
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Command::Throttle {
+            local,
+            schedule,
+            max_upload_bps,
+            max_download_bps,
+            burst_ms,
+            db,
+            drive_id,
+            site_id,
+            json,
+        }) => {
+            fs::create_dir_all(&local)?;
+            let target = build_drive_target(site_id, drive_id)?;
+            let db_path = resolve_db_path(&local, db);
+            let mut sync_db = SyncDb::open_for_drive(&db_path, &target.db_drive_id())?;
+            let now_ns = current_time_ns();
+            let unix_secs = u64::try_from(now_ns.max(0)).unwrap_or(0) / 1_000_000_000;
+            let mut throttler = ScheduledBandwidthThrottler::load_persistent(&sync_db, None)?;
+            if schedule.is_some() || max_upload_bps.is_some() || max_download_bps.is_some() {
+                let mut cfg = if let Some(ref spec) = schedule {
+                    ThrottleConfig::from_schedule_spec(spec)?
+                } else {
+                    ThrottleConfig::fixed(max_upload_bps, max_download_bps)
+                };
+                if let Some(up) = max_upload_bps {
+                    cfg.default_upload_bps = (up > 0).then_some(up);
+                }
+                if let Some(down) = max_download_bps {
+                    cfg.default_download_bps = (down > 0).then_some(down);
+                }
+                cfg = cfg.with_burst_ms(burst_ms)?;
+                throttler.update_config(Some(&mut sync_db), cfg, now_ns)?;
+            }
+            let _ = throttler.evaluate_at(Some(&mut sync_db), now_ns, unix_secs)?;
+            let snap = throttler.snapshot();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "[THROTTLE] drive='{}' paused={} window='{}' up={:?}B/s down={:?}B/s burst={}ms",
+                    snap.drive_id,
+                    snap.paused,
+                    snap.active_window,
+                    snap.active_upload_bps,
+                    snap.active_download_bps,
+                    snap.burst_ratio_ms
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         None => {
             println!(
-                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync`, `sync-all`, `migrate-mode`, `semantic-merge`, `sharepoint-bind`, `sharepoint-governance`, `hydrate`, `dehydrate`, `pin`, `unpin`, `watch`, `conflicts`, `resolve`, `status`, `doctor`, `metrics`, `cas-stats`, `cas-gc`, `cdc-store`, `cdc-reconstruct`, `shared`, `locked`, `trash`, `versions`, `scrub` (use `--help` for details).",
+                "onedrive-rs v{} — subcommands: `hash`, `validate-tree`, `sync`, `sync-all`, `migrate-mode`, `semantic-merge`, `sharepoint-bind`, `sharepoint-governance`, `vault-init`, `vault-lock`, `vault-unlock`, `vault-verify`, `pause`, `resume`, `throttle`, `hydrate`, `dehydrate`, `pin`, `unpin`, `watch`, `conflicts`, `resolve`, `status`, `doctor`, `metrics`, `cas-stats`, `cas-gc`, `cdc-store`, `cdc-reconstruct`, `shared`, `locked`, `trash`, `versions`, `scrub` (use `--help` for details).",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(ExitCode::SUCCESS)

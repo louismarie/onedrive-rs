@@ -1,0 +1,17 @@
+{
+  "kind": "crypt_overlay_urlsafe_filenames",
+  "paths": [
+    "Personal Vault/Q4 Budget Report.xlsx",
+    "Personal Vault/Tax 2026/W2 Form (Final).pdf",
+    "Personal Vault/Notes/caf\u00e9-r\u00e9sum\u00e9.md",
+    "Personal Vault/IDs/\u65e5\u672c\u8a9e_passport.png"
+  ],
+  "forbidden_substrings": [
+    "Budget",
+    "Tax",
+    "Final",
+    "caf",
+    "passport",
+    "Form"
+  ]
+}

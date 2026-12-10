@@ -1,0 +1,15 @@
+{
+  "kind": "crypt_overlay_chunked_roundtrip",
+  "sizes": [
+    0,
+    1,
+    15,
+    16,
+    17,
+    1024,
+    16384,
+    50000
+  ],
+  "sentinel": "PLAINTEXT_SENTINEL_NEVER_IN_CLOUD",
+  "chunk_size": 8192
+}

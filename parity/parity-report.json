@@ -1,8 +1,8 @@
 {
   "repo": "onedrive-rs",
   "upstream": "Microsoft OneDrive Desktop Sync Client",
-  "passed": 186,
-  "total": 186,
+  "passed": 216,
+  "total": 216,
   "pass_rate_pct": 100.0,
   "live_oracle": false,
   "cases": [
@@ -11,7 +11,7 @@
       "category": "sync-legacy",
       "description": "New local file uploaded, new remote file downloaded, unchanged skipped",
       "passed": true,
-      "elapsed_us": 18,
+      "elapsed_us": 460,
       "detail": "actions=[\"upload:local_new.txt\", \"download:remote_new.txt\"]"
     },
     {
@@ -19,7 +19,7 @@
       "category": "sync-legacy",
       "description": "Divergent local and remote edits produce conflict copy without data loss",
       "passed": true,
-      "elapsed_us": 4,
+      "elapsed_us": 26,
       "detail": "actions=[\"conflict:budget.xlsx\"]"
     },
     {
@@ -27,7 +27,7 @@
       "category": "quickxorhash",
       "description": "Official Microsoft 160-bit QuickXorHash vectors (empty, hello world, fox, 160-byte cycle & multi-block wraparound)",
       "passed": true,
-      "elapsed_us": 23,
+      "elapsed_us": 221,
       "detail": "verified 5 QuickXorHash vectors (single-shot + streaming)"
     },
     {
@@ -35,7 +35,7 @@
       "category": "policy",
       "description": "Microsoft OneDrive forbidden characters, Windows reserved device names (CON..LPT9), _vti_, .lock, desktop.ini, leading/trailing spaces & trailing dots",
       "passed": true,
-      "elapsed_us": 58,
+      "elapsed_us": 469,
       "detail": "scanned=23 violations=22 collisions=0"
     },
     {
@@ -43,7 +43,7 @@
       "category": "policy",
       "description": "400 UTF-16 code unit decoded path limit and case-insensitive file & directory sibling collision detection",
       "passed": true,
-      "elapsed_us": 21,
+      "elapsed_us": 194,
       "detail": "scanned=6 violations=1 collisions=2"
     },
     {
@@ -51,7 +51,7 @@
       "category": "rename-move",
       "description": "Local rename detection via unique content hash and rename-with-edit via local filesystem inode",
       "passed": true,
-      "elapsed_us": 52,
+      "elapsed_us": 296,
       "detail": "actions=3 ignored=0"
     },
     {
@@ -59,7 +59,7 @@
       "category": "rename-move",
       "description": "Cross-directory move detection locally (hash) and remotely (Graph item_id + content update)",
       "passed": true,
-      "elapsed_us": 32,
+      "elapsed_us": 198,
       "detail": "actions=3 ignored=0"
     },
     {
@@ -67,7 +67,7 @@
       "category": "rename-move",
       "description": "Bidirectional case-only rename detection (Readme.md -> README.md, Guide.txt -> guide.txt)",
       "passed": true,
-      "elapsed_us": 24,
+      "elapsed_us": 171,
       "detail": "actions=2 ignored=0"
     },
     {
@@ -75,7 +75,7 @@
       "category": "conflicts",
       "description": "Edit-edit conflict copy preservation (<stem>-<host>-conflict.<ext>), collision suffixing (-2), and extensionless files",
       "passed": true,
-      "elapsed_us": 35,
+      "elapsed_us": 217,
       "detail": "actions=2 ignored=0"
     },
     {
@@ -83,7 +83,7 @@
       "category": "conflicts",
       "description": "Edit-delete conflict never silently deletes modified work on either side while cleanly propagating unedited deletes",
       "passed": true,
-      "elapsed_us": 28,
+      "elapsed_us": 171,
       "detail": "actions=4 ignored=0"
     },
     {
@@ -91,7 +91,7 @@
       "category": "ignore",
       "description": "Default ignores (.DS_Store, ~$* Office lock files) and .onedriveignore glob/directory/negation rules",
       "passed": true,
-      "elapsed_us": 33,
+      "elapsed_us": 202,
       "detail": "actions=2 ignored=4"
     },
     {
@@ -99,7 +99,7 @@
       "category": "conflicts",
       "description": "Cross-side case-insensitive collision (Notes.txt vs notes.txt) preserves both divergent versions cleanly",
       "passed": true,
-      "elapsed_us": 14,
+      "elapsed_us": 116,
       "detail": "actions=1 ignored=0"
     },
     {
@@ -107,7 +107,7 @@
       "category": "graph-delta",
       "description": "Multi-page /me/drive/root/delta pagination (@odata.nextLink -> @odata.deltaLink), item rename/move, QuickXorHash, eTag/cTag, and deleted tombstones",
       "passed": true,
-      "elapsed_us": 405,
+      "elapsed_us": 326,
       "detail": "pages=3 nextLinks=2 active_files=2"
     },
     {
@@ -115,7 +115,7 @@
       "category": "upload-session",
       "description": "320 KiB-aligned resumable chunked upload session with simulated mid-upload crash, nextExpectedRanges resume, and QuickXorHash verification",
       "passed": true,
-      "elapsed_us": 28794,
+      "elapsed_us": 186191,
       "detail": "total_chunks=4 crashed_after=2 resumed_chunks=2 qxh_ok=true"
     },
     {
@@ -123,7 +123,7 @@
       "category": "crash-safety",
       "description": "Two independent clients + shared MockGraphServer with concurrent edit/delete/rename, Office locks, and mid-sync crashes proving convergence & zero data loss",
       "passed": true,
-      "elapsed_us": 3160,
+      "elapsed_us": 6932,
       "detail": "converged=true no_loss=true idempotent=true crashes=2 recoveries=2 files=4"
     },
     {
@@ -131,15 +131,15 @@
       "category": "benchmark",
       "description": "5,000-file three-way sync tree plan latency & determinism benchmark (modifies, renames, conflicts, ignored temp files)",
       "passed": true,
-      "elapsed_us": 115251,
-      "detail": "files=5000 actions=135 (up=50, dl=50, ren=25, conf=10, ign=15) plan_ms=80"
+      "elapsed_us": 234046,
+      "detail": "files=5000 actions=135 (up=50, dl=50, ren=25, conf=10, ign=15) plan_ms=186"
     },
     {
       "id": "17_sqlite_wal_state_persistence",
       "category": "sqlite-wal",
       "description": "Persistent SQLite WAL sync DB atomic batch commit of delta_link, tracked items, placeholder states, and audit log across DB reopen",
       "passed": true,
-      "elapsed_us": 441754,
+      "elapsed_us": 422853,
       "detail": "journal=wal items=3 delta_ok=true audit=1"
     },
     {
@@ -147,7 +147,7 @@
       "category": "sqlite-wal",
       "description": "SQLite WAL pending resumable upload session offset durability & clean recovery across process restarts",
       "passed": true,
-      "elapsed_us": 329142,
+      "elapsed_us": 514182,
       "detail": "resumed_offset=983040 removed=true empty_after=true"
     },
     {
@@ -155,7 +155,7 @@
       "category": "http-graph",
       "description": "Live HTTP GET /me/drive/root/delta multi-page @odata.nextLink -> @odata.deltaLink cursor pagination & incremental tombstones",
       "passed": true,
-      "elapsed_us": 23649,
+      "elapsed_us": 5516,
       "detail": "init_pages=4 inc_pages=1 tombstones=1 active_files=3"
     },
     {
@@ -163,7 +163,7 @@
       "category": "http-graph",
       "description": "Live HTTP PUT /me/drive/root:/{path}:/content with If-Match eTag optimistic concurrency rejecting stale writes with HTTP 412",
       "passed": true,
-      "elapsed_us": 11290,
+      "elapsed_us": 2628,
       "detail": "etag_changed=true rejected_412=true v2_intact=true"
     },
     {
@@ -171,7 +171,7 @@
       "category": "http-graph",
       "description": "Live HTTP 320 KiB chunked upload (>1 MiB) with forced mid-upload crash, SQLite reopen, GET uploadUrl resume, and QuickXorHash verification",
       "passed": true,
-      "elapsed_us": 719830,
+      "elapsed_us": 1143619,
       "detail": "pre_crash_chunks=2 offset=655360 resumed_chunks=3 srv_chunks=5 qxh_ok=true"
     },
     {
@@ -179,7 +179,7 @@
       "category": "http-graph",
       "description": "Live HTTP 429 Too Many Requests (Retry-After) & 503 Service Unavailable automatic exponential backoff recovery",
       "passed": true,
-      "elapsed_us": 25037,
+      "elapsed_us": 17254,
       "detail": "retries=3 (429=2, 503=1) retry_after_ok=true"
     },
     {
@@ -187,7 +187,7 @@
       "category": "http-graph",
       "description": "Live HTTP PATCH /me/drive/items/{id} rename/move preserving item_id & DELETE tombstone propagation across delta feeds",
       "passed": true,
-      "elapsed_us": 6138,
+      "elapsed_us": 5256,
       "detail": "id_preserved=true moved_ok=true tombstones=1"
     },
     {
@@ -195,7 +195,7 @@
       "category": "http-graph",
       "description": "Live HTTP GET /me/drive/items/{id}/content streaming download with QuickXorHash corruption rejection & atomic temp-file rename",
       "passed": true,
-      "elapsed_us": 50557,
+      "elapsed_us": 20307,
       "detail": "rejected_corrupt=true intact_on_err=true v2_ok=true"
     },
     {
@@ -203,7 +203,7 @@
       "category": "live-disk-sync",
       "description": "Two real on-disk SQLite WAL clients syncing nested dirs, binary blobs, Unicode filenames, and >1 MiB multi-chunk uploads over live HTTP",
       "passed": true,
-      "elapsed_us": 1765411,
+      "elapsed_us": 2161708,
       "detail": "files=6 chunks=4 delta_pages_b=5 qxh_ok=true idempotent=true"
     },
     {
@@ -211,7 +211,7 @@
       "category": "live-disk-sync",
       "description": "Two real on-disk clients with concurrent edit-edit conflict over live HTTP converging with conflict copy preserved & zero data loss",
       "passed": true,
-      "elapsed_us": 1243626,
+      "elapsed_us": 1060622,
       "detail": "converged=true conflict_copy=true zero_loss=true idempotent=true"
     },
     {
@@ -219,7 +219,7 @@
       "category": "placeholders",
       "description": "Files On-Demand Hydrated/Dehydrated/Pinned placeholder transitions proving dehydrated files are never deleted remotely and pinned refuses dehydration",
       "passed": true,
-      "elapsed_us": 1089946,
+      "elapsed_us": 964538,
       "detail": "no_delete=true meta_refresh=true hydrate_v2=true pin_guard=true"
     },
     {
@@ -227,7 +227,7 @@
       "category": "live-disk-sync",
       "description": "Real on-disk .onedriveignore (globs, directories, negation), Office ~$* locks, .DS_Store, and SQLite WAL internal file exclusion over live HTTP",
       "passed": true,
-      "elapsed_us": 766139,
+      "elapsed_us": 804955,
       "detail": "synced=2 filtered=4"
     },
     {
@@ -235,7 +235,7 @@
       "category": "watch-daemon",
       "description": "Deterministic EventCoalescer burst debouncing, atomic editor-save coalescing (write .tmp -> rename -> doc.md produces 1 Upsert, 0 .tmp), ephemeral cancel-out, and selective-sync filtering",
       "passed": true,
-      "elapsed_us": 52,
+      "elapsed_us": 302,
       "detail": "raw_events=12 coalesced=2 (zero_tmp=true)"
     },
     {
@@ -243,7 +243,7 @@
       "category": "watch-daemon",
       "description": "Live OS watch daemon (notify + debounce) on real disk against local HTTP Graph mock server coalescing atomic editor save to 1 clean upload with zero .tmp uploads and polling remote edits",
       "passed": true,
-      "elapsed_us": 645827,
+      "elapsed_us": 586699,
       "detail": "cycles=2 target_uploads=1 zero_tmp=true remote_pulled=true"
     },
     {
@@ -251,7 +251,7 @@
       "category": "selective-sync",
       "description": "Exact sync_list include/exclude glob evaluation: nested folder inclusion (/Projects/Active/*), negation (!*.pdf), ancestor traversal, and sibling exclusion",
       "passed": true,
-      "elapsed_us": 57,
+      "elapsed_us": 384,
       "detail": "verified 10 selective-sync rules"
     },
     {
@@ -259,7 +259,7 @@
       "category": "selective-sync",
       "description": "Toggling a folder out of sync_list evicts local copies cleanly with ZERO destructive remote DELETEs on OneDrive and cleanly re-downloads when re-enabled",
       "passed": true,
-      "elapsed_us": 969929,
+      "elapsed_us": 595184,
       "detail": "evicted=3 remote_deletes=0 remote_files=3 restored=2"
     },
     {
@@ -267,7 +267,7 @@
       "category": "resync-410",
       "description": "Live HTTP 410 Gone expired delta token full re-enumeration detecting silent remote deletions while preserving local dirty edits and resolving concurrent edit-edit conflicts with zero data loss",
       "passed": true,
-      "elapsed_us": 657879,
+      "elapsed_us": 600624,
       "detail": "recovered=true silent_del=true dirty_kept=true conflict=true converged=true"
     },
     {
@@ -275,7 +275,7 @@
       "category": "resync-410",
       "description": "Live HTTP Graph JSON error.code == resyncRequired full multi-page delta recovery and convergence",
       "passed": true,
-      "elapsed_us": 426095,
+      "elapsed_us": 506317,
       "detail": "status=400 recovered=true pages=4 converged=true"
     },
     {
@@ -283,7 +283,7 @@
       "category": "security",
       "description": "Strict path-confinement guard rejecting malicious Graph API responses (../../etc/passwd, absolute paths, backslashes, NUL bytes, Windows drive prefixes) before touching disk",
       "passed": true,
-      "elapsed_us": 306652,
+      "elapsed_us": 356041,
       "detail": "rejected=6/6 live_http_rejected=true"
     },
     {
@@ -291,7 +291,7 @@
       "category": "security",
       "description": "Adversarial Graph delta feeds with self-referencing and multi-node cyclic parentReference.id chains rejected cleanly without infinite recursion",
       "passed": true,
-      "elapsed_us": 34,
+      "elapsed_us": 149,
       "detail": "self_cycle_rejected=true multi_cycle_rejected=true"
     },
     {
@@ -299,7 +299,7 @@
       "category": "security",
       "description": "Safe local disk scan & live HTTP sync skipping escaping symlinks, Unix domain sockets, and named FIFO pipes without hanging or leaking external files",
       "passed": true,
-      "elapsed_us": 781884,
+      "elapsed_us": 329486,
       "detail": "uploaded=1 skipped_specials=4 no_secret_leak=true"
     },
     {
@@ -307,7 +307,7 @@
       "category": "security",
       "description": "Unix executable bit (+x / 0755) tracked in SQLite WAL and preserved across atomic remote download updates and Files On-Demand dehydrate/hydrate cycles",
       "passed": true,
-      "elapsed_us": 1051573,
+      "elapsed_us": 964769,
       "detail": "v2_ok=true exec_after_update=true exec_after_hydrate=true"
     },
     {
@@ -315,7 +315,7 @@
       "category": "ignore",
       "description": "Real-disk live HTTP sync excluding Office ~$* locks, .DS_Store, desktop.ini, and partial download .part/.crdownload files while syncing valid files",
       "passed": true,
-      "elapsed_us": 1031965,
+      "elapsed_us": 828993,
       "detail": "synced=2 filtered=6"
     },
     {
@@ -323,15 +323,15 @@
       "category": "benchmark",
       "description": "10,000-file real-disk directory scan + SQLite WAL atomic persistence + three-way sync planning benchmark verifying exact counts and latency",
       "passed": true,
-      "elapsed_us": 1636981,
-      "detail": "files=10000 actions=135 scan=218ms db_write=358ms db_read=47ms plan=100ms total=723ms"
+      "elapsed_us": 1834880,
+      "detail": "files=10000 actions=135 scan=220ms db_write=828ms db_read=57ms plan=298ms total=1403ms"
     },
     {
       "id": "41_fod_cloud_only_sync_and_hydrate",
       "category": "files-on-demand",
       "description": "Files On-Demand cloud-only initial sync materializing CloudOnly metadata placeholders (0 bytes on disk, zero remote deletes) and atomic QuickXorHash-verified hydrate <path>",
       "passed": true,
-      "elapsed_us": 540383,
+      "elapsed_us": 523196,
       "detail": "cloud_only_created=3 zero_deletes=true hydrated_ok=true others_cloud_only=true"
     },
     {
@@ -339,7 +339,7 @@
       "category": "files-on-demand",
       "description": "Files On-Demand safe LRU dehydration (--max-cache-bytes) evicting clean Hydrated files in deterministic LRU order (last_accessed_ns ASC, path ASC) down to budget",
       "passed": true,
-      "elapsed_us": 873192,
+      "elapsed_us": 628735,
       "detail": "before=16384 after=6144 freed=10240 evicted=3 remote_intact=true"
     },
     {
@@ -347,7 +347,7 @@
       "category": "files-on-demand",
       "description": "Files On-Demand zero-data-loss invariant proving dehydrate --max-cache-bytes 0 NEVER dehydrates locally dirty/unsynced or AlwaysKeep pinned files",
       "passed": true,
-      "elapsed_us": 458860,
+      "elapsed_us": 408051,
       "detail": "evicted=2 skipped_dirty=1 skipped_pinned=1 intact=true"
     },
     {
@@ -355,7 +355,7 @@
       "category": "files-on-demand",
       "description": "Files On-Demand hydrate <path> rejecting corrupted HTTP stream via QuickXorHash mismatch, cleaning temp file, preserving CloudOnly state, and succeeding on clean retry",
       "passed": true,
-      "elapsed_us": 401961,
+      "elapsed_us": 370945,
       "detail": "rejected=true stayed_cloud_only=true retry_ok=true"
     },
     {
@@ -363,7 +363,7 @@
       "category": "multi-drive",
       "description": "Single SQLite WAL DB isolating personal OneDrive (/me/drive) and two SharePoint document libraries (/sites/{site}/drives/{id}) with colliding relative paths, independent deltaLinks, and independent local roots",
       "passed": true,
-      "elapsed_us": 993000,
+      "elapsed_us": 936348,
       "detail": "drives=3 unique_delta_links=3 isolated=true idempotent=true"
     },
     {
@@ -371,7 +371,7 @@
       "category": "multi-drive",
       "description": "SharePoint document library discovery (GET /sites/{site}/drives) with independent per-drive sync_list selective sync rules and zero cross-drive leakage",
       "passed": true,
-      "elapsed_us": 575552,
+      "elapsed_us": 541761,
       "detail": "discovered=2 drive_a_filtered=true drive_b_filtered=true"
     },
     {
@@ -379,15 +379,15 @@
       "category": "multi-drive",
       "description": "Non-destructive SQLite WAL schema v2 -> v3 migration preserving existing tracked items & deltaLink under drive 'me' while adding SharePoint drives into the same DB",
       "passed": true,
-      "elapsed_us": 476306,
-      "detail": "v7_ok=true preserved=2 isolated=true"
+      "elapsed_us": 517469,
+      "detail": "v8_ok=true preserved=2 isolated=true"
     },
     {
       "id": "48_range_download_crash_resume",
       "category": "transfer-engine",
       "description": "Resumable .part download interrupted mid-stream resuming cleanly via HTTP Range (206 Partial Content) + If-Match eTag, verifying QuickXorHash, and atomically swapping to target",
       "passed": true,
-      "elapsed_us": 421543,
+      "elapsed_us": 570779,
       "detail": "part_offset=73728 resumed=1 range_reqs=1 bytes=196608"
     },
     {
@@ -395,7 +395,7 @@
       "category": "transfer-engine",
       "description": "Mid-download remote eTag mutation rejecting stale Range resume with HTTP 412 Precondition Failed, discarding .part, restarting cleanly from byte 0, and verifying v2 QuickXorHash",
       "passed": true,
-      "elapsed_us": 44875,
+      "elapsed_us": 87472,
       "detail": "412_count=1 etag_restarted=true v2_len=147456 exact_match=true"
     },
     {
@@ -403,7 +403,7 @@
       "category": "transfer-engine",
       "description": "Deterministic integer token-bucket rate limiter (--max-upload-bps, --max-download-bps) enforcing exact burst & steady-state pacing on both virtual clock and live HTTP transfers",
       "passed": true,
-      "elapsed_us": 24935,
+      "elapsed_us": 17373,
       "detail": "virtual_ok=true upload_bytes=32768 download_bytes=32768"
     },
     {
@@ -411,7 +411,7 @@
       "category": "oauth2",
       "description": "Concurrent HTTP 401 Unauthorized coalescing into a single-flight OAuth2 POST /oauth2/v2.0/token refresh, retrying all workers seamlessly, and persisting rotated credentials with 0600 permissions",
       "passed": true,
-      "elapsed_us": 57242,
+      "elapsed_us": 52147,
       "detail": "workers=6 server_refreshes=1 coalesced=5 retry_401=6 persisted_0600=true"
     },
     {
@@ -419,7 +419,7 @@
       "category": "oauth2",
       "description": "Zero-token-leak redaction invariant proving access tokens, refresh tokens, client secrets, and Bearer headers never leak into Debug output, typed errors, or SQLite sync_audit_log",
       "passed": true,
-      "elapsed_us": 624395,
+      "elapsed_us": 270535,
       "detail": "checked_surfaces=8 zero_leaks=true"
     },
     {
@@ -427,7 +427,7 @@
       "category": "oauth2",
       "description": "Atomic OAuth2 credential persistence enforcing strict Unix 0600 file mode and rejecting overly permissive (0644) credential files on load",
       "passed": true,
-      "elapsed_us": 27934,
+      "elapsed_us": 6514,
       "detail": "roundtrip=true mode_0600=true insecure_0644_rejected=true"
     },
     {
@@ -435,7 +435,7 @@
       "category": "transfer-engine",
       "description": "Bounded concurrent transfer worker pool syncing 24 files bidirectionally over live HTTP with deterministic SQLite WAL persistence, QuickXorHash integrity, and bandwidth shaping",
       "passed": true,
-      "elapsed_us": 1443013,
+      "elapsed_us": 1245681,
       "detail": "files=24 up_concurrent=24 down_concurrent=24 order_ok=true"
     },
     {
@@ -443,7 +443,7 @@
       "category": "cli",
       "description": "End-to-end CLI binary workflow (sync --files-on-demand --site-id --drive-id, hydrate, pin, dehydrate --max-cache-bytes, --max-download-bps) against live HTTP Graph server",
       "passed": true,
-      "elapsed_us": 726321,
+      "elapsed_us": 571353,
       "detail": "cloud_only=true hydrated=true dehydrated=true"
     },
     {
@@ -451,7 +451,7 @@
       "category": "crash-safety",
       "description": "Multi-round interleaved stress harness combining multi-drive SharePoint sync, Files On-Demand LRU dehydration during dirty edits, Range download crash + eTag mutation, and OAuth2 rotation",
       "passed": true,
-      "elapsed_us": 38573246,
+      "elapsed_us": 4462922,
       "detail": "rounds=8 oauth_refreshes=4 audit_clean=true invariants=true"
     },
     {
@@ -459,7 +459,7 @@
       "category": "chaos-convergence",
       "description": "Live 3-client real-disk concurrent chaos sync (A, B, C) against HTTP Graph server with interleaved edits, renames, moves, edit-vs-delete race, clean deletes, 412, 410 Gone, 429 Retry-After, and mid-sync crashes proving identical convergence & zero silent data loss",
       "passed": true,
-      "elapsed_us": 8331386,
+      "elapsed_us": 4119624,
       "detail": "converged=true zero_loss=true idempotent=true resync_410=true/true files=6"
     },
     {
@@ -467,7 +467,7 @@
       "category": "chaos-convergence",
       "description": "3-client real-disk race combining >400 KiB chunked upload crash+resume, Range download crash+resume, concurrent 412 edit conflict, and 410 Gone delta expiration with full 3-way convergence",
       "passed": true,
-      "elapsed_us": 5582631,
+      "elapsed_us": 17678837,
       "detail": "up_resumed=1 dl_resumed=1 resync_410=true converged=true zero_loss=true"
     },
     {
@@ -475,7 +475,7 @@
       "category": "conflict-cli",
       "description": "Explicit conflict resolution (`resolve --strategy keep-local`) promoting preserved local conflict copy to authoritative path on local disk, SQLite WAL, and remote Graph while cleaning up conflict copy",
       "passed": true,
-      "elapsed_us": 6762129,
+      "elapsed_us": 2089534,
       "detail": "strategy=keep-local before_conflicts=1 after_conflicts=0 files=1 converged=true"
     },
     {
@@ -483,7 +483,7 @@
       "category": "conflict-cli",
       "description": "Explicit conflict resolution (`resolve --strategy keep-remote`) retaining authoritative remote file and removing local & remote conflict copy while clearing active conflict in SQLite WAL",
       "passed": true,
-      "elapsed_us": 1262732,
+      "elapsed_us": 21350378,
       "detail": "strategy=keep-remote before_conflicts=1 after_conflicts=0 files=1 converged=true"
     },
     {
@@ -491,7 +491,7 @@
       "category": "conflict-cli",
       "description": "Explicit conflict resolution (`resolve --strategy keep-both`) keeping both original and conflict copy cleanly synced while clearing active conflict state",
       "passed": true,
-      "elapsed_us": 1194328,
+      "elapsed_us": 32407396,
       "detail": "strategy=keep-both before_conflicts=1 after_conflicts=0 files=2 converged=true"
     },
     {
@@ -499,7 +499,7 @@
       "category": "encrypted-vault",
       "description": "Pure-Rust FIPS 197 / NIST SP 800-38D AES-256-GCM + RFC 4231 HMAC-SHA256 known-answer vectors, streaming multi-chunk ODV1 encryption round-trip, and deterministic Base32 HMAC filename mapping",
       "passed": true,
-      "elapsed_us": 16947,
+      "elapsed_us": 336592,
       "detail": "gcm_vectors=3 hmac_vectors=2 paths_ok=true stream_ok=true"
     },
     {
@@ -507,7 +507,7 @@
       "category": "encrypted-vault",
       "description": "Two real-disk clients syncing an opt-in zero-knowledge encrypted vault folder (`--vault-key --vault-folder Vault`) proving server stores only opaque odv1_ HMAC names & ODV1 ciphertext while Client B decrypts exact plaintext",
       "passed": true,
-      "elapsed_us": 4910496,
+      "elapsed_us": 2592287,
       "detail": "zero_knowledge=true converged=true idempotent=true files=3"
     },
     {
@@ -515,7 +515,7 @@
       "category": "encrypted-vault",
       "description": "Adversarial cloud server flipping header/payload bits or truncating stored vault ciphertext rejected cleanly with VaultCrypto error, leaving local disk untouched and recovering cleanly on valid restore",
       "passed": true,
-      "elapsed_us": 875955,
+      "elapsed_us": 1403818,
       "detail": "tamper_modes_rejected=3/3 local_intact=true clean_recovery=true"
     },
     {
@@ -523,7 +523,7 @@
       "category": "encrypted-vault",
       "description": "Live vault key rotation (`rotate_vault_key`) re-encrypting vault files & deterministic HMAC filenames from key v1 to key v2, deleting old remote ciphertext objects, and converging seamlessly with Client B",
       "passed": true,
-      "elapsed_us": 5706108,
+      "elapsed_us": 5309045,
       "detail": "reencrypted=2 old_deleted=2 paths_rotated=true converged=true"
     },
     {
@@ -531,7 +531,7 @@
       "category": "encrypted-vault",
       "description": "Zero-key-leak invariant proving raw hex/passphrase vault keys never leak into Debug formatting, JSON config serialization, CLI error redaction, or SQLite sync_audit_log",
       "passed": true,
-      "elapsed_us": 2101683,
+      "elapsed_us": 594352,
       "detail": "no_hex_leak=true no_pass_leak=true redacted_marker=true"
     },
     {
@@ -539,7 +539,7 @@
       "category": "observability",
       "description": "Production `status --json` reporting exact per-drive tracked counts, hydrated vs CloudOnly bytes, pending queues, active conflicts, and last delta timestamp across personal + SharePoint drives",
       "passed": true,
-      "elapsed_us": 680432,
+      "elapsed_us": 629846,
       "detail": "drives=2 me_ok=true (hydrated=46B) sp_ok=true (cloud_only=104B)"
     },
     {
@@ -547,7 +547,7 @@
       "category": "observability",
       "description": "`doctor` verifying SQLite PRAGMA integrity_check, cleaning orphan .part/.onedrive-rs-tmp-* files while preserving active resumable .part downloads, pruning stale pending rows, and detecting broken symlinks & policy violations",
       "passed": true,
-      "elapsed_us": 3699809,
+      "elapsed_us": 311891,
       "detail": "integrity=true orphans_removed=3 stale_dl_removed=1 broken_symlinks=1 policy_violations=1 active_part_kept=true"
     },
     {
@@ -555,7 +555,7 @@
       "category": "observability",
       "description": "Deterministic Prometheus 0.0.4 text exposition (`render_prometheus_metrics`) and live HTTP `/metrics` + `/healthz` server endpoint with per-drive gauges & counters",
       "passed": true,
-      "elapsed_us": 3058498,
+      "elapsed_us": 542736,
       "detail": "http_endpoints_ok=true required_metrics_ok=true count=7"
     },
     {
@@ -563,7 +563,7 @@
       "category": "cli",
       "description": "End-to-end CLI binary workflow exercising `sync --vault-key --vault-folder`, `conflicts --json`, `resolve --strategy keep-local`, `status --json`, `doctor --json`, and `metrics` against live HTTP Graph server",
       "passed": true,
-      "elapsed_us": 3617821,
+      "elapsed_us": 1613917,
       "detail": "vault_ok=true conflict=true resolved=true status=true doctor=true metrics=true"
     },
     {
@@ -571,7 +571,7 @@
       "category": "encrypted-vault",
       "description": "3-client real-disk encrypted vault sync with concurrent 3-way edit conflict + cross-directory move proving zero-knowledge convergence with zero plaintext leakage and zero silent data loss",
       "passed": true,
-      "elapsed_us": 5938854,
+      "elapsed_us": 3616125,
       "detail": "converged=true zero_loss=true zero_leak=true files=4"
     },
     {
@@ -579,15 +579,15 @@
       "category": "benchmark",
       "description": "20,000-file real-disk directory scan + QuickXorHash + atomic SQLite WAL persistence + three-way sync planning benchmark verifying exact counts and latency",
       "passed": true,
-      "elapsed_us": 8443586,
-      "detail": "files=20000 actions=270 scan=482ms db_write=5219ms db_read=61ms plan=131ms total=5893ms"
+      "elapsed_us": 6088624,
+      "detail": "files=20000 actions=270 scan=1030ms db_write=2637ms db_read=205ms plan=910ms total=4782ms"
     },
     {
       "id": "73_vfs_lookup_getattr_readdir_projection",
       "category": "vfs-posix",
       "description": "POSIX VFS lookup, getattr, deterministic sorted readdir with offset pagination, CloudOnly 0-GET metadata projection, and ENOENT/ENOTDIR errno enforcement",
       "passed": true,
-      "elapsed_us": 3477188,
+      "elapsed_us": 524176,
       "detail": "projected=7 root_children=[\"archive\", \"docs\", \"notes.txt\"] cloud_only_gets=0 errnos_ok=true"
     },
     {
@@ -595,7 +595,7 @@
       "category": "vfs-posix",
       "description": "POSIX VFS read() transparently hydrates CloudOnly file over live HTTP Graph with exact byte-range slicing, EOF clamping, and 0 repeat HTTP GETs on cached reads",
       "passed": true,
-      "elapsed_us": 333471,
+      "elapsed_us": 575290,
       "detail": "cloud_only=true slice_ok=true gets_1st=1 gets_2nd=1 hydrated=true"
     },
     {
@@ -603,7 +603,7 @@
       "category": "vfs-posix",
       "description": "POSIX VFS create, multi-offset write, truncate, flush/fsync dirty writeback queue -> live HTTP Graph server -> verified by second DiskSyncClient",
       "passed": true,
-      "elapsed_us": 1178886,
+      "elapsed_us": 876266,
       "detail": "mkdirs=1 uploaded=1 server_ok=true client_b_ok=true"
     },
     {
@@ -611,7 +611,7 @@
       "category": "vfs-posix",
       "description": "POSIX VFS in-place rename, cross-directory move preserving remote item_id via PATCH, recursive directory subtree rename, and EINVAL cycle guard",
       "passed": true,
-      "elapsed_us": 357011,
+      "elapsed_us": 805879,
       "detail": "id_preserved=true cycle_einval=true renamed_ops=3 subtree_ok=true"
     },
     {
@@ -619,7 +619,7 @@
       "category": "vfs-posix",
       "description": "POSIX VFS mkdir, rmdir ENOTEMPTY on non-empty dir, unlink EISDIR on dir, rmdir ENOTDIR on file, and clean unlink+rmdir DELETE convergence to live HTTP Graph",
       "passed": true,
-      "elapsed_us": 278313,
+      "elapsed_us": 1532757,
       "detail": "enotempty=true eisdir=true enotdir=true deleted=2 server_empty=true"
     },
     {
@@ -627,7 +627,7 @@
       "category": "vfs-posix",
       "description": "POSIX VFS create, mkdir, and rename reject all OneDrive-illegal filenames (CON, NUL.txt, colons, wildcards, trailing space/dot) with PosixErrno::EINVAL",
       "passed": true,
-      "elapsed_us": 451409,
+      "elapsed_us": 545240,
       "detail": "rejected_einval=9/9"
     },
     {
@@ -635,7 +635,7 @@
       "category": "vfs-posix",
       "description": "POSIX VFS enforces OneDrive case-insensitive EEXIST on create/mkdir collisions and case-folding lookup parity",
       "passed": true,
-      "elapsed_us": 1179722,
+      "elapsed_us": 463602,
       "detail": "file_eexist=true dir_eexist=true case_lookup_ok=true"
     },
     {
@@ -643,7 +643,7 @@
       "category": "vfs-posix",
       "description": "POSIX VFS dirty writeback buffer is never clobbered when sync_metadata() pulls concurrent remote Graph delta updates",
       "passed": true,
-      "elapsed_us": 2057348,
+      "elapsed_us": 513775,
       "detail": "dirty_preserved=1 remote_new_ok=true uploaded_ok=true"
     },
     {
@@ -651,7 +651,7 @@
       "category": "vfs-posix",
       "description": "Thread-safe Send+Sync POSIX VFS concurrent transparent hydration reads and independent file writes across 6 threads with full live Graph convergence",
       "passed": true,
-      "elapsed_us": 4858025,
+      "elapsed_us": 1918287,
       "detail": "workers=6 all_ok=true uploaded=6 server_match=true"
     },
     {
@@ -659,7 +659,7 @@
       "category": "vfs-posix",
       "description": "POSIX VFS dehydrate_inode transitions clean Hydrated files back to CloudOnly, refuses dehydration of dirty files with EACCES, and re-hydrates transparently on read()",
       "passed": true,
-      "elapsed_us": 767878,
+      "elapsed_us": 710486,
       "detail": "dehydrated=true rehydrated_ok=true dirty_refused=true gets=2"
     },
     {
@@ -667,7 +667,7 @@
       "category": "vfs-vault",
       "description": "POSIX VFS mounted with AES-256-GCM VaultKeyRing transparently encrypts writes (ODV1 + HMAC filename) to live Graph and decrypts on second VFS read()",
       "passed": true,
-      "elapsed_us": 1652760,
+      "elapsed_us": 52550898,
       "detail": "zero_knowledge=true decrypted_ok=true"
     },
     {
@@ -675,7 +675,7 @@
       "category": "vfs-posix",
       "description": "POSIX VFS inode numbers, dirty writeback buffers, and pending upload queue survive unmount/restart over SQLite WAL and flush cleanly to live Graph",
       "passed": true,
-      "elapsed_us": 568827,
+      "elapsed_us": 678550,
       "detail": "ino_preserved=true dirty_restored_ok=true flushed_after_restart=true"
     },
     {
@@ -683,7 +683,7 @@
       "category": "cas-dedup",
       "description": "Content-Addressed Store deduplicates blobs by (QuickXorHash, SHA-256) with exact reference counts, range reads, and dual-hash integrity verification",
       "passed": true,
-      "elapsed_us": 787454,
+      "elapsed_us": 544233,
       "detail": "unique_blobs=2 refs=3 rc_a=2 savings=38.7% verified=2"
     },
     {
@@ -691,7 +691,7 @@
       "category": "cas-dedup",
       "description": "Multi-drive sync across Personal OneDrive + 2 SharePoint libraries sharing one CAS store proves >50% physical cache space savings (~66.7%) with 1 copy per unique blob",
       "passed": true,
-      "elapsed_us": 7875199,
+      "elapsed_us": 2486227,
       "detail": "drives=3 refs=24 unique_blobs=8 logical=98304B physical=32768B savings=66.7%"
     },
     {
@@ -699,7 +699,7 @@
       "category": "cas-dedup",
       "description": "Copy-on-write edit on a deduplicated CAS reference allocates a new immutable blob without mutating or corrupting any other drive's shared reference",
       "passed": true,
-      "elapsed_us": 1166756,
+      "elapsed_us": 566592,
       "detail": "cow_isolated=true orig_rc=1 edited_rc=1"
     },
     {
@@ -707,7 +707,7 @@
       "category": "cas-dedup",
       "description": "CAS garbage collector reclaims ref_count==0 blobs and unindexed on-disk crash orphans while guaranteeing live referenced blobs (ref_count>0) are never deleted",
       "passed": true,
-      "elapsed_us": 781701,
+      "elapsed_us": 424069,
       "detail": "blobs_removed=1 orphans_removed=1 reclaimed=55B live_intact=true"
     },
     {
@@ -715,7 +715,7 @@
       "category": "cas-dedup",
       "description": "CAS store immediately detects and rejects on-disk bitrot via dual QuickXorHash + SHA-256 verification on both get_bytes() and verify_integrity()",
       "passed": true,
-      "elapsed_us": 364519,
+      "elapsed_us": 348093,
       "detail": "read_rejected=true verify_flagged=true"
     },
     {
@@ -723,7 +723,7 @@
       "category": "cas-dedup",
       "description": "End-to-end VFS + CAS lifecycle: identical remote files hydrate to 1 physical CAS blob, CoW write isolates edits cleanly, and unlink + gc() reclaims old blob",
       "passed": true,
-      "elapsed_us": 1351489,
+      "elapsed_us": 743750,
       "detail": "dedup_1blob=true b_intact=true gc_removed=1 gc_live=1"
     },
     {
@@ -731,7 +731,7 @@
       "category": "shared-with-me",
       "description": "GET /me/drive/sharedWithMe discovery parses remoteItem, owner driveId, owner displayName, and ReadOnly vs ReadWrite permissions deterministically",
       "passed": true,
-      "elapsed_us": 269228,
+      "elapsed_us": 457998,
       "detail": "discovered=2 ro_ok=true rw_ok=true"
     },
     {
@@ -739,7 +739,7 @@
       "category": "shared-with-me",
       "description": "Read-only /me/drive/sharedWithMe mount in POSIX VFS supports transparent read hydration and strictly returns PosixErrno::EACCES on all 7 mutating operations",
       "passed": true,
-      "elapsed_us": 1278934,
+      "elapsed_us": 1295773,
       "detail": "read_ok=true all_7_eacces=true owner_intact=true"
     },
     {
@@ -747,7 +747,7 @@
       "category": "shared-with-me",
       "description": "Read-write /me/drive/sharedWithMe folder mounted in POSIX VFS flushes edits and newly created files back to owner's remote drive (/drives/{owner_drive_id})",
       "passed": true,
-      "elapsed_us": 1903327,
+      "elapsed_us": 549743,
       "detail": "uploaded=2 updated_ok=true created_ok=true"
     },
     {
@@ -755,7 +755,7 @@
       "category": "shared-with-me",
       "description": "DiskSyncClient::sync_shared_mounts() pulls read-only shared mounts while blocking local remote-mutation attempts and syncs read-write shared mounts bidirectionally",
       "passed": true,
-      "elapsed_us": 492403,
+      "elapsed_us": 499234,
       "detail": "dl=2 ro_blocked=1 rw_up=1 ro_intact=true rw_updated=true"
     },
     {
@@ -763,7 +763,7 @@
       "category": "shared-with-me",
       "description": "Shared Microsoft Teams folder with duplicate files relative to Personal OneDrive deduplicates through shared CAS store with >=50% cache space savings",
       "passed": true,
-      "elapsed_us": 1005951,
+      "elapsed_us": 732971,
       "detail": "dedup_hits=5 unique_blobs=5 refs=10 savings=50.0%"
     },
     {
@@ -771,7 +771,7 @@
       "category": "office-423-lock",
       "description": "Microsoft Graph HTTP 423 Locked (Office co-authoring) defers upload into SQLite locked_items with 0 conflict copies, preserves local edits, and syncs unlocked peers",
       "passed": true,
-      "elapsed_us": 598580,
+      "elapsed_us": 561851,
       "detail": "deferred=1 conflicts=0 local_intact=true unlocked_ok=true 423_count=1"
     },
     {
@@ -779,7 +779,7 @@
       "category": "office-423-lock",
       "description": "Repeated HTTP 423 Locked deferrals increment retry_count without conflict storms; releasing Office lock triggers clean upload & 2-client convergence with 0 data loss",
       "passed": true,
-      "elapsed_us": 1594337,
+      "elapsed_us": 1093038,
       "detail": "locked_retries=3 recovered=1 conflicts=0 converged=true"
     },
     {
@@ -787,7 +787,7 @@
       "category": "office-423-lock",
       "description": "HTTP 423 Locked on remote PATCH rename and DELETE gracefully defers both operations into SQLite locked_items and completes cleanly upon unlock",
       "passed": true,
-      "elapsed_us": 815262,
+      "elapsed_us": 554989,
       "detail": "deferred=2 recovered=2 renamed_ok=true deleted_ok=true"
     },
     {
@@ -795,7 +795,7 @@
       "category": "office-423-lock",
       "description": "When remote co-author edits and unlocks a 423-locked file, subsequent sync preserves BOTH co-author and deferred local edits via conflict copy with zero data loss",
       "passed": true,
-      "elapsed_us": 812586,
+      "elapsed_us": 671473,
       "detail": "deferred=1 files_after=2 coauthor_kept=true local_kept=true"
     },
     {
@@ -803,7 +803,7 @@
       "category": "office-423-lock",
       "description": "POSIX VFS write+flush against an HTTP 423 Locked file defers cleanly in SQLite while preserving dirty writeback reads, then flushes cleanly upon unlock",
       "passed": true,
-      "elapsed_us": 1098950,
+      "elapsed_us": 434067,
       "detail": "deferred=1 dirty_intact=true uploaded_after_unlock=1 server_ok=true"
     },
     {
@@ -811,15 +811,15 @@
       "category": "cli",
       "description": "End-to-end CLI workflow exercising sync --cas-dir, cas-stats, cas-gc, shared, locked, and non-destructive SQLite WAL v4 -> v5 schema migration",
       "passed": true,
-      "elapsed_us": 657976,
-      "detail": "v7_ok=true cas_ok=true gc_ok=true shared_ok=true locked_ok=true"
+      "elapsed_us": 830154,
+      "detail": "v8_ok=true cas_ok=true gc_ok=true shared_ok=true locked_ok=true"
     },
     {
       "id": "102_vfs_randomized_posix_model_equivalence",
       "category": "vfs-posix",
       "description": "Deterministic 150-step randomized POSIX VFS operation trace verified step-by-step against reference in-memory filesystem model + live HTTP Graph convergence",
       "passed": true,
-      "elapsed_us": 2991585,
+      "elapsed_us": 2125093,
       "detail": "ops=150 files=6 dirs=2 model_match=true readdir_match=true qxh_ok=true"
     },
     {
@@ -827,7 +827,7 @@
       "category": "mass-delete-safety",
       "description": "Mass-delete safety circuit breaker trips before sending any remote DELETE when >20% of local synced files vanish (unmounted volume / rogue script simulation)",
       "passed": true,
-      "elapsed_us": 988438,
+      "elapsed_us": 528977,
       "detail": "tripped=true remote_del_reqs=0 remote_intact=true audit=true"
     },
     {
@@ -835,7 +835,7 @@
       "category": "mass-delete-safety",
       "description": "Mass-delete safety circuit breaker trips before unlinking any local files when remote deletions exceed --max-delete-percent",
       "passed": true,
-      "elapsed_us": 1026076,
+      "elapsed_us": 627729,
       "detail": "tripped=true all_local_intact=true audit=true"
     },
     {
@@ -843,7 +843,7 @@
       "category": "mass-delete-safety",
       "description": "Exact integer boundary check: deletes below min_files_threshold or at exactly 20% do not trip; 30% (>20%) trips cleanly",
       "passed": true,
-      "elapsed_us": 125,
+      "elapsed_us": 664,
       "detail": "below_min_ok=true exact_20pct_ok=true over_30pct_tripped=true"
     },
     {
@@ -851,7 +851,7 @@
       "category": "mass-delete-safety",
       "description": "Explicit --allow-mass-delete confirmation overrides a tripped circuit breaker, logs audit trail, and converges deletions cleanly",
       "passed": true,
-      "elapsed_us": 673419,
+      "elapsed_us": 763332,
       "detail": "tripped_first=true override_used=true remote_remaining=5 audit_override=true"
     },
     {
@@ -859,7 +859,7 @@
       "category": "mass-delete-safety",
       "description": "Running --dry-run with --max-delete-percent returns structured MassDeleteAlert preview without mutating disk or remote state",
       "passed": true,
-      "elapsed_us": 502779,
+      "elapsed_us": 515992,
       "detail": "dry_run_alert=true zero_mutations=true"
     },
     {
@@ -867,7 +867,7 @@
       "category": "recycle-bin",
       "description": "Recycle Bin GET /recycleBin/items + POST /items/{id}/restore recovers deleted file to original path with QuickXorHash check and 2-client convergence",
       "passed": true,
-      "elapsed_us": 1748129,
+      "elapsed_us": 1030931,
       "detail": "listed=true restored='reports/q4-summary.md' disambiguated=false b_converged=true trash_empty=true"
     },
     {
@@ -875,7 +875,7 @@
       "category": "recycle-bin",
       "description": "Restoring deleted items when another file occupies the original path disambiguates cleanly (-restored, -restored-2) without overwriting the active occupant",
       "passed": true,
-      "elapsed_us": 1053077,
+      "elapsed_us": 706623,
       "detail": "r1='docs/budget-restored.xlsx' r2='docs/budget-restored-2.xlsx' occupant_intact=true"
     },
     {
@@ -883,7 +883,7 @@
       "category": "recycle-bin",
       "description": "Restoring a deleted file whose parent folder was also deleted recreates missing parent hierarchy cleanly on remote and local disk",
       "passed": true,
-      "elapsed_us": 747996,
+      "elapsed_us": 645382,
       "detail": "restored='archive/2026/q1.csv' parent_recreated=true remote_ok=true"
     },
     {
@@ -891,7 +891,7 @@
       "category": "recycle-bin",
       "description": "Recycle Bin list and restore on an AES-256-GCM encrypted vault file preserves zero-knowledge remote ciphertext while transparently decrypting locally",
       "passed": true,
-      "elapsed_us": 458205,
+      "elapsed_us": 652785,
       "detail": "decrypted_ok=true zero_knowledge=true"
     },
     {
@@ -899,7 +899,7 @@
       "category": "version-history",
       "description": "GET /items/{id}/versions returns newest-first revisions and GET /items/{id}/versions/{vid}/content downloads exact historical bytes without altering current version",
       "passed": true,
-      "elapsed_us": 751052,
+      "elapsed_us": 625246,
       "detail": "versions=[\"3.0\", \"2.0\", \"1.0\"] downloads_ok=true latest_intact=true"
     },
     {
@@ -907,7 +907,7 @@
       "category": "version-history",
       "description": "POST /items/{id}/versions/{vid}/restoreVersion restores historical version as new top revision preserving full history and converges across 2 clients",
       "passed": true,
-      "elapsed_us": 1679054,
+      "elapsed_us": 1097130,
       "detail": "restored_v=1.0 history_len=4 a_ok=true b_ok=true"
     },
     {
@@ -915,7 +915,7 @@
       "category": "version-history",
       "description": "Point-in-time version restore safely backs up unsynced dirty local edits to deterministic *-pre-restore* copy before overwriting local working copy",
       "passed": true,
-      "elapsed_us": 747440,
+      "elapsed_us": 641133,
       "detail": "backup=Some(\"docs/contract-laptop-pre-restore.txt\") backup_bytes_ok=true restored_v1_ok=true audit=true"
     },
     {
@@ -923,7 +923,7 @@
       "category": "version-history",
       "description": "Attempting version restore on an HTTP 423 Locked file fails cleanly with ItemLocked while leaving local dirty modifications untouched",
       "passed": true,
-      "elapsed_us": 704026,
+      "elapsed_us": 535484,
       "detail": "locked_err=true dirty_untouched=true"
     },
     {
@@ -931,7 +931,7 @@
       "category": "version-history",
       "description": "Historical version download and restore on AES-256-GCM encrypted vault files transparently decrypts revisions while server stores only ODV1 ciphertext",
       "passed": true,
-      "elapsed_us": 519133,
+      "elapsed_us": 567575,
       "detail": "dl_v1_ok=true restored_ok=true zero_knowledge=true"
     },
     {
@@ -939,7 +939,7 @@
       "category": "integrity-scrub",
       "description": "Integrity scrubber verifies QuickXorHash + SHA-256 against SQLite WAL and remote Graph metadata while skipping CloudOnly placeholders",
       "passed": true,
-      "elapsed_us": 700716,
+      "elapsed_us": 477355,
       "detail": "scanned=2 ok=2 cloud_only_skipped=2 remote_checked=2"
     },
     {
@@ -947,7 +947,7 @@
       "category": "integrity-scrub",
       "description": "Scrubber detects 1-byte silent bit-rot (same file size) via QuickXorHash + SHA-256, queues clean re-download, and auto-repairs cleanly with --repair",
       "passed": true,
-      "elapsed_us": 790100,
+      "elapsed_us": 470531,
       "detail": "detected_bitrot=true repaired=true post_clean=true"
     },
     {
@@ -955,7 +955,7 @@
       "category": "integrity-scrub",
       "description": "Scrubber detects truncated and missing hydrated files, queues clean re-downloads in SQLite WAL, and subsequent sync restores pristine copies instead of uploading corruption",
       "passed": true,
-      "elapsed_us": 560321,
+      "elapsed_us": 1064388,
       "detail": "repairs_applied=2 no_bad_uploads=true no_bad_deletes=true restored=true"
     },
     {
@@ -963,7 +963,7 @@
       "category": "integrity-scrub",
       "description": "Scrubber --verify-remote --repair detects both encrypted vault local bit-rot and silent remote metadata drift and repairs both cleanly",
       "passed": true,
-      "elapsed_us": 518184,
+      "elapsed_us": 574268,
       "detail": "vault_bitrot_repaired=true remote_drift_repaired=true healthy=true"
     },
     {
@@ -971,7 +971,7 @@
       "category": "bandwidth-schedule",
       "description": "Deterministic work-hours bandwidth schedule throttles Mon-Fri 09:00-18:00 and lifts limits off-peak and on weekends",
       "passed": true,
-      "elapsed_us": 15,
+      "elapsed_us": 103,
       "detail": "work=Some(262144)/Some(1048576) off_peak=None/None weekend=None/None"
     },
     {
@@ -979,7 +979,7 @@
       "category": "bandwidth-schedule",
       "description": "Midnight-wrapping quiet-hours window (22:00-06:00 unlimited vs daytime throttle) evaluates accurately across midnight boundaries and rejects malformed specs",
       "passed": true,
-      "elapsed_us": 18,
+      "elapsed_us": 85,
       "detail": "wrap_unlimited_ok=true day_throttled_ok=true invalid_rejected=true"
     },
     {
@@ -987,7 +987,7 @@
       "category": "bandwidth-schedule",
       "description": "Live HttpGraphClient dynamically switches token-bucket rate limits between throttled work-hours and unlimited off-peak windows",
       "passed": true,
-      "elapsed_us": 1516920,
+      "elapsed_us": 1617423,
       "detail": "peak_throttles=2 after_offpeak_throttles=2 bytes=655360"
     },
     {
@@ -995,15 +995,15 @@
       "category": "cli",
       "description": "End-to-end CLI workflow exercising sync --max-delete-percent + --allow-mass-delete, --bandwidth-schedule, versions list/restore, scrub --verify-remote --repair, trash list/restore, and non-destructive SQLite WAL v5 -> v6 migration",
       "passed": true,
-      "elapsed_us": 978129,
-      "detail": "v7_ok=true versions=true/true scrub=true/true breaker=true/true trash=true/true"
+      "elapsed_us": 1811576,
+      "detail": "v8_ok=true versions=true/true scrub=true/true breaker=true/true trash=true/true"
     },
     {
       "id": "125_safety_governance_randomized_state_machine",
       "category": "governance",
       "description": "Deterministic 24-step randomized governance trace interleaving file edits, version restores, bit-rot injections + scrub repairs, trash restores, and mass-delete circuit breaker trips",
       "passed": true,
-      "elapsed_us": 2999218,
+      "elapsed_us": 3657741,
       "detail": "steps=24 ver_restores=2 scrub_repairs=8 trash_restores=6 breaker_trips=6 final_clean=true"
     },
     {
@@ -1011,15 +1011,15 @@
       "category": "scale",
       "description": "50,000-file three-way sync planning (modifies, renames, conflicts, path validation) plus mass-delete safety circuit breaker evaluation over 50k entries",
       "passed": true,
-      "elapsed_us": 1259411,
-      "detail": "files=50000 actions=650 build=403ms plan=496ms guard=7ms breaker_tripped=true"
+      "elapsed_us": 5409559,
+      "detail": "files=50000 actions=650 build=743ms plan=2976ms guard=25ms breaker_tripped=true"
     },
     {
       "id": "127_fastcdc_chunk_size_bounds_and_determinism",
       "category": "fastcdc",
       "description": "FastCDC Gear-hash chunking enforces 16 KiB / 64 KiB / 256 KiB bounds, determinism, and streaming-vs-slice byte-exact equivalence",
       "passed": true,
-      "elapsed_us": 11726,
+      "elapsed_us": 221483,
       "detail": "verified 8 sizes (incl. 0-byte & boundaries), total_chunks=31"
     },
     {
@@ -1027,15 +1027,15 @@
       "category": "fastcdc",
       "description": "Inserting 4 KiB at byte offset 0 of a 10 MiB binary file achieves >95% FastCDC chunk deduplication in CAS and reproduces byte-identical files with exact QuickXorHash",
       "passed": true,
-      "elapsed_us": 2714344,
-      "detail": "size=10485760B chunks=136/137 reused (99.27% chunks, 99.55% bytes) lossless_qxh=true throughput=1488.5 MiB/s"
+      "elapsed_us": 54060656,
+      "detail": "size=10485760B chunks=136/137 reused (99.27% chunks, 99.55% bytes) lossless_qxh=true throughput=34.8 MiB/s"
     },
     {
       "id": "129_fastcdc_middle_insert_and_delete_shift_invariance",
       "category": "fastcdc",
       "description": "FastCDC shift-invariance preserves >95% chunk deduplication after mid-file 8 KiB insertion and 3 KiB deletion on a 4 MiB binary file",
       "passed": true,
-      "elapsed_us": 1152012,
+      "elapsed_us": 16745734,
       "detail": "reused=58/60 (96.67% chunks, 96.98% bytes) lossless=true"
     },
     {
@@ -1043,7 +1043,7 @@
       "category": "fastcdc",
       "description": "FastCDC manifest delta planner computes exact reused vs transfer bytes (>95% savings) across mid-file overwrite and 64 KiB append",
       "passed": true,
-      "elapsed_us": 1414882,
+      "elapsed_us": 15094686,
       "detail": "delta_reused=79/81 (97.53%) transfer_bytes=240827 total_bytes=6356992"
     },
     {
@@ -1051,7 +1051,7 @@
       "category": "fastcdc",
       "description": "Streaming FastCDC file ingest and atomic disk reconstruction reproduce exact bytes and QuickXorHash",
       "passed": true,
-      "elapsed_us": 982169,
+      "elapsed_us": 5332049,
       "detail": "streamed=1572864B chunks=21 restored_exact=true"
     },
     {
@@ -1059,7 +1059,7 @@
       "category": "fastcdc",
       "description": "Cross-drive FastCDC chunk deduplication between Personal OneDrive and SharePoint safely retains shared chunks during reference-counted CAS GC",
       "passed": true,
-      "elapsed_us": 1426760,
+      "elapsed_us": 6845920,
       "detail": "cross_drive_dedup_chunks=11 detached=13 gc_removed=3 surviving_exact=true"
     },
     {
@@ -1067,7 +1067,7 @@
       "category": "fastcdc",
       "description": "Flipping 1 bit in a physical FastCDC chunk blob triggers immediate HashMismatch rejection on both memory and atomic file reconstruction",
       "passed": true,
-      "elapsed_us": 659960,
+      "elapsed_us": 1478478,
       "detail": "rejected_mem=true rejected_file=true no_corrupt_out=true"
     },
     {
@@ -1075,7 +1075,7 @@
       "category": "fastcdc",
       "description": "Repeated 128 KiB blocks inside a single binary image deduplicate intra-file in CAS while reconstructing losslessly",
       "passed": true,
-      "elapsed_us": 112145,
+      "elapsed_us": 2114970,
       "detail": "total_chunks=15 unique_chunks=9 intra_dedup_chunks=6 lossless=true"
     },
     {
@@ -1083,7 +1083,7 @@
       "category": "fastcdc",
       "description": "Custom FastCDC chunk bounds (4 KiB / 16 KiB / 64 KiB) succeed while invalid chunk size or normalization configs return typed CoreError",
       "passed": true,
-      "elapsed_us": 743,
+      "elapsed_us": 59981,
       "detail": "custom_chunks=13 invalid_rejected=(true,true,true,true)"
     },
     {
@@ -1091,7 +1091,7 @@
       "category": "fastcdc",
       "description": "In-place logical file updates V1 -> V2 -> V3 safely rebind CAS chunk refs, reclaim obsolete chunks via GC, and reconstruct V3 losslessly",
       "passed": true,
-      "elapsed_us": 1056338,
+      "elapsed_us": 4635636,
       "detail": "rebind_v3_dedup_chunks=10 gc_reclaimed_blobs=4 v3_exact=true"
     },
     {
@@ -1099,7 +1099,7 @@
       "category": "unicode-normalization",
       "description": "Pure-Rust UAX #15 NFC/NFD normalization handles Latin, Vietnamese multi-combining-mark CCC reordering, Greek, and Cyrillic filenames accurately",
       "passed": true,
-      "elapsed_us": 217,
+      "elapsed_us": 6962,
       "detail": "verified 8 Latin/Vietnamese/Greek/Cyrillic NFC<->NFD pairs"
     },
     {
@@ -1107,7 +1107,7 @@
       "category": "unicode-normalization",
       "description": "Algorithmic UAX #15 Hangul syllable Jamo composition/decomposition and Japanese Hiragana/Katakana dakuten/handakuten NFC <-> NFD round-trip",
       "passed": true,
-      "elapsed_us": 68,
+      "elapsed_us": 1285,
       "detail": "verified 3 Hangul & Japanese Kana NFC<->NFD pairs"
     },
     {
@@ -1115,7 +1115,7 @@
       "category": "unicode-normalization",
       "description": "Path validator detects both sibling file and ancestor directory NFC/NFD collisions while preserving pure ASCII case-collision classification",
       "passed": true,
-      "elapsed_us": 56,
+      "elapsed_us": 825,
       "detail": "unicode_collisions=2 case_collisions=1"
     },
     {
@@ -1123,7 +1123,7 @@
       "category": "unicode-normalization",
       "description": "Three-way sync planner emits zero actions across repeated cycles when macOS (NFD) and Windows/OneDrive (NFC) hold canonically equivalent paths with equal content",
       "passed": true,
-      "elapsed_us": 813,
+      "elapsed_us": 3498,
       "detail": "cycles=10 total_pingpong_actions=0"
     },
     {
@@ -1131,7 +1131,7 @@
       "category": "unicode-normalization",
       "description": "Edits on macOS NFD propagate as single canonical NFC Upload (and remote NFC edits as single Download) with zero spurious rename or delete churn",
       "passed": true,
-      "elapsed_us": 223,
+      "elapsed_us": 984,
       "detail": "local_nfd_upload_ok=true remote_nfc_download_ok=true"
     },
     {
@@ -1139,7 +1139,7 @@
       "category": "unicode-normalization",
       "description": "Simultaneous divergent edits on macOS NFD vs Windows NFC resolve safely via ResolveEditEditConflict preserving both versions under NFC conflict copy",
       "passed": true,
-      "elapsed_us": 102,
+      "elapsed_us": 1667,
       "detail": "actions=[ResolveEditEditConflict { path: \"notes/café.md\", local_source_path: Some(\"notes/cafe\\u{301}.md\"), conflict_copy_path: \"notes/café-macbook-conflict.md\", local_hash: \"qxh-mac\", remote_hash: \"qxh-win\" }]"
     },
     {
@@ -1147,7 +1147,7 @@
       "category": "unicode-normalization",
       "description": "Coexisting distinct local NFC and NFD files in the same directory preserve BOTH files via deterministic OneDrive-safe NFC ResolveUnicodeCollision copy",
       "passed": true,
-      "elapsed_us": 93,
+      "elapsed_us": 1385,
       "detail": "preserved_nfd=true winner_upload=true actions=2"
     },
     {
@@ -1155,7 +1155,7 @@
       "category": "unicode-normalization",
       "description": "Live HTTP two-client real-disk sync between macOS NFD client and Windows NFC client converges cleanly across 5+ alternating cycles with zero rename ping-pong",
       "passed": true,
-      "elapsed_us": 1590189,
+      "elapsed_us": 1774936,
       "detail": "win_v1=true idle_actions=0 mac_v2=true win_v3=true final_idle=0"
     },
     {
@@ -1163,7 +1163,7 @@
       "category": "unicode-normalization",
       "description": "Live HTTP real-disk sync preserves both distinct colliding NFC and NFD files written in one directory and replicates both cleanly to a second client",
       "passed": true,
-      "elapsed_us": 714633,
+      "elapsed_us": 1052346,
       "detail": "preserved='café-linux-a-unicode-conflict.txt' both_files_on_a=(true,true) both_files_on_b=(true,true) settled=true"
     },
     {
@@ -1171,7 +1171,7 @@
       "category": "unicode-normalization",
       "description": "Combined case-folding and NFC/NFD ancestor directory collision (Café/report.txt vs cafe\\u0301/notes.txt) preserves both files safely without silent loss",
       "passed": true,
-      "elapsed_us": 144,
+      "elapsed_us": 1291,
       "detail": "dir_unicode_collisions=1 preserved_nfd=true kept_nfc=true"
     },
     {
@@ -1179,7 +1179,7 @@
       "category": "multi-account",
       "description": "Pure-Rust accounts.toml parser round-trips Personal + Business + SharePoint configs and rejects duplicate names, overlapping roots, shared DBs, and shared token stores",
       "passed": true,
-      "elapsed_us": 121,
+      "elapsed_us": 3860,
       "detail": "accounts=2 roundtrip_eq=true isolation_rejects=(true,true,true,true)"
     },
     {
@@ -1187,7 +1187,7 @@
       "category": "multi-account",
       "description": "Concurrent sync-all across Personal, Business, and SharePoint accounts with isolated SQLite WAL DBs, isolated 0600 OAuth2 tokens, and isolated local roots",
       "passed": true,
-      "elapsed_us": 963402,
+      "elapsed_us": 1018924,
       "detail": "succeeded=3/3 dbs_isolated=true deterministic_order=true"
     },
     {
@@ -1195,7 +1195,7 @@
       "category": "multi-account",
       "description": "Insecure 0644 credential file fails only the offending account while sibling accounts sync cleanly with strict zero-token-leak redaction",
       "passed": true,
-      "elapsed_us": 678635,
+      "elapsed_us": 744312,
       "detail": "succeeded=2 failed=1 siblings_ok=(true,true) no_secret_leak=true"
     },
     {
@@ -1203,7 +1203,7 @@
       "category": "multi-account",
       "description": "Per-account selective conflict policies (keep-local vs keep-remote vs keep-both) apply independently in a single concurrent sync-all run",
       "passed": true,
-      "elapsed_us": 1046613,
+      "elapsed_us": 974487,
       "detail": "local_won=true remote_won=true both_kept=true auto_resolved_all=true"
     },
     {
@@ -1211,15 +1211,15 @@
       "category": "multi-account",
       "description": "Per-account selective bandwidth throttling shapes one account independently while sibling business account uploads unthrottled",
       "passed": true,
-      "elapsed_us": 1043508,
-      "detail": "throttled_ms=1041 unlimited_ms=613"
+      "elapsed_us": 1280590,
+      "detail": "throttled_ms=1271 unlimited_ms=731"
     },
     {
       "id": "152_multi_account_unified_status_all_json",
       "category": "multi-account",
       "description": "Unified status --all --json aggregates hydrated/CloudOnly bytes, 0600 credential checks, active conflicts, and per-account health across all isolated accounts",
       "passed": true,
-      "elapsed_us": 1146983,
+      "elapsed_us": 2508603,
       "detail": "accounts=3 healthy=2 unhealthy=1 conflicts=1 hydrated_B=54 cloud_only_B=39"
     },
     {
@@ -1227,7 +1227,7 @@
       "category": "multi-account",
       "description": "Multiple accounts with isolated SQLite sync DBs safely share one CAS + FastCDC block dedup store without cross-account sync metadata bleed",
       "passed": true,
-      "elapsed_us": 1304838,
+      "elapsed_us": 3220979,
       "detail": "sync_all_ok=true cdc_reused=6/7 (85.7%)"
     },
     {
@@ -1235,7 +1235,7 @@
       "category": "cli",
       "description": "End-to-end CLI binary workflow exercising sync-all --config accounts.toml --json, status --all --json, validate-tree NFC/NFD collision detection, and cdc-store/cdc-reconstruct",
       "passed": true,
-      "elapsed_us": 2893997,
+      "elapsed_us": 3379081,
       "detail": "sync_all=true status_all=true validate_unicode=true cdc_cli=true"
     },
     {
@@ -1243,15 +1243,15 @@
       "category": "scale",
       "description": "100,000-file three-way sync planning (modifies, renames, conflicts, path validation) plus 100k-file mass-delete circuit breaker evaluation",
       "passed": true,
-      "elapsed_us": 2210247,
-      "detail": "files=100000 actions=1300 build=386ms plan=850ms guard=16ms breaker_tripped=true"
+      "elapsed_us": 13772415,
+      "detail": "files=100000 actions=1300 build=1627ms plan=6557ms guard=116ms breaker_tripped=true"
     },
     {
       "id": "156_pass8_randomized_cdc_unicode_multi_account_invariants",
       "category": "governance",
       "description": "Combined Pass 8 invariant stress test verifying FastCDC shift-invariance, NFC/NFD collision preservation & zero ping-pong, and concurrent multi-account idempotence",
       "passed": true,
-      "elapsed_us": 3076012,
+      "elapsed_us": 11045395,
       "detail": "accounts=3 idempotent_cycle2_actions=0 cdc_reuse=96.4% all_healthy=true"
     },
     {
@@ -1259,7 +1259,7 @@
       "category": "conflict-merge",
       "description": "3-way structural JSON merge auto-resolves disjoint nested keys, additions, deletions, and identical convergent edits deterministically",
       "passed": true,
-      "elapsed_us": 138,
+      "elapsed_us": 1491,
       "detail": "format=json det=true eq=true qxh=true local_edits=3 remote_edits=3 converged=1"
     },
     {
@@ -1267,7 +1267,7 @@
       "category": "conflict-merge",
       "description": "True overlapping JSON value edit and delete-vs-modify conflicts report exact JSON pointer locations cleanly",
       "passed": true,
-      "elapsed_us": 34,
+      "elapsed_us": 154,
       "detail": "conflicts=[\"/app/theme\", \"/keep_or_drop\"] expected=[\"/app/theme\", \"/keep_or_drop\"]"
     },
     {
@@ -1275,7 +1275,7 @@
       "category": "conflict-merge",
       "description": "3-way CSV primary-key row and cell merge preserves RFC 4180 quoted commas, embedded newlines, escaped quotes, inserts, and deletes",
       "passed": true,
-      "elapsed_us": 81,
+      "elapsed_us": 384,
       "detail": "rows=4 count_ok=true cells_ok=true deleted_ok=true local=4 remote=3"
     },
     {
@@ -1283,7 +1283,7 @@
       "category": "conflict-merge",
       "description": "Overlapping CSV cell edit on same primary key+column and delete-vs-modify row conflict report exact PK and column locations",
       "passed": true,
-      "elapsed_us": 24,
+      "elapsed_us": 101,
       "detail": "conflicts=[\"row[id=1].status\", \"row[id=2]\"] expected=[\"row[id=1].status\", \"row[id=2]\"]"
     },
     {
@@ -1291,7 +1291,7 @@
       "category": "conflict-merge",
       "description": "Line-level LCS 3-way Markdown merge cleanly combines non-overlapping heading/section edits, insertions, and deletions",
       "passed": true,
-      "elapsed_us": 21,
+      "elapsed_us": 128,
       "detail": "eq=true local_hunks=2 remote_hunks=1 converged=0"
     },
     {
@@ -1299,7 +1299,7 @@
       "category": "conflict-merge",
       "description": "Overlapping Markdown line edits on the same span cleanly report line-range conflict without silent overwrite",
       "passed": true,
-      "elapsed_us": 13,
+      "elapsed_us": 74,
       "detail": "conflicts=1 locs=[\"lines 3..3\"]"
     },
     {
@@ -1307,7 +1307,7 @@
       "category": "conflict-merge",
       "description": "Live HTTP two-client real-disk sync auto-merges concurrent non-overlapping JSON, CSV, and Markdown edits with zero -conflict duplicates",
       "passed": true,
-      "elapsed_us": 2784270,
+      "elapsed_us": 2351901,
       "detail": "semantic_merges=3 zero_spam=true json=true csv=true md=true"
     },
     {
@@ -1315,7 +1315,7 @@
       "category": "conflict-merge",
       "description": "Live HTTP two-client sync falls back cleanly to -<host>-conflict copy preservation on true overlapping JSON conflict",
       "passed": true,
-      "elapsed_us": 1390309,
+      "elapsed_us": 3276708,
       "detail": "semantic_merges=0 conflict_copy=true active_conflicts=1"
     },
     {
@@ -1323,7 +1323,7 @@
       "category": "conflict-merge",
       "description": "Detects Microsoft Word (~$ truncated & exact), Excel, PowerPoint, LibreOffice (.~lock.*#), and *.tmp lock files and defers paired documents cleanly",
       "passed": true,
-      "elapsed_us": 203,
+      "elapsed_us": 753,
       "detail": "pairs=true tmp=true active=true deferred=6 zero_uploads=true"
     },
     {
@@ -1331,7 +1331,7 @@
       "category": "conflict-merge",
       "description": "Live HTTP real-disk sync defers uploading/conflicting an Office document while ~$ lock is active and syncs cleanly after unlock",
       "passed": true,
-      "elapsed_us": 485691,
+      "elapsed_us": 937931,
       "detail": "deferred_ok=true unlocked_ok=true"
     },
     {
@@ -1339,7 +1339,7 @@
       "category": "migration",
       "description": "Transactionally converts local mirror into dehydrated CloudOnly stubs backed by FastCDC CAS with zero remote deletions",
       "passed": true,
-      "elapsed_us": 590891,
+      "elapsed_us": 1364818,
       "detail": "dehydrated=2 reclaimed=49152B chunks=0 remote_deletes=0"
     },
     {
@@ -1347,7 +1347,7 @@
       "category": "migration",
       "description": "migrate-mode --to on-demand --pin preserves pinned folders and nested files as AlwaysKeep on disk while dehydrating unpinned trees",
       "passed": true,
-      "elapsed_us": 871540,
+      "elapsed_us": 2699494,
       "detail": "pinned=2 dehydrated=1 states_ok=true"
     },
     {
@@ -1355,7 +1355,7 @@
       "category": "migration",
       "description": "migrate-mode --to on-demand respects cache budget by evicting oldest clean files in strict deterministic LRU order",
       "passed": true,
-      "elapsed_us": 564772,
+      "elapsed_us": 1051635,
       "detail": "evicted_lru=2 dehydrated=[\"a_oldest.bin\", \"b_middle.bin\"]"
     },
     {
@@ -1363,7 +1363,7 @@
       "category": "migration",
       "description": "Zero-data-loss guarantee: locally dirty/unsynced files are never dehydrated during mirror->on-demand migration",
       "passed": true,
-      "elapsed_us": 730087,
+      "elapsed_us": 679305,
       "detail": "skipped_dirty=[\"dirty.txt\"] dehydrated=[\"clean.txt\"]"
     },
     {
@@ -1371,7 +1371,7 @@
       "category": "migration",
       "description": "migrate-mode --to mirror hydrates CloudOnly placeholders from FastCDC CAS (with Graph fallback) and verifies QuickXorHash + SHA-256",
       "passed": true,
-      "elapsed_us": 1297781,
+      "elapsed_us": 3308803,
       "detail": "hydrated=2 (cas=1, remote=1) verified=2"
     },
     {
@@ -1379,7 +1379,7 @@
       "category": "migration",
       "description": "Crash mid-migration during mirror->on-demand replays only remaining SQLite WAL checkpointed files cleanly on restart",
       "passed": true,
-      "elapsed_us": 2104315,
+      "elapsed_us": 828693,
       "detail": "crashed=true resumed=true replayed=2 done=true"
     },
     {
@@ -1387,7 +1387,7 @@
       "category": "migration",
       "description": "Crash mid-hydration during on-demand->mirror replays cleanly from SQLite WAL with exact byte restoration",
       "passed": true,
-      "elapsed_us": 1000744,
+      "elapsed_us": 1027805,
       "detail": "crashed=true resumed=true replayed=2 all_exact=true"
     },
     {
@@ -1395,7 +1395,7 @@
       "category": "migration",
       "description": "Full mirror -> on-demand -> mirror roundtrip preserves bit-exact QuickXorHash, SHA-256, and Unix executable bits",
       "passed": true,
-      "elapsed_us": 930395,
+      "elapsed_us": 3476572,
       "detail": "sha_eq=true qxh_eq=true exec_ok=true"
     },
     {
@@ -1403,7 +1403,7 @@
       "category": "migration",
       "description": "Corrupted FastCDC CAS chunk during on-demand->mirror hydration is rejected by dual-hash verification without writing corrupt bytes",
       "passed": true,
-      "elapsed_us": 486414,
+      "elapsed_us": 475093,
       "detail": "rejected=true target_clean=true"
     },
     {
@@ -1411,7 +1411,7 @@
       "category": "sharepoint-governance",
       "description": "SharePointOrgBinder binds multiple (siteId, driveId) libraries per org in SQLite WAL v7, rejecting overlapping roots",
       "passed": true,
-      "elapsed_us": 528094,
+      "elapsed_us": 599237,
       "detail": "libraries=2 overlap_rejected=true"
     },
     {
@@ -1419,7 +1419,7 @@
       "category": "sharepoint-governance",
       "description": "Live HTTP sync blocks overwriting a SharePoint file checked out by another user with zero PUTs and local edit preservation",
       "passed": true,
-      "elapsed_us": 299794,
+      "elapsed_us": 487044,
       "detail": "blocked=[\"spec.docx\"] zero_puts=true remote_intact=true"
     },
     {
@@ -1427,7 +1427,7 @@
       "category": "sharepoint-governance",
       "description": "SharePoint file checked out by current user uploads cleanly, and deferred edits converge immediately once another user checks in",
       "passed": true,
-      "elapsed_us": 1574080,
+      "elapsed_us": 549937,
       "detail": "mine_up=true blocked=true converged=true"
     },
     {
@@ -1435,7 +1435,7 @@
       "category": "sharepoint-governance",
       "description": "Local delete and rename of a SharePoint file checked out by another user are blocked cleanly with zero DELETE/PATCH sent",
       "passed": true,
-      "elapsed_us": 1335366,
+      "elapsed_us": 560774,
       "detail": "blocked=[\"locked_del.docx\", \"locked_ren.docx\"] zero_deletes=true intact=true"
     },
     {
@@ -1443,7 +1443,7 @@
       "category": "sharepoint-governance",
       "description": "SharePoint Retention / Hold Label prevents remote deletion or purge and surfaces explicit RetentionLocked action with zero DELETEs",
       "passed": true,
-      "elapsed_us": 613027,
+      "elapsed_us": 3316592,
       "detail": "has_action=true zero_deletes=true remote_safe=true"
     },
     {
@@ -1451,7 +1451,7 @@
       "category": "sharepoint-governance",
       "description": "Immutable SharePoint Regulatory Record lock blocks overwriting and deleting while non-locked sibling files sync normally",
       "passed": true,
-      "elapsed_us": 560289,
+      "elapsed_us": 464447,
       "detail": "record_safe=true sibling_synced=true"
     },
     {
@@ -1459,7 +1459,7 @@
       "category": "sharepoint-governance",
       "description": "Mid-sync server HTTP 403 itemRetentionLocked race is caught cleanly and surfaced as RetentionLocked without data loss",
       "passed": true,
-      "elapsed_us": 290080,
+      "elapsed_us": 773600,
       "detail": "retention_locked=[\"hold.pdf\"] server_403_blocks=1"
     },
     {
@@ -1467,7 +1467,7 @@
       "category": "sharepoint-governance",
       "description": "Multi-library org sync combines Legal retention holds, Engineering check-out locks, and Finance semantic JSON auto-merge in one run",
       "passed": true,
-      "elapsed_us": 2124895,
+      "elapsed_us": 1656370,
       "detail": "libs=3 ret=1 co=1 sem_merges=1"
     },
     {
@@ -1475,15 +1475,15 @@
       "category": "sharepoint-governance",
       "description": "Opening a legacy v6 SQLite WAL sync DB upgrades cleanly to v7 (mode_migrations, sharepoint_libraries, sharepoint_governance)",
       "passed": true,
-      "elapsed_us": 366911,
-      "detail": "v7_ok=true preserved=true v7_tables=true"
+      "elapsed_us": 424881,
+      "detail": "v8_ok=true preserved=true v7_tables=true"
     },
     {
       "id": "185_cli_migrate_mode_semantic_merge_sharepoint_e2e",
       "category": "cli",
       "description": "End-to-end CLI binary test exercising migrate-mode (--to on-demand / --to mirror / --pin), semantic-merge, sharepoint-bind, and sharepoint-governance",
       "passed": true,
-      "elapsed_us": 3416414,
+      "elapsed_us": 1181027,
       "detail": "sync=true fod=true mir=true merge=true sp=true"
     },
     {
@@ -1491,8 +1491,248 @@
       "category": "governance",
       "description": "Combined Pass 9 stress & invariant suite verifying deterministic JSON/CSV/Markdown merges, Office lock deferral, and SharePoint Check-Out/Retention guards",
       "passed": true,
-      "elapsed_us": 571,
+      "elapsed_us": 4453,
       "detail": "merge_ok=true office_ok=true gov_ok=true"
+    },
+    {
+      "id": "187_crypt_overlay_chunked_aead_roundtrip_and_zero_plaintext",
+      "category": "crypt-overlay",
+      "description": "Pure-Rust ODC1 authenticated chunked encryption (Fixed + FastCDC modes) guarantees exact roundtrip decryption, QuickXorHash ciphertext digest, and zero plaintext leakage",
+      "passed": true,
+      "elapsed_us": 442738,
+      "detail": "verified=16 chunked ODC1 Fixed+FastCDC roundtrips with zero plaintext leak"
+    },
+    {
+      "id": "188_crypt_overlay_deterministic_urlsafe_filenames",
+      "category": "crypt-overlay",
+      "description": "Deterministic URL-safe odc1_ encrypted filenames across nested paths, spaces, and Unicode satisfy OneDrive case-insensitive rules with zero plaintext filename leakage",
+      "passed": true,
+      "elapsed_us": 20790,
+      "detail": "paths=4 url_safe=true case_collision_free=true"
+    },
+    {
+      "id": "189_crypt_overlay_wrong_passphrase_rejected",
+      "category": "crypt-overlay",
+      "description": "Wrong vault passphrases are strictly rejected in constant time during unlock and decryption with failed-attempt tracking and zero secret leakage in audit logs",
+      "passed": true,
+      "elapsed_us": 73158,
+      "detail": "rejected=5 attempts=5 zero_leak=true"
+    },
+    {
+      "id": "190_crypt_overlay_tamper_single_bit_and_tag_rejected",
+      "category": "crypt-overlay",
+      "description": "Single-bit tampering across every ODC1 stream region (magic, flags, header, nonce, ciphertext, 128-bit GCM tag, trailer counts, trailer HMAC) is strictly rejected",
+      "passed": true,
+      "elapsed_us": 1203384,
+      "detail": "rejected all 34 single-bit flips across header/chunk/tag/trailer"
+    },
+    {
+      "id": "191_crypt_overlay_truncation_reorder_duplicate_pathswap_rejected",
+      "category": "crypt-overlay",
+      "description": "Stream structural attacks (mid-header/mid-chunk/missing-trailer truncation, chunk reordering, chunk duplication, trailing bytes, cross-file path-swapping) are strictly rejected",
+      "passed": true,
+      "elapsed_us": 915714,
+      "detail": "chunks=6 trunc=true/true/true reorder=true dup=true trail=true pathswap=true"
+    },
+    {
+      "id": "192_crypt_overlay_fastcdc_cas_dedup_and_qxh_verify",
+      "category": "crypt-overlay",
+      "description": "Zero-knowledge ODC1 FastCDC keyed-convergent encryption achieves high ciphertext dedup in CAS on 4 KiB prepend with QuickXorHash verification and zero plaintext in CAS",
+      "passed": true,
+      "elapsed_us": 7945842,
+      "detail": "dedup=83.63% (26/31 chunks) cas_zero_plaintext=true exact_roundtrip=true"
+    },
+    {
+      "id": "193_crypt_overlay_corrupt_cas_ciphertext_qxh_rejected",
+      "category": "crypt-overlay",
+      "description": "Single-bit corruption of an encrypted ciphertext chunk inside FastCDC CAS is rejected by dual-hash and AEAD verification and flagged by vault-verify",
+      "passed": true,
+      "elapsed_us": 458107,
+      "detail": "recon_rejected=true verify_failed=true failures=1"
+    },
+    {
+      "id": "194_crypt_overlay_two_client_live_zero_knowledge_sync",
+      "category": "crypt-overlay",
+      "description": "Live HTTP two-client real-disk sync with designated encrypted folders keeps OneDrive cloud strictly zero-knowledge while sibling public folders stay plaintext",
+      "passed": true,
+      "elapsed_us": 1563018,
+      "detail": "encrypted_remote_files=2 zero_leak=true client_b_converged=true"
+    },
+    {
+      "id": "195_crypt_overlay_multi_folder_scope_and_zero_key_leak",
+      "category": "crypt-overlay",
+      "description": "Multi-folder case-insensitive overlay scoping keeps root folder visible while redacting all passphrases/keys from Debug, JSON status, and SQLite audit logs",
+      "passed": true,
+      "elapsed_us": 13517,
+      "detail": "root_visible=true case_scope=true outside_plain=true zero_leak=true"
+    },
+    {
+      "id": "196_crypt_overlay_session_key_0600_and_lock_wipe",
+      "category": "crypt-overlay",
+      "description": "Unlocked ephemeral vault session key enforces Unix 0600 permissions, rejects 0644 tampering, and securely wipes & deletes the file on vault-lock",
+      "passed": true,
+      "elapsed_us": 476076,
+      "detail": "created=true mode_0600=true wiped_on_lock=true insecure_0644_rejected=true"
+    },
+    {
+      "id": "197_personal_vault_init_lock_unlock_state_machine",
+      "category": "personal-vault",
+      "description": "Personal Vault state machine transitions cleanly across init-locked, failed unlock, unlock, encrypt/decrypt, explicit lock refusal, and re-unlock",
+      "passed": true,
+      "elapsed_us": 38906,
+      "detail": "init_locked=true wrong_rej=true refused_locked=true roundtrip_ok=true"
+    },
+    {
+      "id": "198_personal_vault_inactivity_autolock_enforcement",
+      "category": "personal-vault",
+      "description": "Personal Vault automatically locks once inactivity timeout elapses, refusing decryption with VaultLocked until explicitly unlocked",
+      "passed": true,
+      "elapsed_us": 19114,
+      "detail": "timeout=300s before_ok=true autolock_refused=true reason_ok=true"
+    },
+    {
+      "id": "199_personal_vault_activity_heartbeat_extends_window",
+      "category": "personal-vault",
+      "description": "Authorized unlocked vault activity advances the sliding heartbeat window, keeping active sessions unlocked and locking cleanly after subsequent idle timeout",
+      "passed": true,
+      "elapsed_us": 15468,
+      "detail": "sliding_ops=true/true/true remaining_200s=true locked_after_idle=true"
+    },
+    {
+      "id": "200_personal_vault_locked_refuses_live_disk_sync",
+      "category": "personal-vault",
+      "description": "Live HTTP DiskSyncClient refuses vault sync with VaultLocked after inactivity auto-lock (zero uploads while locked) and resumes cleanly once unlocked",
+      "passed": true,
+      "elapsed_us": 589164,
+      "detail": "refused=true zero_uploaded_while_locked=true synced_after_unlock=true"
+    },
+    {
+      "id": "201_personal_vault_verify_clean_and_tampered_detection",
+      "category": "personal-vault",
+      "description": "vault-verify passes on clean encrypted items + CAS blobs, refuses while locked, and reports exact path failures on tampered files",
+      "passed": true,
+      "elapsed_us": 627950,
+      "detail": "clean=true locked_refused=true tamper_detected=true"
+    },
+    {
+      "id": "202_personal_vault_restart_persistence_and_clock_rollback_safety",
+      "category": "personal-vault",
+      "description": "Personal Vault auto-lock deadlines persist across SQLite WAL daemon restarts and safely tolerate backward wall-clock jumps without panicking or unlocking",
+      "passed": true,
+      "elapsed_us": 347666,
+      "detail": "rollback_safe=true expired_across_restart=true"
+    },
+    {
+      "id": "203_throttle_daytime_vs_offpeak_schedule_windows",
+      "category": "bandwidth-throttle",
+      "description": "Scheduled token-bucket bandwidth throttler enforces separate daytime vs off-peak and weekend upload/download caps with exact integer wait math",
+      "passed": true,
+      "elapsed_us": 82,
+      "detail": "daytime_ok=true offpeak_ok=true weekend_ok=true"
+    },
+    {
+      "id": "204_throttle_midnight_wrap_and_burst_preservation",
+      "category": "bandwidth-throttle",
+      "description": "Scheduled bandwidth throttler handles midnight-wrapping windows (22:00-06:00), custom burst_ratio_ms, and cumulative accounting across window transitions",
+      "passed": true,
+      "elapsed_us": 67,
+      "detail": "wrap_ok=true burst_500ms_ok=true transitions=2 total_bytes=102400"
+    },
+    {
+      "id": "205_throttle_pause_resume_persists_across_daemon_restart",
+      "category": "bandwidth-throttle",
+      "description": "Sync pause/resume state persists across SQLite WAL daemon restarts, blocking live HTTP transfers with SyncPaused until explicitly resumed",
+      "passed": true,
+      "elapsed_us": 573345,
+      "detail": "paused_refused=true zero_sent=true synced_after_resume=true"
+    },
+    {
+      "id": "206_throttle_timed_pause_auto_resume_window",
+      "category": "bandwidth-throttle",
+      "description": "Timed pause refuses transfers until resume_at_ns and automatically resumes & persists active state upon deadline expiry across restarts",
+      "passed": true,
+      "elapsed_us": 415244,
+      "detail": "paused_before_expiry=true auto_resumed=true persisted=true"
+    },
+    {
+      "id": "207_throttle_live_http_upload_download_shaping",
+      "category": "bandwidth-throttle",
+      "description": "Live HTTP DiskSyncClient enforces daytime bandwidth schedule shaping and dynamically switches to unlimited off-peak speed",
+      "passed": true,
+      "elapsed_us": 1750915,
+      "detail": "throttled=1234ms events=1 offpeak=167ms total_up=262144B"
+    },
+    {
+      "id": "208_throttle_invalid_config_and_schedule_rejection",
+      "category": "bandwidth-throttle",
+      "description": "Malformed bandwidth schedule specs, empty/out-of-range time windows, and invalid burst ratios return typed CoreError without panicking",
+      "passed": true,
+      "elapsed_us": 171,
+      "detail": "bad_schedules_rejected=6/6 bad_burst_rejected=3/3"
+    },
+    {
+      "id": "209_metrics_bytes_uploaded_and_downloaded_accuracy",
+      "category": "prometheus-metrics",
+      "description": "Prometheus onedrive_sync_bytes_uploaded_total and onedrive_sync_bytes_downloaded_total match exact simple + chunked transferred bytes",
+      "passed": true,
+      "elapsed_us": 1187448,
+      "detail": "uploaded=353000B downloaded=353000B expected=353000B"
+    },
+    {
+      "id": "210_metrics_conflicts_auto_merged_accuracy",
+      "category": "prometheus-metrics",
+      "description": "Prometheus onedrive_sync_conflicts_auto_merged_total accurately counts concurrent 3-way semantic JSON, CSV, and Markdown auto-merges",
+      "passed": true,
+      "elapsed_us": 1400977,
+      "detail": "conflicts_auto_merged_total=3"
+    },
+    {
+      "id": "211_metrics_sharepoint_retention_blocked_accuracy",
+      "category": "prometheus-metrics",
+      "description": "Prometheus onedrive_sharepoint_retention_blocked_total accurately counts SharePoint Retention Label and Record Lock blocked operations",
+      "passed": true,
+      "elapsed_us": 332628,
+      "detail": "sharepoint_retention_blocked_total=2"
+    },
+    {
+      "id": "212_metrics_cas_dedup_ratio_accuracy",
+      "category": "prometheus-metrics",
+      "description": "Prometheus onedrive_cas_dedup_ratio accurately reports finite [0.0, 1.0] savings across empty, unique, 2x/3x duplicate, and FastCDC delta CAS stores",
+      "passed": true,
+      "elapsed_us": 1773565,
+      "detail": "empty=0.00 1x=0.00 2x=0.50 3x=0.666667 fastcdc_2rev=0.4138"
+    },
+    {
+      "id": "213_metrics_sync_errors_total_and_vault_throttle_gauges",
+      "category": "prometheus-metrics",
+      "description": "Prometheus onedrive_sync_errors_total, onedrive_vault_locked, and onedrive_throttle_paused accurately reflect live error & state transitions",
+      "passed": true,
+      "elapsed_us": 357681,
+      "detail": "errors=true paused_1_to_0=true/true locked_1_to_0=true/true"
+    },
+    {
+      "id": "214_metrics_prometheus_http_endpoint_grammar_strict",
+      "category": "prometheus-metrics",
+      "description": "Live HTTP /metrics endpoint serves strict Prometheus 0.0.4 exposition text with all Pass 5 and Pass 10 metric families validated by strict parser",
+      "passed": true,
+      "elapsed_us": 576922,
+      "detail": "http_ok=true families=33 samples=33 required_ok=true"
+    },
+    {
+      "id": "215_sqlite_v7_to_v8_migration_and_cli_pass10_e2e",
+      "category": "cli",
+      "description": "Non-destructive SQLite WAL v7 -> v8 upgrade and real compiled CLI end-to-end test of vault-init, vault-lock, vault-unlock, vault-verify, throttle, pause, resume, and metrics",
+      "passed": true,
+      "elapsed_us": 2355990,
+      "detail": "v8_ok=true cli_e2e_ok=true prom_ok=true"
+    },
+    {
+      "id": "216_pass10_combined_security_throttle_metrics_invariants",
+      "category": "security-observability",
+      "description": "Combined Pass 10 end-to-end invariant suite verifying zero-knowledge Personal Vault auto-lock, FastCDC CAS dedup, semantic merge, retention lock, pause/resume, and live Prometheus /metrics",
+      "passed": true,
+      "elapsed_us": 2522367,
+      "detail": "up=49362B merged=1 ret=1 cas_ratio=0.1640 errs=1 vault_locked=1"
     }
   ]
 }

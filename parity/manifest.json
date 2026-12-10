@@ -1118,6 +1118,186 @@
       "category": "governance",
       "description": "Combined Pass 9 stress & invariant suite verifying deterministic JSON/CSV/Markdown merges, Office lock deferral, and SharePoint Check-Out/Retention guards",
       "fixture": "fixtures/186_pass9_combined_enterprise_governance_invariants.json"
+    },
+    {
+      "id": "187_crypt_overlay_chunked_aead_roundtrip_and_zero_plaintext",
+      "category": "crypt-overlay",
+      "description": "Pure-Rust ODC1 authenticated chunked encryption (Fixed + FastCDC modes) guarantees exact roundtrip decryption, QuickXorHash ciphertext digest, and zero plaintext leakage",
+      "fixture": "fixtures/187_crypt_overlay_chunked_aead_roundtrip_and_zero_plaintext.json"
+    },
+    {
+      "id": "188_crypt_overlay_deterministic_urlsafe_filenames",
+      "category": "crypt-overlay",
+      "description": "Deterministic URL-safe odc1_ encrypted filenames across nested paths, spaces, and Unicode satisfy OneDrive case-insensitive rules with zero plaintext filename leakage",
+      "fixture": "fixtures/188_crypt_overlay_deterministic_urlsafe_filenames.json"
+    },
+    {
+      "id": "189_crypt_overlay_wrong_passphrase_rejected",
+      "category": "crypt-overlay",
+      "description": "Wrong vault passphrases are strictly rejected in constant time during unlock and decryption with failed-attempt tracking and zero secret leakage in audit logs",
+      "fixture": "fixtures/189_crypt_overlay_wrong_passphrase_rejected.json"
+    },
+    {
+      "id": "190_crypt_overlay_tamper_single_bit_and_tag_rejected",
+      "category": "crypt-overlay",
+      "description": "Single-bit tampering across every ODC1 stream region (magic, flags, header, nonce, ciphertext, 128-bit GCM tag, trailer counts, trailer HMAC) is strictly rejected",
+      "fixture": "fixtures/190_crypt_overlay_tamper_single_bit_and_tag_rejected.json"
+    },
+    {
+      "id": "191_crypt_overlay_truncation_reorder_duplicate_pathswap_rejected",
+      "category": "crypt-overlay",
+      "description": "Stream structural attacks (mid-header/mid-chunk/missing-trailer truncation, chunk reordering, chunk duplication, trailing bytes, cross-file path-swapping) are strictly rejected",
+      "fixture": "fixtures/191_crypt_overlay_truncation_reorder_duplicate_pathswap_rejected.json"
+    },
+    {
+      "id": "192_crypt_overlay_fastcdc_cas_dedup_and_qxh_verify",
+      "category": "crypt-overlay",
+      "description": "Zero-knowledge ODC1 FastCDC keyed-convergent encryption achieves high ciphertext dedup in CAS on 4 KiB prepend with QuickXorHash verification and zero plaintext in CAS",
+      "fixture": "fixtures/192_crypt_overlay_fastcdc_cas_dedup_and_qxh_verify.json"
+    },
+    {
+      "id": "193_crypt_overlay_corrupt_cas_ciphertext_qxh_rejected",
+      "category": "crypt-overlay",
+      "description": "Single-bit corruption of an encrypted ciphertext chunk inside FastCDC CAS is rejected by dual-hash and AEAD verification and flagged by vault-verify",
+      "fixture": "fixtures/193_crypt_overlay_corrupt_cas_ciphertext_qxh_rejected.json"
+    },
+    {
+      "id": "194_crypt_overlay_two_client_live_zero_knowledge_sync",
+      "category": "crypt-overlay",
+      "description": "Live HTTP two-client real-disk sync with designated encrypted folders keeps OneDrive cloud strictly zero-knowledge while sibling public folders stay plaintext",
+      "fixture": "fixtures/194_crypt_overlay_two_client_live_zero_knowledge_sync.json"
+    },
+    {
+      "id": "195_crypt_overlay_multi_folder_scope_and_zero_key_leak",
+      "category": "crypt-overlay",
+      "description": "Multi-folder case-insensitive overlay scoping keeps root folder visible while redacting all passphrases/keys from Debug, JSON status, and SQLite audit logs",
+      "fixture": "fixtures/195_crypt_overlay_multi_folder_scope_and_zero_key_leak.json"
+    },
+    {
+      "id": "196_crypt_overlay_session_key_0600_and_lock_wipe",
+      "category": "crypt-overlay",
+      "description": "Unlocked ephemeral vault session key enforces Unix 0600 permissions, rejects 0644 tampering, and securely wipes & deletes the file on vault-lock",
+      "fixture": "fixtures/196_crypt_overlay_session_key_0600_and_lock_wipe.json"
+    },
+    {
+      "id": "197_personal_vault_init_lock_unlock_state_machine",
+      "category": "personal-vault",
+      "description": "Personal Vault state machine transitions cleanly across init-locked, failed unlock, unlock, encrypt/decrypt, explicit lock refusal, and re-unlock",
+      "fixture": "fixtures/197_personal_vault_init_lock_unlock_state_machine.json"
+    },
+    {
+      "id": "198_personal_vault_inactivity_autolock_enforcement",
+      "category": "personal-vault",
+      "description": "Personal Vault automatically locks once inactivity timeout elapses, refusing decryption with VaultLocked until explicitly unlocked",
+      "fixture": "fixtures/198_personal_vault_inactivity_autolock_enforcement.json"
+    },
+    {
+      "id": "199_personal_vault_activity_heartbeat_extends_window",
+      "category": "personal-vault",
+      "description": "Authorized unlocked vault activity advances the sliding heartbeat window, keeping active sessions unlocked and locking cleanly after subsequent idle timeout",
+      "fixture": "fixtures/199_personal_vault_activity_heartbeat_extends_window.json"
+    },
+    {
+      "id": "200_personal_vault_locked_refuses_live_disk_sync",
+      "category": "personal-vault",
+      "description": "Live HTTP DiskSyncClient refuses vault sync with VaultLocked after inactivity auto-lock (zero uploads while locked) and resumes cleanly once unlocked",
+      "fixture": "fixtures/200_personal_vault_locked_refuses_live_disk_sync.json"
+    },
+    {
+      "id": "201_personal_vault_verify_clean_and_tampered_detection",
+      "category": "personal-vault",
+      "description": "vault-verify passes on clean encrypted items + CAS blobs, refuses while locked, and reports exact path failures on tampered files",
+      "fixture": "fixtures/201_personal_vault_verify_clean_and_tampered_detection.json"
+    },
+    {
+      "id": "202_personal_vault_restart_persistence_and_clock_rollback_safety",
+      "category": "personal-vault",
+      "description": "Personal Vault auto-lock deadlines persist across SQLite WAL daemon restarts and safely tolerate backward wall-clock jumps without panicking or unlocking",
+      "fixture": "fixtures/202_personal_vault_restart_persistence_and_clock_rollback_safety.json"
+    },
+    {
+      "id": "203_throttle_daytime_vs_offpeak_schedule_windows",
+      "category": "bandwidth-throttle",
+      "description": "Scheduled token-bucket bandwidth throttler enforces separate daytime vs off-peak and weekend upload/download caps with exact integer wait math",
+      "fixture": "fixtures/203_throttle_daytime_vs_offpeak_schedule_windows.json"
+    },
+    {
+      "id": "204_throttle_midnight_wrap_and_burst_preservation",
+      "category": "bandwidth-throttle",
+      "description": "Scheduled bandwidth throttler handles midnight-wrapping windows (22:00-06:00), custom burst_ratio_ms, and cumulative accounting across window transitions",
+      "fixture": "fixtures/204_throttle_midnight_wrap_and_burst_preservation.json"
+    },
+    {
+      "id": "205_throttle_pause_resume_persists_across_daemon_restart",
+      "category": "bandwidth-throttle",
+      "description": "Sync pause/resume state persists across SQLite WAL daemon restarts, blocking live HTTP transfers with SyncPaused until explicitly resumed",
+      "fixture": "fixtures/205_throttle_pause_resume_persists_across_daemon_restart.json"
+    },
+    {
+      "id": "206_throttle_timed_pause_auto_resume_window",
+      "category": "bandwidth-throttle",
+      "description": "Timed pause refuses transfers until resume_at_ns and automatically resumes & persists active state upon deadline expiry across restarts",
+      "fixture": "fixtures/206_throttle_timed_pause_auto_resume_window.json"
+    },
+    {
+      "id": "207_throttle_live_http_upload_download_shaping",
+      "category": "bandwidth-throttle",
+      "description": "Live HTTP DiskSyncClient enforces daytime bandwidth schedule shaping and dynamically switches to unlimited off-peak speed",
+      "fixture": "fixtures/207_throttle_live_http_upload_download_shaping.json"
+    },
+    {
+      "id": "208_throttle_invalid_config_and_schedule_rejection",
+      "category": "bandwidth-throttle",
+      "description": "Malformed bandwidth schedule specs, empty/out-of-range time windows, and invalid burst ratios return typed CoreError without panicking",
+      "fixture": "fixtures/208_throttle_invalid_config_and_schedule_rejection.json"
+    },
+    {
+      "id": "209_metrics_bytes_uploaded_and_downloaded_accuracy",
+      "category": "prometheus-metrics",
+      "description": "Prometheus onedrive_sync_bytes_uploaded_total and onedrive_sync_bytes_downloaded_total match exact simple + chunked transferred bytes",
+      "fixture": "fixtures/209_metrics_bytes_uploaded_and_downloaded_accuracy.json"
+    },
+    {
+      "id": "210_metrics_conflicts_auto_merged_accuracy",
+      "category": "prometheus-metrics",
+      "description": "Prometheus onedrive_sync_conflicts_auto_merged_total accurately counts concurrent 3-way semantic JSON, CSV, and Markdown auto-merges",
+      "fixture": "fixtures/210_metrics_conflicts_auto_merged_accuracy.json"
+    },
+    {
+      "id": "211_metrics_sharepoint_retention_blocked_accuracy",
+      "category": "prometheus-metrics",
+      "description": "Prometheus onedrive_sharepoint_retention_blocked_total accurately counts SharePoint Retention Label and Record Lock blocked operations",
+      "fixture": "fixtures/211_metrics_sharepoint_retention_blocked_accuracy.json"
+    },
+    {
+      "id": "212_metrics_cas_dedup_ratio_accuracy",
+      "category": "prometheus-metrics",
+      "description": "Prometheus onedrive_cas_dedup_ratio accurately reports finite [0.0, 1.0] savings across empty, unique, 2x/3x duplicate, and FastCDC delta CAS stores",
+      "fixture": "fixtures/212_metrics_cas_dedup_ratio_accuracy.json"
+    },
+    {
+      "id": "213_metrics_sync_errors_total_and_vault_throttle_gauges",
+      "category": "prometheus-metrics",
+      "description": "Prometheus onedrive_sync_errors_total, onedrive_vault_locked, and onedrive_throttle_paused accurately reflect live error & state transitions",
+      "fixture": "fixtures/213_metrics_sync_errors_total_and_vault_throttle_gauges.json"
+    },
+    {
+      "id": "214_metrics_prometheus_http_endpoint_grammar_strict",
+      "category": "prometheus-metrics",
+      "description": "Live HTTP /metrics endpoint serves strict Prometheus 0.0.4 exposition text with all Pass 5 and Pass 10 metric families validated by strict parser",
+      "fixture": "fixtures/214_metrics_prometheus_http_endpoint_grammar_strict.json"
+    },
+    {
+      "id": "215_sqlite_v7_to_v8_migration_and_cli_pass10_e2e",
+      "category": "cli",
+      "description": "Non-destructive SQLite WAL v7 -> v8 upgrade and real compiled CLI end-to-end test of vault-init, vault-lock, vault-unlock, vault-verify, throttle, pause, resume, and metrics",
+      "fixture": "fixtures/215_sqlite_v7_to_v8_migration_and_cli_pass10_e2e.json"
+    },
+    {
+      "id": "216_pass10_combined_security_throttle_metrics_invariants",
+      "category": "security-observability",
+      "description": "Combined Pass 10 end-to-end invariant suite verifying zero-knowledge Personal Vault auto-lock, FastCDC CAS dedup, semantic merge, retention lock, pause/resume, and live Prometheus /metrics",
+      "fixture": "fixtures/216_pass10_combined_security_throttle_metrics_invariants.json"
     }
   ]
 }

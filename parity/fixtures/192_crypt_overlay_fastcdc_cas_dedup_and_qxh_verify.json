@@ -1,0 +1,7 @@
+{
+  "kind": "crypt_overlay_fastcdc_cas_dedup",
+  "file_size_bytes": 524288,
+  "prepend_bytes": 4096,
+  "chunk_size": 16384,
+  "min_dedup_pct": 75.0
+}

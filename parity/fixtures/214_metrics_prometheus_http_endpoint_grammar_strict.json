@@ -1,0 +1,17 @@
+{
+  "kind": "metrics_prometheus_http_strict",
+  "required_metric_names": [
+    "onedrive_rs_up",
+    "onedrive_rs_tracked_files",
+    "onedrive_sync_bytes_uploaded_total",
+    "onedrive_sync_bytes_downloaded_total",
+    "onedrive_sync_conflicts_auto_merged_total",
+    "onedrive_sharepoint_retention_blocked_total",
+    "onedrive_cas_dedup_ratio",
+    "onedrive_sync_errors_total",
+    "onedrive_throttle_paused",
+    "onedrive_throttle_upload_limit_bytes_per_second",
+    "onedrive_throttle_download_limit_bytes_per_second",
+    "onedrive_vault_locked"
+  ]
+}

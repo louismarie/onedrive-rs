@@ -166,4 +166,19 @@ pub enum CoreError {
         label_name: String,
         reason: String,
     },
+
+    #[error("personal vault '{folder}' is locked ({reason}); unlock before syncing or decrypting")]
+    VaultLocked { folder: String, reason: String },
+
+    #[error("encrypted vault is not initialized: {reason}")]
+    VaultNotInitialized { reason: String },
+
+    #[error("sync is paused ({reason}); resume before transferring files")]
+    SyncPaused {
+        reason: String,
+        resume_at_ns: Option<i64>,
+    },
+
+    #[error("invalid bandwidth throttler configuration: {0}")]
+    ThrottleConfig(String),
 }

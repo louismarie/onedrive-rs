@@ -4,6 +4,7 @@ use crate::sync_engine::{EntryKind, SyncEntry, TreeSnapshot};
 use crate::CoreError;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,10 +15,11 @@ pub const STATE_DB_FILENAME: &str = ".onedrive-rs-state.db";
 /// Default drive identifier for personal OneDrive (`/me/drive`) in the multi-drive SQLite schema.
 pub const DEFAULT_DRIVE_ID: &str = "me";
 
-/// Current SQLite schema version (v7 adds crash-safe `mode_migrations` & `mode_migration_items`
-/// for transactional Mirror <-> On-Demand migration replay, `sharepoint_libraries` for multi-library
-/// org bindings, and `sharepoint_governance` for SharePoint Check-Out locks & Retention/Hold labels).
-pub const DB_SCHEMA_VERSION: u32 = 7;
+/// Current SQLite schema version (v8 adds persistent `vault_overlays` for zero-knowledge
+/// encrypted folder overlays & Personal Vault inactivity auto-lock state, `throttle_state` for
+/// scheduled bandwidth throttler windows & pause/resume persistence across daemon restarts, and
+/// `sync_metrics_counters` for Prometheus telemetry counters).
+pub const DB_SCHEMA_VERSION: u32 = 8;
 
 /// Files On-Demand placeholder hydration state persisted per tracked item.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -314,6 +316,57 @@ pub struct SharePointGovernanceRecord {
     pub is_record_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_reason: Option<String>,
+    pub updated_at_ns: i64,
+}
+
+/// Persistent row representing a zero-knowledge encrypted folder overlay & Personal Vault lock state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VaultOverlayRecord {
+    pub drive_id: String,
+    pub vault_id: String,
+    pub folders_json: String,
+    pub salt_hex: String,
+    pub kdf_iterations: u32,
+    pub key_id_hex: String,
+    pub key_check_mac_hex: String,
+    pub chunk_size: u32,
+    pub dedup_mode: bool,
+    pub auto_lock_secs: u64,
+    pub is_locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlocked_at_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_at_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_reason: Option<String>,
+    pub failed_unlock_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key_path: Option<String>,
+    pub updated_at_ns: i64,
+}
+
+/// Persistent row representing bandwidth throttler schedule & pause/resume state across daemon restarts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThrottleStateRecord {
+    pub drive_id: String,
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_at_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_spec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_upload_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_download_bps: Option<u64>,
+    pub burst_ratio_ms: u64,
     pub updated_at_ns: i64,
 }
 
@@ -721,6 +774,50 @@ impl SyncDb {
             );
             CREATE INDEX IF NOT EXISTS idx_sharepoint_governance_drive_path
                 ON sharepoint_governance(drive_id, path);
+
+            CREATE TABLE IF NOT EXISTS vault_overlays (
+                drive_id               TEXT NOT NULL DEFAULT 'me',
+                vault_id               TEXT NOT NULL,
+                folders_json           TEXT NOT NULL,
+                salt_hex               TEXT NOT NULL,
+                kdf_iterations         INTEGER NOT NULL,
+                key_id_hex             TEXT NOT NULL,
+                key_check_mac_hex      TEXT NOT NULL,
+                chunk_size             INTEGER NOT NULL DEFAULT 65536,
+                dedup_mode             INTEGER NOT NULL DEFAULT 1,
+                auto_lock_secs         INTEGER NOT NULL DEFAULT 1200,
+                is_locked              INTEGER NOT NULL DEFAULT 1,
+                unlocked_at_ns         INTEGER,
+                last_activity_ns       INTEGER,
+                locked_at_ns           INTEGER,
+                lock_reason            TEXT,
+                failed_unlock_attempts INTEGER NOT NULL DEFAULT 0,
+                session_key_path       TEXT,
+                updated_at_ns          INTEGER NOT NULL,
+                PRIMARY KEY (drive_id, vault_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS throttle_state (
+                drive_id             TEXT PRIMARY KEY,
+                paused               INTEGER NOT NULL DEFAULT 0,
+                pause_reason         TEXT,
+                paused_at_ns         INTEGER,
+                resume_at_ns         INTEGER,
+                resumed_at_ns        INTEGER,
+                schedule_spec        TEXT,
+                default_upload_bps   INTEGER,
+                default_download_bps INTEGER,
+                burst_ratio_ms       INTEGER NOT NULL DEFAULT 1000,
+                updated_at_ns        INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_metrics_counters (
+                drive_id      TEXT NOT NULL DEFAULT 'me',
+                metric_name   TEXT NOT NULL,
+                value         INTEGER NOT NULL DEFAULT 0,
+                updated_at_ns INTEGER NOT NULL,
+                PRIMARY KEY (drive_id, metric_name)
+            );
             ",
         )?;
 
@@ -3057,6 +3154,404 @@ impl SyncDb {
         }
         Ok(out)
     }
+
+    // -----------------------------------------------------------------------
+    // Pass 10 (v8): Vault Overlays, Throttle Pause/Resume & Metrics Counters
+    // -----------------------------------------------------------------------
+
+    /// Atomically upserts a zero-knowledge encrypted folder overlay / Personal Vault state record.
+    pub fn upsert_vault_overlay(&mut self, rec: &VaultOverlayRecord) -> Result<(), CoreError> {
+        let drive_id = if rec.drive_id.trim().is_empty() {
+            self.active_drive_id.as_str()
+        } else {
+            rec.drive_id.as_str()
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO vault_overlays (
+                drive_id, vault_id, folders_json, salt_hex, kdf_iterations, key_id_hex,
+                key_check_mac_hex, chunk_size, dedup_mode, auto_lock_secs, is_locked,
+                unlocked_at_ns, last_activity_ns, locked_at_ns, lock_reason,
+                failed_unlock_attempts, session_key_path, updated_at_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             ON CONFLICT(drive_id, vault_id) DO UPDATE SET
+                folders_json = excluded.folders_json,
+                salt_hex = excluded.salt_hex,
+                kdf_iterations = excluded.kdf_iterations,
+                key_id_hex = excluded.key_id_hex,
+                key_check_mac_hex = excluded.key_check_mac_hex,
+                chunk_size = excluded.chunk_size,
+                dedup_mode = excluded.dedup_mode,
+                auto_lock_secs = excluded.auto_lock_secs,
+                is_locked = excluded.is_locked,
+                unlocked_at_ns = excluded.unlocked_at_ns,
+                last_activity_ns = excluded.last_activity_ns,
+                locked_at_ns = excluded.locked_at_ns,
+                lock_reason = excluded.lock_reason,
+                failed_unlock_attempts = excluded.failed_unlock_attempts,
+                session_key_path = excluded.session_key_path,
+                updated_at_ns = excluded.updated_at_ns",
+            params![
+                drive_id,
+                rec.vault_id,
+                rec.folders_json,
+                rec.salt_hex,
+                i64::from(rec.kdf_iterations),
+                rec.key_id_hex,
+                rec.key_check_mac_hex,
+                i64::from(rec.chunk_size),
+                if rec.dedup_mode { 1_i64 } else { 0_i64 },
+                u64_to_i64(rec.auto_lock_secs),
+                if rec.is_locked { 1_i64 } else { 0_i64 },
+                rec.unlocked_at_ns,
+                rec.last_activity_ns,
+                rec.locked_at_ns,
+                rec.lock_reason,
+                i64::from(rec.failed_unlock_attempts),
+                rec.session_key_path,
+                rec.updated_at_ns,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads a specific vault overlay record by `vault_id` for the active drive.
+    pub fn get_vault_overlay(
+        &self,
+        vault_id: &str,
+    ) -> Result<Option<VaultOverlayRecord>, CoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT drive_id, vault_id, folders_json, salt_hex, kdf_iterations, key_id_hex,
+                        key_check_mac_hex, chunk_size, dedup_mode, auto_lock_secs, is_locked,
+                        unlocked_at_ns, last_activity_ns, locked_at_ns, lock_reason,
+                        failed_unlock_attempts, session_key_path, updated_at_ns
+                 FROM vault_overlays
+                 WHERE drive_id = ?1 AND vault_id = ?2",
+                params![self.active_drive_id, vault_id],
+                row_to_vault_overlay,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Loads the primary/default vault overlay record for the active drive (deterministic ordering).
+    pub fn get_default_vault_overlay(&self) -> Result<Option<VaultOverlayRecord>, CoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT drive_id, vault_id, folders_json, salt_hex, kdf_iterations, key_id_hex,
+                        key_check_mac_hex, chunk_size, dedup_mode, auto_lock_secs, is_locked,
+                        unlocked_at_ns, last_activity_ns, locked_at_ns, lock_reason,
+                        failed_unlock_attempts, session_key_path, updated_at_ns
+                 FROM vault_overlays
+                 WHERE drive_id = ?1
+                 ORDER BY vault_id ASC
+                 LIMIT 1",
+                params![self.active_drive_id],
+                row_to_vault_overlay,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists all vault overlays for a given drive in deterministic `vault_id` order.
+    pub fn list_vault_overlays_for_drive(
+        &self,
+        drive_id: &str,
+    ) -> Result<Vec<VaultOverlayRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT drive_id, vault_id, folders_json, salt_hex, kdf_iterations, key_id_hex,
+                    key_check_mac_hex, chunk_size, dedup_mode, auto_lock_secs, is_locked,
+                    unlocked_at_ns, last_activity_ns, locked_at_ns, lock_reason,
+                    failed_unlock_attempts, session_key_path, updated_at_ns
+             FROM vault_overlays
+             WHERE drive_id = ?1
+             ORDER BY vault_id ASC",
+        )?;
+        let rows = stmt.query_map(params![drive_id], row_to_vault_overlay)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Lists all vault overlays across all drives in deterministic `(drive_id, vault_id)` order.
+    pub fn list_all_vault_overlays(&self) -> Result<Vec<VaultOverlayRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT drive_id, vault_id, folders_json, salt_hex, kdf_iterations, key_id_hex,
+                    key_check_mac_hex, chunk_size, dedup_mode, auto_lock_secs, is_locked,
+                    unlocked_at_ns, last_activity_ns, locked_at_ns, lock_reason,
+                    failed_unlock_attempts, session_key_path, updated_at_ns
+             FROM vault_overlays
+             ORDER BY drive_id ASC, vault_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_vault_overlay)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a vault overlay record for the active drive.
+    pub fn delete_vault_overlay(&mut self, vault_id: &str) -> Result<bool, CoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let affected = tx.execute(
+            "DELETE FROM vault_overlays WHERE drive_id = ?1 AND vault_id = ?2",
+            params![self.active_drive_id, vault_id],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Atomically persists bandwidth throttler schedule & pause/resume state across daemon restarts.
+    pub fn upsert_throttle_state(&mut self, rec: &ThrottleStateRecord) -> Result<(), CoreError> {
+        let drive_id = if rec.drive_id.trim().is_empty() {
+            self.active_drive_id.as_str()
+        } else {
+            rec.drive_id.as_str()
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO throttle_state (
+                drive_id, paused, pause_reason, paused_at_ns, resume_at_ns, resumed_at_ns,
+                schedule_spec, default_upload_bps, default_download_bps, burst_ratio_ms,
+                updated_at_ns
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(drive_id) DO UPDATE SET
+                paused = excluded.paused,
+                pause_reason = excluded.pause_reason,
+                paused_at_ns = excluded.paused_at_ns,
+                resume_at_ns = excluded.resume_at_ns,
+                resumed_at_ns = excluded.resumed_at_ns,
+                schedule_spec = excluded.schedule_spec,
+                default_upload_bps = excluded.default_upload_bps,
+                default_download_bps = excluded.default_download_bps,
+                burst_ratio_ms = excluded.burst_ratio_ms,
+                updated_at_ns = excluded.updated_at_ns",
+            params![
+                drive_id,
+                if rec.paused { 1_i64 } else { 0_i64 },
+                rec.pause_reason,
+                rec.paused_at_ns,
+                rec.resume_at_ns,
+                rec.resumed_at_ns,
+                rec.schedule_spec,
+                rec.default_upload_bps.map(u64_to_i64),
+                rec.default_download_bps.map(u64_to_i64),
+                u64_to_i64(rec.burst_ratio_ms),
+                rec.updated_at_ns,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reads the persisted throttler & pause/resume state for the active drive.
+    pub fn get_throttle_state(&self) -> Result<Option<ThrottleStateRecord>, CoreError> {
+        self.get_throttle_state_for_drive(&self.active_drive_id)
+    }
+
+    /// Reads the persisted throttler & pause/resume state for `drive_id`.
+    pub fn get_throttle_state_for_drive(
+        &self,
+        drive_id: &str,
+    ) -> Result<Option<ThrottleStateRecord>, CoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT drive_id, paused, pause_reason, paused_at_ns, resume_at_ns, resumed_at_ns,
+                        schedule_spec, default_upload_bps, default_download_bps, burst_ratio_ms,
+                        updated_at_ns
+                 FROM throttle_state
+                 WHERE drive_id = ?1",
+                params![drive_id],
+                row_to_throttle_state,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists all persisted throttler states in deterministic `drive_id` order.
+    pub fn list_throttle_states(&self) -> Result<Vec<ThrottleStateRecord>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT drive_id, paused, pause_reason, paused_at_ns, resume_at_ns, resumed_at_ns,
+                    schedule_spec, default_upload_bps, default_download_bps, burst_ratio_ms,
+                    updated_at_ns
+             FROM throttle_state
+             ORDER BY drive_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_throttle_state)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically increments a cumulative Prometheus telemetry counter for the active drive.
+    pub fn increment_metric_counter(
+        &mut self,
+        metric_name: &str,
+        delta: u64,
+    ) -> Result<u64, CoreError> {
+        let drive_id = self.active_drive_id.clone();
+        self.increment_metric_counter_for_drive(&drive_id, metric_name, delta)
+    }
+
+    /// Atomically increments a cumulative Prometheus telemetry counter for `drive_id`.
+    pub fn increment_metric_counter_for_drive(
+        &mut self,
+        drive_id: &str,
+        metric_name: &str,
+        delta: u64,
+    ) -> Result<u64, CoreError> {
+        let now_ns = current_time_ns();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cur: u64 = tx
+            .query_row(
+                "SELECT value FROM sync_metrics_counters WHERE drive_id = ?1 AND metric_name = ?2",
+                params![drive_id, metric_name],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(i64_to_u64)
+            .unwrap_or(0);
+        let next = cur.saturating_add(delta);
+        tx.execute(
+            "INSERT INTO sync_metrics_counters (drive_id, metric_name, value, updated_at_ns)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(drive_id, metric_name) DO UPDATE SET
+                value = excluded.value,
+                updated_at_ns = excluded.updated_at_ns",
+            params![drive_id, metric_name, u64_to_i64(next), now_ns],
+        )?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    /// Reads a cumulative Prometheus telemetry counter for `drive_id`.
+    pub fn get_metric_counter_for_drive(
+        &self,
+        drive_id: &str,
+        metric_name: &str,
+    ) -> Result<u64, CoreError> {
+        let val = self
+            .conn
+            .query_row(
+                "SELECT value FROM sync_metrics_counters WHERE drive_id = ?1 AND metric_name = ?2",
+                params![drive_id, metric_name],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(i64_to_u64)
+            .unwrap_or(0);
+        Ok(val)
+    }
+
+    /// Returns all persisted telemetry counters for `drive_id` in deterministic `BTreeMap` order.
+    pub fn list_metric_counters_for_drive(
+        &self,
+        drive_id: &str,
+    ) -> Result<BTreeMap<String, u64>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT metric_name, value
+             FROM sync_metrics_counters
+             WHERE drive_id = ?1
+             ORDER BY metric_name ASC",
+        )?;
+        let rows = stmt.query_map(params![drive_id], |r| {
+            Ok((r.get::<_, String>(0)?, i64_to_u64(r.get::<_, i64>(1)?)))
+        })?;
+        let mut out = BTreeMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    /// Returns all persisted telemetry counters across all drives in deterministic order.
+    pub fn list_all_metric_counters(&self) -> Result<BTreeMap<(String, String), u64>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT drive_id, metric_name, value
+             FROM sync_metrics_counters
+             ORDER BY drive_id ASC, metric_name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                i64_to_u64(r.get::<_, i64>(2)?),
+            ))
+        })?;
+        let mut out = BTreeMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+}
+
+fn row_to_vault_overlay(row: &rusqlite::Row<'_>) -> rusqlite::Result<VaultOverlayRecord> {
+    let kdf_raw: i64 = row.get(4)?;
+    let chunk_raw: i64 = row.get(7)?;
+    let dedup_raw: i64 = row.get(8)?;
+    let auto_lock_raw: i64 = row.get(9)?;
+    let locked_raw: i64 = row.get(10)?;
+    let failed_raw: i64 = row.get(15)?;
+    Ok(VaultOverlayRecord {
+        drive_id: row.get(0)?,
+        vault_id: row.get(1)?,
+        folders_json: row.get(2)?,
+        salt_hex: row.get(3)?,
+        kdf_iterations: u32::try_from(kdf_raw.max(1)).unwrap_or(10_000),
+        key_id_hex: row.get(5)?,
+        key_check_mac_hex: row.get(6)?,
+        chunk_size: u32::try_from(chunk_raw.max(1)).unwrap_or(65_536),
+        dedup_mode: dedup_raw != 0,
+        auto_lock_secs: i64_to_u64(auto_lock_raw),
+        is_locked: locked_raw != 0,
+        unlocked_at_ns: row.get(11)?,
+        last_activity_ns: row.get(12)?,
+        locked_at_ns: row.get(13)?,
+        lock_reason: row.get(14)?,
+        failed_unlock_attempts: u32::try_from(failed_raw.max(0)).unwrap_or(u32::MAX),
+        session_key_path: row.get(16)?,
+        updated_at_ns: row.get(17)?,
+    })
+}
+
+fn row_to_throttle_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThrottleStateRecord> {
+    let paused_raw: i64 = row.get(1)?;
+    let up_raw: Option<i64> = row.get(7)?;
+    let down_raw: Option<i64> = row.get(8)?;
+    let burst_raw: i64 = row.get(9)?;
+    Ok(ThrottleStateRecord {
+        drive_id: row.get(0)?,
+        paused: paused_raw != 0,
+        pause_reason: row.get(2)?,
+        paused_at_ns: row.get(3)?,
+        resume_at_ns: row.get(4)?,
+        resumed_at_ns: row.get(5)?,
+        schedule_spec: row.get(6)?,
+        default_upload_bps: up_raw.map(i64_to_u64),
+        default_download_bps: down_raw.map(i64_to_u64),
+        burst_ratio_ms: i64_to_u64(burst_raw),
+        updated_at_ns: row.get(10)?,
+    })
 }
 
 fn row_to_mode_migration(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModeMigrationRecord> {
