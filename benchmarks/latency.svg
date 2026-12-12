@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="304" viewBox="0 0 880 304" font-family="Arial, sans-serif">
+<title>QuickXorHash file checksum — median elapsed time in milliseconds</title>
+<rect width="880" height="304" rx="14" fill="#101c2c"/>
+<g fill="#f3f8ff" font-size="18">
+<text x="28" y="42" font-size="24" font-weight="bold">QuickXorHash file checksum</text>
+<text x="852" y="41" text-anchor="end" fill="#73e8cd">Median · ms</text>
+<path d="M28 64 H852 M28 244 H852" stroke="#344659"/>
+<text x="28" y="106">1 MiB</text>
+<rect x="208" y="89" width="490" height="22" rx="3" fill="#24374e"/>
+<rect x="208" y="89" width="9.265" height="22" fill="#63dac1"/>
+<text x="852" y="106" text-anchor="end" font-weight="bold">1.73 ms</text>
+<text x="28" y="161">16 MiB</text>
+<rect x="208" y="144" width="490" height="22" rx="3" fill="#24374e"/>
+<rect x="208" y="144" width="63.301" height="22" fill="#63dac1"/>
+<text x="852" y="161" text-anchor="end" font-weight="bold">11.85 ms</text>
+<text x="28" y="216">128 MiB</text>
+<rect x="208" y="199" width="490" height="22" rx="3" fill="#24374e"/>
+<rect x="208" y="199" width="490.000" height="22" fill="#63dac1"/>
+<text x="852" y="216" text-anchor="end" font-weight="bold">91.75 ms</text>
+<text x="28" y="281" font-size="16" fill="#b9c9de">Intel(R) Xeon(R) 6975P-C  ·  Linux  ·  release  ·  9 runs per size</text>
+</g></svg>

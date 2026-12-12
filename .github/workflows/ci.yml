@@ -28,3 +28,8 @@ jobs:
         run: cargo run --locked -p onedrive_rs-parity -- verify --strict
       - name: Release build check
         run: cargo build --release --workspace
+      - name: Verify the README example
+        run: |
+          printf 'hello world' > target/hello.txt
+          ./target/release/onedrive-rs hash target/hello.txt > target/demo.txt
+          grep -Fx 'aCgDG9jwBhDc4Q1yawMZAAAAAAA=' target/demo.txt
